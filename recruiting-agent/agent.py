@@ -359,7 +359,7 @@ def configuration():
     if not isinstance(users, dict) or not users or len(users) > 1000:
         raise ValueError("Configure candidate tokens")
     tokens = [admin] + list(users.values())
-    if any(not isinstance(t, str) or len(t) < 32 or not t.isascii() for t in tokens):
+    if any(not isinstance(t, str) or len(t) < 32 or not t.isascii() or t.startswith("replace-with-") for t in tokens):
         raise ValueError("All tokens must be distinct random ASCII strings of 32+ characters")
     if len(set(tokens)) != len(tokens):
         raise ValueError("Duplicate tokens")
