@@ -306,12 +306,21 @@ class Store:
 
     def recommendations(self, user):
         with self.db() as db:
-            rows = db.execute("SELECT r.* FROM shortlist s JOIN recommendations r ON r.id=s.rec "
+            rows = db.execute("SELECT r.*,j.payload AS current_job FROM shortlist s "
+                              "JOIN recommendations r ON r.id=s.rec "
                               "JOIN jobs j ON j.id=r.job WHERE s.user=? AND r.user=? AND j.seen>=? "
                               "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
                               (user, user, time.time()-FRESH_SECONDS))
-            return [{"recommendation_id": r["id"], "score": round(r["score"], 4),
-                     "model_version": r["version"], **json.loads(r["snapshot"])} for r in rows]
+            results = []
+            for r in rows:
+                snapshot = json.loads(r["snapshot"])
+                # A source edit can invalidate eligibility, scoring and the draft.
+                # Do not serve the old snapshot or mutate its historical feedback evidence.
+                if snapshot["job"] != json.loads(r["current_job"]):
+                    continue
+                results.append({"recommendation_id": r["id"], "score": round(r["score"], 4),
+                                "model_version": r["version"], **snapshot})
+            return results
 
     def status(self, user):
         with self.db() as db:

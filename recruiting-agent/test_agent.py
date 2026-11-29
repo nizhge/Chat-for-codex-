@@ -55,6 +55,30 @@ class RecruitingTests(unittest.TestCase):
         self.s.refresh()
         self.assertEqual(len(self.s.recommendations("alice")), 1)
 
+    def test_source_edit_invalidates_snapshot_until_refresh(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]
+        # An identical poll must not hide valid recommendations.
+        self.s.ingest("demo", [self.j])
+        self.assertEqual(self.s.recommendations("alice")[0]["recommendation_id"],
+                         old["recommendation_id"])
+        updated = dict(self.j, url="https://example.org/new-job", skills=["python"])
+        self.s.ingest("demo", [updated])
+        self.assertEqual(self.s.recommendations("alice"), [])
+        # Old displayed recommendations remain attributable for feedback.
+        self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+        self.s.refresh()
+        new = self.s.recommendations("alice")[0]
+        self.assertNotEqual(new["recommendation_id"], old["recommendation_id"])
+        self.assertEqual(new["job"]["url"], updated["url"])
+        self.assertEqual(new["missing_or_unlisted_skills"], [])
+        self.s.ingest("demo", [dict(updated, mode="onsite")])
+        self.assertEqual(self.s.recommendations("alice"), [])
+        self.s.refresh()
+        self.assertEqual(self.s.recommendations("alice"), [])
+
     def test_ingest_atomic_and_source_dedup(self):
         with self.assertRaises(ValueError):
             self.s.ingest("demo", [self.j, dict(self.j, id="bad", url="file:///secret")])

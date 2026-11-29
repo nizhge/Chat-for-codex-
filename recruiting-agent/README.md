@@ -4,7 +4,7 @@ A separate, headless Python worker for the Chat On Steroids fork. It does not au
 
 ## What works in this MVP
 
-- Authorized HTTPS JSON vacancy feeds and authenticated manual ingestion, idempotent by source and source job ID. No scraping or applications are sent. Explicitly closed or stale (14 days) vacancies are omitted.
+- Authorized HTTPS JSON vacancy feeds and authenticated manual ingestion, idempotent by source and source job ID. No scraping or applications are sent. Explicitly closed or stale (14 days) vacancies are omitted. When a source changes a vacancy's normalized payload, its previous recommendation is hidden immediately until the next matching cycle; historical feedback stays linked to the original snapshot.
 - Candidate-specific roles, skills, work modes and locations; explainable matching, up to 30 recommendations, short application drafts grounded in the candidate's declared skills.
 - Every 5 minutes by default: ingest feeds, recalculate matches, collect existing explicit feedback, evaluate a bounded challenger, and publish the shortlist. Persistent SQLite state, versioned models, decision evidence, basic health monitoring and feed failure reports.
 - Candidate feedback is binary relevance plus optional structured reasons and separately reported funnel events (applied, reply, interview, offer, rejected, withdrawn). Outcomes do not change ranking yet. No cross-candidate model training.
