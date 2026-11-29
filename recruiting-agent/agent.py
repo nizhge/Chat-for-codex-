@@ -1,0 +1,543 @@
+"""Candidate-side recruiting service. Python 3.11+, standard library only."""
+import hashlib
+import hmac
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from statistics import median
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, build_opener, Request
+
+MAX_BODY = 1_048_576
+MAX_JOBS = 2000
+FRESH_SECONDS = 14 * 86400
+OUTCOMES = {"applied", "reply", "interview", "offer", "rejected", "withdrawn"}
+REASONS = {"wrong_role", "wrong_location", "wrong_skills", "closed", "other"}
+MODES = {"any", "remote", "hybrid", "onsite"}
+ID = re.compile(r"^[a-zA-Z0-9_.-]{1,100}$")
+
+
+def dump(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def digest(value):
+    return hashlib.sha256(dump(value).encode()).hexdigest()
+
+
+def clean(value, limit=200):
+    if not isinstance(value, str) or not value.strip() or len(value) > limit:
+        raise ValueError("Invalid or missing text field")
+    return " ".join(value.split())
+
+
+def terms(value, limit=50):
+    if not isinstance(value, list) or len(value) > limit:
+        raise ValueError("Invalid list")
+    return sorted({clean(x, 100).casefold() for x in value})
+
+
+def flag(value):
+    if type(value) is not bool:
+        raise ValueError("Expected boolean")
+    return value
+
+
+def identifier(value):
+    if not isinstance(value, str) or not ID.fullmatch(value):
+        raise ValueError("Invalid identifier")
+    return value
+
+
+def https_url(value):
+    url = clean(value, 2000)
+    p = urlsplit(url)
+    if p.scheme != "https" or not p.hostname or p.username or p.password:
+        raise ValueError("HTTPS URL required")
+    return url
+
+
+def profile(raw):
+    if not isinstance(raw, dict):
+        raise ValueError("Expected profile object")
+    p = {"roles": terms(raw.get("roles", [])),
+         "skills": terms(raw.get("skills", [])),
+         "locations": terms(raw.get("locations", [])),
+         "mode": raw.get("mode", "any"),
+         "paused": flag(raw.get("paused", False))}
+    if not p["roles"] or p["mode"] not in MODES:
+        raise ValueError("Specify roles and a valid mode")
+    return p
+
+
+def revision(p):
+    return digest({k: v for k, v in p.items() if k != "paused"})
+
+
+def job(raw, source):
+    if not isinstance(raw, dict):
+        raise ValueError("Expected job object")
+    mode = raw.get("mode", "any")
+    if mode not in MODES:
+        raise ValueError("Invalid job mode")
+    return {"id": source + ":" + identifier(raw.get("id")),
+            "source": source, "title": clean(raw.get("title")),
+            "company": clean(raw.get("company")), "url": https_url(raw.get("url")),
+            "skills": terms(raw.get("skills", [])), "mode": mode,
+            "location": clean(raw.get("location", "unknown")).casefold(),
+            "active": flag(raw.get("active", True))}
+
+
+def features(p, j):
+    if p["mode"] != "any" and j["mode"] != p["mode"]:
+        return None
+    if p["locations"] and j["location"] not in p["locations"] and j["mode"] != "remote":
+        return None
+    title = j["title"].casefold()
+    roles = [r for r in p["roles"] if re.search(r"(?<!\w)" + re.escape(r) + r"(?!\w)", title)]
+    matched = sorted(set(p["skills"]) & set(j["skills"]))
+    f = ["role:" + r for r in roles] + ["skill:" + s for s in matched]
+    if not roles and not matched:
+        return None
+    coverage = len(matched) / max(1, len(j["skills"]))
+    return f, min(.98, .25 + .4 * bool(roles) + .33 * coverage), matched
+
+
+def score(base, f, weights):
+    return max(.01, min(.99, base + weights.get("bias", 0) +
+                        sum(weights.get(k, 0) for k in f) / max(1, len(f))))
+
+
+def holdout(job_id):
+    return int(hashlib.sha256(job_id.encode()).hexdigest()[:8], 16) % 4 == 0
+
+
+def learn(rows, incumbent):
+    """One fixed challenger, user-local explicit labels, stable job-level holdout."""
+    train = [r for r in rows if not holdout(r["job"])]
+    test = [r for r in rows if holdout(r["job"])]
+    report = {"train": len(train), "holdout": len(test), "promoted": False}
+    if len(train) < 15 or len(test) < 5 or len({r["rating"] for r in train}) < 2:
+        return incumbent, report
+    residuals = {}
+    for r in train:
+        residual = r["rating"] - r["base"]
+        for k in ["bias"] + json.loads(r["features"]):
+            residuals.setdefault(k, []).append(residual)
+    candidate = {k: round(max(-.25, min(.25, sum(v) / (len(v) + 8))), 4)
+                 for k, v in residuals.items()}
+    def loss(w):
+        return sum((score(r["base"], json.loads(r["features"]), w) - r["rating"]) ** 2
+                   for r in test) / len(test)
+    current_loss, challenger_loss, baseline_loss = loss(incumbent), loss(candidate), loss({})
+    report.update({"incumbent_brier": current_loss, "challenger_brier": challenger_loss,
+                   "baseline_brier": baseline_loss})
+    if candidate != incumbent and challenger_loss + .005 < min(current_loss, baseline_loss):
+        report["promoted"] = True
+        return candidate, report
+    return incumbent, report
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS profiles(user TEXT PRIMARY KEY, payload TEXT NOT NULL, rev TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS models(user TEXT PRIMARY KEY, rev TEXT NOT NULL, weights TEXT NOT NULL,
+  version TEXT NOT NULL, evidence TEXT NOT NULL, report TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS recommendations(id TEXT PRIMARY KEY, user TEXT NOT NULL, job TEXT NOT NULL,
+  rev TEXT NOT NULL, features TEXT NOT NULL, base REAL NOT NULL, score REAL NOT NULL,
+  version TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS rec_user ON recommendations(user);
+CREATE TABLE IF NOT EXISTS shortlist(user TEXT NOT NULL, position INTEGER NOT NULL, rec TEXT NOT NULL,
+  PRIMARY KEY(user,position));
+CREATE TABLE IF NOT EXISTS ratings(user TEXT NOT NULL, job TEXT NOT NULL, rev TEXT NOT NULL,
+  rec TEXT NOT NULL, rating INTEGER NOT NULL CHECK(rating IN (0,1)), reason TEXT, created REAL NOT NULL,
+  PRIMARY KEY(user,job,rev));
+CREATE TABLE IF NOT EXISTS outcomes(user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL,
+  created REAL NOT NULL, PRIMARY KEY(user,job,stage));
+CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, version TEXT NOT NULL,
+  weights TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS outcome_event_times(
+  user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, event_at INTEGER NOT NULL,
+  PRIMARY KEY(user,job,stage));
+"""
+
+
+class Store:
+    def __init__(self, path):
+        self.path = str(path)
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with self.db() as db:
+            db.executescript(SCHEMA)
+
+    @contextmanager
+    def db(self):
+        db = sqlite3.connect(self.path, timeout=20)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA busy_timeout=20000")
+            db.execute("BEGIN IMMEDIATE")
+            yield db
+            db.commit()
+        except BaseException:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def ingest(self, source, items):
+        source = identifier(source)
+        if not isinstance(items, list) or len(items) > MAX_JOBS:
+            raise ValueError("Expected bounded jobs array")
+        jobs = [job(item, source) for item in items]
+        if len({j["id"] for j in jobs}) != len(jobs):
+            raise ValueError("Duplicate source job ID")
+        now = time.time()
+        with self.db() as db:
+            db.executemany("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                           "payload=excluded.payload,seen=excluded.seen",
+                           [(j["id"], dump(j), now) for j in jobs])
+        return len(jobs)
+
+    def save_profile(self, user, raw):
+        p = profile(raw)
+        rev = revision(p)
+        payload = dump(p)
+        with self.db() as db:
+            current = db.execute("SELECT payload,rev FROM profiles WHERE user=?", (user,)).fetchone()
+            # A retry of an equivalent normalized profile must not empty the shortlist.
+            # Check inside the same transaction as refresh and profile changes.
+            if current and current["payload"] == payload and current["rev"] == rev:
+                return p
+            db.execute("INSERT INTO profiles VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET "
+                       "payload=excluded.payload,rev=excluded.rev", (user, payload, rev))
+            db.execute("DELETE FROM shortlist WHERE user=?", (user,))
+            db.execute("DELETE FROM models WHERE user=? AND rev<>?", (user, rev))
+        return p
+
+    def delete_profile(self, user):
+        with self.db() as db:
+            db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
+            for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
+                          "model_history", "profiles"):
+                db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
+
+    def feedback(self, user, data):
+        if not isinstance(data, dict):
+            raise ValueError("Expected feedback object")
+        rating, reason, outcome = data.get("rating"), data.get("reason"), data.get("outcome")
+        if rating is not None and (type(rating) is not int or rating not in (0, 1)):
+            raise ValueError("Rating must be 0 or 1")
+        if reason is not None and reason not in REASONS:
+            raise ValueError("Invalid reason")
+        if outcome is not None and outcome not in OUTCOMES:
+            raise ValueError("Invalid outcome")
+        if rating is None and outcome is None:
+            raise ValueError("Specify rating or outcome")
+        event_at = data.get("outcome_at")
+        if "outcome_at" in data and (outcome is None or type(event_at) is not int
+                                    or not 0 < event_at <= int(time.time())):
+            raise ValueError("outcome_at must be past or present Unix seconds with an outcome")
+        rec_id = data.get("recommendation_id")
+        if not isinstance(rec_id, str):
+            raise ValueError("Recommendation ID required")
+        with self.db() as db:
+            rec = db.execute("SELECT * FROM recommendations WHERE user=? AND id=?",
+                             (user, rec_id)).fetchone()
+            if not rec:
+                raise LookupError("Recommendation not found")
+            now = time.time()
+            if rating is not None:
+                db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?) "
+                           "ON CONFLICT(user,job,rev) DO UPDATE SET rec=excluded.rec,"
+                           "rating=excluded.rating,reason=excluded.reason,created=excluded.created "
+                           "WHERE ratings.rating<>excluded.rating OR ratings.reason IS NOT excluded.reason "
+                           "OR ratings.rec<>excluded.rec",
+                           (user, rec["job"], rec["rev"], rec_id, rating, reason, now))
+            if outcome:
+                db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",
+                           (user, rec["job"], outcome, now))
+                # Legacy receipt times cannot establish when an event happened.
+                # An explicit candidate correction may backfill/replace the reported date.
+                if event_at is not None:
+                    db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?) "
+                               "ON CONFLICT(user,job,stage) DO UPDATE SET event_at=excluded.event_at "
+                               "WHERE outcome_event_times.event_at<>excluded.event_at",
+                               (user, rec["job"], outcome, event_at))
+        return {"accepted": True}
+
+    @staticmethod
+    def dismissed_jobs(db, user):
+        """Negative relevance applies to the rated job content and current profile only."""
+        rows = db.execute(
+            "SELECT f.job,r.snapshot FROM ratings f "
+            "JOIN profiles p ON p.user=f.user AND p.rev=f.rev "
+            "JOIN recommendations r ON r.id=f.rec AND r.user=f.user AND r.rev=f.rev "
+            "WHERE f.user=? AND f.rating=0", (user,))
+        return {r["job"]: json.loads(r["snapshot"])["job"] for r in rows}
+
+    def refresh(self):
+        now = time.time()
+        with self.db() as db:
+            jobs = [json.loads(r["payload"]) for r in db.execute(
+                "SELECT payload FROM jobs WHERE seen>=?", (now - FRESH_SECONDS,))]
+            jobs = [j for j in jobs if j["active"]]
+            for row in db.execute("SELECT * FROM profiles").fetchall():
+                user, rev, p = row["user"], row["rev"], json.loads(row["payload"])
+                db.execute("DELETE FROM shortlist WHERE user=?", (user,))
+                if p["paused"]:
+                    continue
+                rows = [dict(r) for r in db.execute(
+                    "SELECT f.job,f.rating,r.features,r.base FROM ratings f "
+                    "JOIN recommendations r ON r.id=f.rec AND r.user=f.user "
+                    "WHERE f.user=? AND f.rev=? ORDER BY f.job", (user, rev))]
+                old = db.execute("SELECT * FROM models WHERE user=? AND rev=?", (user, rev)).fetchone()
+                weights = json.loads(old["weights"]) if old else {}
+                evidence = digest(rows)
+                if not old or old["evidence"] != evidence:
+                    previous = weights
+                    weights, report = learn(rows, weights)
+                    version = digest(weights)
+                    db.execute("INSERT INTO models VALUES(?,?,?,?,?,?) ON CONFLICT(user) "
+                               "DO UPDATE SET rev=excluded.rev,weights=excluded.weights,"
+                               "version=excluded.version,evidence=excluded.evidence,report=excluded.report",
+                               (user, rev, dump(weights), version, evidence, dump(report)))
+                    if weights != previous:
+                        db.execute("INSERT INTO model_history VALUES(?,?,?,?,?,?)",
+                                   (user, rev, version, dump(weights), dump(report), now))
+                version = digest(weights)
+                ranked = []
+                dismissed = self.dismissed_jobs(db, user)
+                for j in jobs:
+                    if dismissed.get(j["id"]) == j:
+                        continue
+                    match = features(p, j)
+                    if match:
+                        f, base, matched = match
+                        ranked.append((score(base, f, weights), j["id"], j, f, base, matched))
+                ranked.sort(key=lambda x: (-x[0], x[1]))
+                for pos, (s, jid, j, f, base, matched) in enumerate(ranked[:30]):
+                    snapshot = {"job": j, "matched_skills": matched,
+                                "missing_or_unlisted_skills": sorted(set(j["skills"]) - set(p["skills"])),
+                                "draft": ("Hello, I'm interested in the " + j["title"] + " position at " +
+                                          j["company"] + ". " + ("My relevant skills include " +
+                                          ", ".join(matched) + ". " if matched else "") +
+                                          "Could we discuss the role and requirements?"),
+                                "draft_requires_review": True}
+                    rid = digest([user, rev, j, version])
+                    db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
+                               (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
+                    db.execute("INSERT INTO shortlist VALUES(?,?,?)", (user, pos, rid))
+            # Retain rated snapshots and current recommendations; expire older unused snapshots.
+            db.execute("DELETE FROM recommendations WHERE created<? AND id NOT IN "
+                       "(SELECT rec FROM ratings UNION SELECT rec FROM shortlist)", (now - 90 * 86400,))
+            db.execute("INSERT INTO state VALUES('last_cycle',?) ON CONFLICT(key) DO UPDATE "
+                       "SET value=excluded.value", (str(now),))
+
+    def recommendations(self, user):
+        with self.db() as db:
+            rows = db.execute("SELECT r.*,j.payload AS current_job FROM shortlist s "
+                              "JOIN recommendations r ON r.id=s.rec "
+                              "JOIN jobs j ON j.id=r.job WHERE s.user=? AND r.user=? AND j.seen>=? "
+                              "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
+                              (user, user, time.time()-FRESH_SECONDS))
+            dismissed = self.dismissed_jobs(db, user)
+            results = []
+            for r in rows:
+                snapshot = json.loads(r["snapshot"])
+                # A source edit can invalidate eligibility, scoring and the draft.
+                # Do not serve the old snapshot or mutate its historical feedback evidence.
+                if (snapshot["job"] != json.loads(r["current_job"]) or
+                        dismissed.get(r["job"]) == snapshot["job"]):
+                    continue
+                results.append({"recommendation_id": r["id"], "score": round(r["score"], 4),
+                                "model_version": r["version"], **snapshot})
+            return results
+
+    @staticmethod
+    def interview_timing(db, user):
+        """Paired, candidate-reported event times only; never infer dates from receipt."""
+        rows = db.execute(
+            "SELECT a.event_at AS applied_at,i.event_at AS interview_at "
+            "FROM outcomes o "
+            "LEFT JOIN outcome_event_times a ON a.user=o.user AND a.job=o.job "
+            "AND a.stage='applied' "
+            "LEFT JOIN outcome_event_times i ON i.user=o.user AND i.job=o.job "
+            "AND i.stage='interview' "
+            "WHERE o.user=? AND o.stage='interview'", (user,))
+        durations = []
+        missing = reversed_order = total = 0
+        for row in rows:
+            total += 1
+            start, end = row["applied_at"], row["interview_at"]
+            if start is None or end is None:
+                missing += 1
+            elif end < start:
+                reversed_order += 1
+            else:
+                durations.append(end - start)
+        return {"basis": "candidate_reported_event_time", "verified": False,
+                "interviews_reported": total, "paired_interviews": len(durations),
+                "missing_event_times": missing, "out_of_order": reversed_order,
+                "median_applied_to_interview_seconds": median(durations) if durations else None}
+
+    def status(self, user):
+        with self.db() as db:
+            model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
+            counts = {r["stage"]: r["n"] for r in db.execute(
+                "SELECT stage,COUNT(*) n FROM outcomes WHERE user=? GROUP BY stage", (user,))}
+            return {"model_version": model["version"] if model else None,
+                    "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts,
+                    "interview_timing": self.interview_timing(db, user)}
+
+    def health(self):
+        with self.db() as db:
+            row = db.execute("SELECT value FROM state WHERE key='last_cycle'").fetchone()
+            feeds = db.execute("SELECT value FROM state WHERE key='feeds'").fetchone()
+        return {"last_cycle": float(row[0]) if row else None,
+                "feeds": json.loads(feeds[0]) if feeds else {}}
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise ValueError("Feed redirects disabled")
+
+
+def poll(store, feeds):
+    results = {}
+    for source, url in feeds.items():
+        try:
+            with build_opener(NoRedirect()).open(Request(url, headers={"Accept": "application/json"}),
+                                                  timeout=10) as response:
+                raw = response.read(MAX_BODY + 1)
+            if len(raw) > MAX_BODY:
+                raise ValueError("Feed too large")
+            results[source] = {"ingested": store.ingest(source, json.loads(raw))}
+        except Exception as exc:
+            # Never log feed contents, URLs, or user data.
+            results[source] = {"error": type(exc).__name__}
+    with store.db() as db:
+        db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
+                   "SET value=excluded.value", (dump(results),))
+    store.refresh()
+
+
+def configuration():
+    users = json.loads(os.environ.get("RECRUITING_USERS_JSON", "{}"))
+    admin = os.environ.get("RECRUITING_ADMIN_TOKEN", "")
+    if not isinstance(users, dict) or not users or len(users) > 1000:
+        raise ValueError("Configure candidate tokens")
+    tokens = [admin] + list(users.values())
+    if any(not isinstance(t, str) or len(t) < 32 or not t.isascii() or t.startswith("replace-with-") for t in tokens):
+        raise ValueError("All tokens must be distinct random ASCII strings of 32+ characters")
+    if len(set(tokens)) != len(tokens):
+        raise ValueError("Duplicate tokens")
+    for u in users:
+        identifier(u)
+    feeds = json.loads(os.environ.get("RECRUITING_FEEDS_JSON", "{}"))
+    if not isinstance(feeds, dict) or len(feeds) > 10:
+        raise ValueError("Expected at most 10 configured feeds")
+    feeds = {identifier(k): https_url(v) for k, v in feeds.items()}
+    return admin, users, feeds
+
+
+def handler(store, admin, users, interval):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, status, data):
+            raw = dump(data).encode()
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def body(self):
+            length = int(self.headers.get("Content-Length", "-1"))
+            if length < 0 or length > MAX_BODY:
+                raise ValueError("Invalid request size")
+            data = json.loads(self.rfile.read(length))
+            if not isinstance(data, dict):
+                raise ValueError("Expected JSON object")
+            return data
+
+        def dispatch(self):
+            try:
+                if self.path == "/health" and self.command == "GET":
+                    last = store.health()["last_cycle"]
+                    fresh = last is not None and time.time() - last < 3 * interval + 120
+                    return self.reply(200 if fresh else 503, {"healthy": fresh})
+                token = self.headers.get("Authorization", "").removeprefix("Bearer ")
+                if not self.headers.get("Authorization", "").startswith("Bearer ") or not token.isascii():
+                    return self.reply(401, {"error": "Unauthorized"})
+                if hmac.compare_digest(token, admin):
+                    if (self.command, self.path) == ("POST", "/jobs"):
+                        data = self.body()
+                        return self.reply(200, {"ingested": store.ingest(data.get("source"), data.get("jobs"))})
+                    if (self.command, self.path) == ("GET", "/admin/status"):
+                        return self.reply(200, store.health())
+                    return self.reply(404, {"error": "Not found"})
+                user = next((u for u, t in users.items() if hmac.compare_digest(token, t)), None)
+                if user is None:
+                    return self.reply(401, {"error": "Unauthorized"})
+                route = (self.command, self.path)
+                if route == ("PUT", "/profile"):
+                    return self.reply(200, store.save_profile(user, self.body()))
+                if route == ("DELETE", "/profile"):
+                    store.delete_profile(user)
+                    return self.reply(200, {"deleted": True})
+                if route == ("GET", "/recommendations"):
+                    return self.reply(200, {"recommendations": store.recommendations(user)})
+                if route == ("POST", "/feedback"):
+                    return self.reply(200, store.feedback(user, self.body()))
+                if route == ("GET", "/status"):
+                    return self.reply(200, store.status(user))
+                return self.reply(404, {"error": "Not found"})
+            except LookupError:
+                self.reply(404, {"error": "Not found"})
+            except (ValueError, TypeError, KeyError, OverflowError):
+                self.reply(400, {"error": "Invalid request"})
+            except Exception as exc:
+                print("request failed:", type(exc).__name__, flush=True)
+                self.reply(500, {"error": "Internal error"})
+
+        do_GET = do_POST = do_PUT = do_DELETE = dispatch
+    return Handler
+
+
+def main():
+    admin, users, feeds = configuration()
+    interval = max(60, min(3600, int(os.environ.get("RECRUITING_INTERVAL", "300"))))
+    store = Store(os.environ.get("RECRUITING_DB", "./data/recruiting.sqlite3"))
+    stop = threading.Event()
+    def worker():
+        while not stop.is_set():
+            try:
+                poll(store, feeds)
+            except Exception as exc:
+                print("cycle failed:", type(exc).__name__, flush=True)
+            stop.wait(interval)
+    server = ThreadingHTTPServer((os.environ.get("RECRUITING_HOST", "127.0.0.1"),
+                                  int(os.environ.get("RECRUITING_PORT", "8765"))),
+                                 handler(store, admin, users, interval))
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    try:
+        server.serve_forever()
+    finally:
+        stop.set()
+        server.server_close()
+        thread.join(timeout=15)
+
+
+if __name__ == "__main__":
+    main()

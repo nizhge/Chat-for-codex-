@@ -1,0 +1,21 @@
+name: Recruiting agent checks
+on:
+  pull_request:
+    paths: ['recruiting-agent/**', '.github/workflows/recruiting-agent.yml', '.agents/skills/recruiting-agent/**']
+  push:
+    branches: ['feat/recruiting-agent-feedback-loop', 'main']
+    paths: ['recruiting-agent/**', '.github/workflows/recruiting-agent.yml', '.agents/skills/recruiting-agent/**']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Test recruiting worker
+        working-directory: recruiting-agent
+        run: python3 -m unittest -v test_agent

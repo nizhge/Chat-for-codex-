@@ -1,0 +1,18 @@
+services:
+  recruiting:
+    build: .
+    env_file: .env
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - recruiting_data:/data
+    restart: unless-stopped
+    init: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/health',timeout=5)"]
+      interval: 60s
+      timeout: 10s
+      retries: 4
+      start_period: 120s
+volumes:
+  recruiting_data:
