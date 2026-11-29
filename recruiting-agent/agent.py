@@ -23,6 +23,12 @@ MODES = {"any", "remote", "hybrid", "onsite"}
 SATISFACTION_AREAS = ("overall", "matching", "usability", "application_drafts", "reliability")
 SATISFACTION_MIN_RESPONDENTS = 10
 SATISFACTION_TARGET = 0.80
+PROMPT_COOLDOWN = 7 * 86400
+PROMPT_CONTEXTS = {"recommendations_viewed": "matching", "product_used": "overall",
+                   "draft_reviewed": "application_drafts"}
+PROMPT_QUESTIONS = {"matching": "How relevant were these recommendations?",
+                    "overall": "How satisfied are you with the product?",
+                    "application_drafts": "How useful was the application draft?"}
 ID = re.compile(r"^[a-zA-Z0-9_.-]{1,100}$")
 
 
@@ -167,6 +173,11 @@ CREATE TABLE IF NOT EXISTS satisfaction(
   user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
   rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5), created REAL NOT NULL,
   PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_preferences(
+  user TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
+CREATE TABLE IF NOT EXISTS satisfaction_prompts(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL, issued REAL NOT NULL,
+  PRIMARY KEY(user,release,area));
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, version TEXT NOT NULL,
   weights TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
@@ -233,7 +244,8 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
             for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
-                          "model_history", "satisfaction", "profiles"):
+                          "model_history", "satisfaction", "satisfaction_preferences",
+                          "satisfaction_prompts", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
     def feedback(self, user, data):
@@ -395,6 +407,53 @@ class Store:
                 "missing_event_times": missing, "out_of_order": reversed_order,
                 "median_applied_to_interview_seconds": median(durations) if durations else None}
 
+    def satisfaction_preferences(self, user, data=None):
+        """Opt-in for optional in-product prompts, independent of voluntary ratings."""
+        if data is not None and (not isinstance(data, dict) or set(data) != {"enabled"}
+                                 or type(data["enabled"]) is not bool):
+            raise ValueError("Expected boolean enabled")
+        with self.db() as db:
+            if not db.execute("SELECT 1 FROM profiles WHERE user=?", (user,)).fetchone():
+                raise LookupError("Profile not found")
+            if data is not None:
+                db.execute("INSERT INTO satisfaction_preferences VALUES(?,?) "
+                           "ON CONFLICT(user) DO UPDATE SET enabled=excluded.enabled",
+                           (user, int(data["enabled"])))
+            row = db.execute("SELECT enabled FROM satisfaction_preferences WHERE user=?",
+                             (user,)).fetchone()
+            return {"enabled": bool(row and row["enabled"])}
+
+    def satisfaction_prompt(self, user, data):
+        """Reserve one optional question atomically; no outbound messages."""
+        if (not isinstance(data, dict) or set(data) != {"context"} or
+                not isinstance(data["context"], str) or data["context"] not in PROMPT_CONTEXTS):
+            raise ValueError("Expected known prompt context")
+        area = PROMPT_CONTEXTS[data["context"]]
+        with self.db() as db:
+            p = db.execute("SELECT payload FROM profiles WHERE user=?", (user,)).fetchone()
+            if not p:
+                raise LookupError("Profile not found")
+            pref = db.execute("SELECT enabled FROM satisfaction_preferences WHERE user=?",
+                              (user,)).fetchone()
+            if not pref or not pref["enabled"] or json.loads(p["payload"])["paused"]:
+                return {"prompt": None}
+            now = time.time()
+            last = db.execute("SELECT MAX(issued) FROM satisfaction_prompts WHERE user=?",
+                              (user,)).fetchone()[0]
+            if last is not None and now - last < PROMPT_COOLDOWN:
+                return {"prompt": None}
+            if db.execute("SELECT 1 FROM satisfaction WHERE user=? AND release=? AND area=? "
+                          "UNION ALL SELECT 1 FROM satisfaction_prompts "
+                          "WHERE user=? AND release=? AND area=?",
+                          (user, self.release, area, user, self.release, area)).fetchone():
+                return {"prompt": None}
+            db.execute("INSERT INTO satisfaction_prompts VALUES(?,?,?,?)",
+                       (user, self.release, area, now))
+            return {"prompt": {"release": self.release, "area": area,
+                               "question_key": "satisfaction." + area,
+                               "question": PROMPT_QUESTIONS[area],
+                               "rating_min": 1, "rating_max": 5, "skippable": True}}
+
     def satisfaction(self, user, data):
         """Explicit candidate feedback about the deployed product, separate from job ratings."""
         if not isinstance(data, dict) or set(data) != {"release", "area", "rating"}:
@@ -550,6 +609,12 @@ def handler(store, admin, users, interval):
                     return self.reply(200, store.feedback(user, self.body()))
                 if route == ("POST", "/satisfaction"):
                     return self.reply(200, store.satisfaction(user, self.body()))
+                if route == ("GET", "/satisfaction/preferences"):
+                    return self.reply(200, store.satisfaction_preferences(user))
+                if route == ("PUT", "/satisfaction/preferences"):
+                    return self.reply(200, store.satisfaction_preferences(user, self.body()))
+                if route == ("POST", "/satisfaction/prompt"):
+                    return self.reply(200, store.satisfaction_prompt(user, self.body()))
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})
