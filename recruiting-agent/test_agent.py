@@ -79,6 +79,54 @@ class RecruitingTests(unittest.TestCase):
         self.s.refresh()
         self.assertEqual(self.s.recommendations("alice"), [])
 
+    def test_negative_feedback_hides_and_refills_shortlist(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, id=f"job-{i:02d}") for i in range(31)])
+        self.s.refresh()
+        original = self.s.recommendations("alice")
+        self.assertEqual(len(original), 30)
+        dismissed = original[0]
+        feedback = {"recommendation_id": dismissed["recommendation_id"], "rating": 0}
+        self.s.feedback("alice", feedback)
+        self.assertEqual(len(self.s.recommendations("alice")), 29)
+        self.assertEqual(len(self.s.recommendations("bob")), 30)
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.ingest("demo", [dict(self.j, id=f"job-{i:02d}") for i in range(31)])
+        restarted.refresh()
+        current = restarted.recommendations("alice")
+        self.assertEqual(len(current), 30)
+        self.assertNotIn(dismissed["job"]["id"], [r["job"]["id"] for r in current])
+        self.assertEqual(sum(restarted.status("alice")["evaluation"][k]
+                             for k in ("train", "holdout")), 1)
+        # A candidate can undo the rating using the original recommendation ID.
+        restarted.feedback("alice", dict(feedback, rating=1))
+        restarted.refresh()
+        self.assertIn(dismissed["job"]["id"],
+                      [r["job"]["id"] for r in restarted.recommendations("alice")])
+
+    def test_negative_feedback_is_scoped_to_snapshot_and_profile(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]
+        self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 0})
+        self.s.refresh()
+        self.assertEqual(self.s.recommendations("alice"), [])
+        updated = dict(self.j, skills=["python"])
+        self.s.ingest("demo", [updated])
+        self.s.refresh()
+        new = self.s.recommendations("alice")[0]
+        self.assertNotEqual(new["recommendation_id"], old["recommendation_id"])
+        # Same rating and reason, but different evidence: must bind to the new snapshot.
+        self.s.feedback("alice", {"recommendation_id": new["recommendation_id"], "rating": 0})
+        self.assertEqual(self.s.recommendations("alice"), [])
+        self.s.refresh()
+        self.assertEqual(self.s.recommendations("alice"), [])
+        self.s.save_profile("alice", dict(self.p, skills=["python", "sql"]))
+        self.s.refresh()
+        self.assertEqual(len(self.s.recommendations("alice")), 1)
+
     def test_ingest_atomic_and_source_dedup(self):
         with self.assertRaises(ValueError):
             self.s.ingest("demo", [self.j, dict(self.j, id="bad", url="file:///secret")])

@@ -242,12 +242,23 @@ class Store:
                 db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?) "
                            "ON CONFLICT(user,job,rev) DO UPDATE SET rec=excluded.rec,"
                            "rating=excluded.rating,reason=excluded.reason,created=excluded.created "
-                           "WHERE ratings.rating<>excluded.rating OR ratings.reason IS NOT excluded.reason",
+                           "WHERE ratings.rating<>excluded.rating OR ratings.reason IS NOT excluded.reason "
+                           "OR ratings.rec<>excluded.rec",
                            (user, rec["job"], rec["rev"], rec_id, rating, reason, now))
             if outcome:
                 db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",
                            (user, rec["job"], outcome, now))
         return {"accepted": True}
+
+    @staticmethod
+    def dismissed_jobs(db, user):
+        """Negative relevance applies to the rated job content and current profile only."""
+        rows = db.execute(
+            "SELECT f.job,r.snapshot FROM ratings f "
+            "JOIN profiles p ON p.user=f.user AND p.rev=f.rev "
+            "JOIN recommendations r ON r.id=f.rec AND r.user=f.user AND r.rev=f.rev "
+            "WHERE f.user=? AND f.rating=0", (user,))
+        return {r["job"]: json.loads(r["snapshot"])["job"] for r in rows}
 
     def refresh(self):
         now = time.time()
@@ -280,7 +291,10 @@ class Store:
                                    (user, rev, version, dump(weights), dump(report), now))
                 version = digest(weights)
                 ranked = []
+                dismissed = self.dismissed_jobs(db, user)
                 for j in jobs:
+                    if dismissed.get(j["id"]) == j:
+                        continue
                     match = features(p, j)
                     if match:
                         f, base, matched = match
@@ -311,12 +325,14 @@ class Store:
                               "JOIN jobs j ON j.id=r.job WHERE s.user=? AND r.user=? AND j.seen>=? "
                               "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
                               (user, user, time.time()-FRESH_SECONDS))
+            dismissed = self.dismissed_jobs(db, user)
             results = []
             for r in rows:
                 snapshot = json.loads(r["snapshot"])
                 # A source edit can invalidate eligibility, scoring and the draft.
                 # Do not serve the old snapshot or mutate its historical feedback evidence.
-                if snapshot["job"] != json.loads(r["current_job"]):
+                if (snapshot["job"] != json.loads(r["current_job"]) or
+                        dismissed.get(r["job"]) == snapshot["job"]):
                     continue
                 results.append({"recommendation_id": r["id"], "score": round(r["score"], 4),
                                 "model_version": r["version"], **snapshot})
