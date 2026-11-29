@@ -55,6 +55,47 @@ class RecruitingTests(unittest.TestCase):
         self.s.refresh()
         self.assertEqual(len(self.s.recommendations("alice")), 1)
 
+    def test_profile_retry_preserves_shortlist_without_refresh(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        before = self.s.recommendations("alice")
+        self.assertEqual(len(before), 1)
+        self.s.feedback("alice", {"recommendation_id": before[0]["recommendation_id"], "rating": 1})
+        self.s.refresh()
+        before = self.s.recommendations("alice")
+        status = self.s.status("alice")
+        other = self.s.recommendations("bob")
+        equivalent = {"roles": [" Product Manager ", "PRODUCT MANAGER"],
+                      "skills": [" PYTHON ", "python"], "mode": "remote",
+                      "locations": [], "paused": False}
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        for raw in (self.p, equivalent, equivalent):
+            self.assertEqual(restarted.save_profile("alice", raw), profile(self.p))
+            # Deliberately do not refresh between the PUT and read.
+            self.assertEqual(restarted.recommendations("alice"), before)
+            self.assertEqual(restarted.status("alice"), status)
+            self.assertEqual(restarted.recommendations("bob"), other)
+        # Changed preferences and pause transitions still invalidate immediately.
+        changed = dict(self.p, skills=["python", "sql"])
+        restarted.save_profile("alice", changed)
+        self.assertEqual(restarted.recommendations("alice"), [])
+        restarted.refresh()
+        current = restarted.recommendations("alice")
+        self.assertEqual(len(current), 1)
+        self.assertNotEqual(current[0]["recommendation_id"], before[0]["recommendation_id"])
+        self.assertEqual(current[0]["missing_or_unlisted_skills"], [])
+        restarted.save_profile("alice", dict(changed, paused=True))
+        self.assertEqual(restarted.recommendations("alice"), [])
+        restarted.save_profile("alice", dict(changed, paused=True))
+        self.assertEqual(restarted.recommendations("alice"), [])
+        restarted.save_profile("alice", changed)
+        self.assertEqual(restarted.recommendations("alice"), [])
+        restarted.refresh()
+        self.assertEqual(restarted.recommendations("alice"), current)
+        self.assertEqual(restarted.recommendations("bob"), other)
+
     def test_source_edit_invalidates_snapshot_until_refresh(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])

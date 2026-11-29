@@ -204,9 +204,15 @@ class Store:
     def save_profile(self, user, raw):
         p = profile(raw)
         rev = revision(p)
+        payload = dump(p)
         with self.db() as db:
+            current = db.execute("SELECT payload,rev FROM profiles WHERE user=?", (user,)).fetchone()
+            # A retry of an equivalent normalized profile must not empty the shortlist.
+            # Check inside the same transaction as refresh and profile changes.
+            if current and current["payload"] == payload and current["rev"] == rev:
+                return p
             db.execute("INSERT INTO profiles VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET "
-                       "payload=excluded.payload,rev=excluded.rev", (user, dump(p), rev))
+                       "payload=excluded.payload,rev=excluded.rev", (user, payload, rev))
             db.execute("DELETE FROM shortlist WHERE user=?", (user,))
             db.execute("DELETE FROM models WHERE user=? AND rev<>?", (user, rev))
         return p
