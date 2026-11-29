@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from statistics import median
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
@@ -162,6 +163,9 @@ CREATE TABLE IF NOT EXISTS outcomes(user TEXT NOT NULL, job TEXT NOT NULL, stage
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, version TEXT NOT NULL,
   weights TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS outcome_event_times(
+  user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, event_at INTEGER NOT NULL,
+  PRIMARY KEY(user,job,stage));
 """
 
 
@@ -219,6 +223,7 @@ class Store:
 
     def delete_profile(self, user):
         with self.db() as db:
+            db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
             for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
                           "model_history", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
@@ -235,6 +240,10 @@ class Store:
             raise ValueError("Invalid outcome")
         if rating is None and outcome is None:
             raise ValueError("Specify rating or outcome")
+        event_at = data.get("outcome_at")
+        if "outcome_at" in data and (outcome is None or type(event_at) is not int
+                                    or not 0 < event_at <= int(time.time())):
+            raise ValueError("outcome_at must be past or present Unix seconds with an outcome")
         rec_id = data.get("recommendation_id")
         if not isinstance(rec_id, str):
             raise ValueError("Recommendation ID required")
@@ -254,6 +263,13 @@ class Store:
             if outcome:
                 db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",
                            (user, rec["job"], outcome, now))
+                # Legacy receipt times cannot establish when an event happened.
+                # An explicit candidate correction may backfill/replace the reported date.
+                if event_at is not None:
+                    db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?) "
+                               "ON CONFLICT(user,job,stage) DO UPDATE SET event_at=excluded.event_at "
+                               "WHERE outcome_event_times.event_at<>excluded.event_at",
+                               (user, rec["job"], outcome, event_at))
         return {"accepted": True}
 
     @staticmethod
@@ -344,13 +360,41 @@ class Store:
                                 "model_version": r["version"], **snapshot})
             return results
 
+    @staticmethod
+    def interview_timing(db, user):
+        """Paired, candidate-reported event times only; never infer dates from receipt."""
+        rows = db.execute(
+            "SELECT a.event_at AS applied_at,i.event_at AS interview_at "
+            "FROM outcomes o "
+            "LEFT JOIN outcome_event_times a ON a.user=o.user AND a.job=o.job "
+            "AND a.stage='applied' "
+            "LEFT JOIN outcome_event_times i ON i.user=o.user AND i.job=o.job "
+            "AND i.stage='interview' "
+            "WHERE o.user=? AND o.stage='interview'", (user,))
+        durations = []
+        missing = reversed_order = total = 0
+        for row in rows:
+            total += 1
+            start, end = row["applied_at"], row["interview_at"]
+            if start is None or end is None:
+                missing += 1
+            elif end < start:
+                reversed_order += 1
+            else:
+                durations.append(end - start)
+        return {"basis": "candidate_reported_event_time", "verified": False,
+                "interviews_reported": total, "paired_interviews": len(durations),
+                "missing_event_times": missing, "out_of_order": reversed_order,
+                "median_applied_to_interview_seconds": median(durations) if durations else None}
+
     def status(self, user):
         with self.db() as db:
             model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
             counts = {r["stage"]: r["n"] for r in db.execute(
                 "SELECT stage,COUNT(*) n FROM outcomes WHERE user=? GROUP BY stage", (user,))}
             return {"model_version": model["version"] if model else None,
-                    "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts}
+                    "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts,
+                    "interview_timing": self.interview_timing(db, user)}
 
     def health(self):
         with self.db() as db:
