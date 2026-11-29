@@ -55,6 +55,47 @@ class RecruitingTests(unittest.TestCase):
         self.s.refresh()
         self.assertEqual(len(self.s.recommendations("alice")), 1)
 
+    def test_profile_retry_preserves_shortlist_without_refresh(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        before = self.s.recommendations("alice")
+        self.assertEqual(len(before), 1)
+        self.s.feedback("alice", {"recommendation_id": before[0]["recommendation_id"], "rating": 1})
+        self.s.refresh()
+        before = self.s.recommendations("alice")
+        status = self.s.status("alice")
+        other = self.s.recommendations("bob")
+        equivalent = {"roles": [" Product Manager ", "PRODUCT MANAGER"],
+                      "skills": [" PYTHON ", "python"], "mode": "remote",
+                      "locations": [], "paused": False}
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        for raw in (self.p, equivalent, equivalent):
+            self.assertEqual(restarted.save_profile("alice", raw), profile(self.p))
+            # Deliberately do not refresh between the PUT and read.
+            self.assertEqual(restarted.recommendations("alice"), before)
+            self.assertEqual(restarted.status("alice"), status)
+            self.assertEqual(restarted.recommendations("bob"), other)
+        # Changed preferences and pause transitions still invalidate immediately.
+        changed = dict(self.p, skills=["python", "sql"])
+        restarted.save_profile("alice", changed)
+        self.assertEqual(restarted.recommendations("alice"), [])
+        restarted.refresh()
+        current = restarted.recommendations("alice")
+        self.assertEqual(len(current), 1)
+        self.assertNotEqual(current[0]["recommendation_id"], before[0]["recommendation_id"])
+        self.assertEqual(current[0]["missing_or_unlisted_skills"], [])
+        restarted.save_profile("alice", dict(changed, paused=True))
+        self.assertEqual(restarted.recommendations("alice"), [])
+        restarted.save_profile("alice", dict(changed, paused=True))
+        self.assertEqual(restarted.recommendations("alice"), [])
+        restarted.save_profile("alice", changed)
+        self.assertEqual(restarted.recommendations("alice"), [])
+        restarted.refresh()
+        self.assertEqual(restarted.recommendations("alice"), current)
+        self.assertEqual(restarted.recommendations("bob"), other)
+
     def test_source_edit_invalidates_snapshot_until_refresh(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])
@@ -167,6 +208,78 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(self.s.status("alice")["evaluation"]["train"], 0)
         self.assertEqual(self.s.status("alice")["evaluation"]["holdout"], 0)
 
+    def test_interview_timing_uses_only_same_job_reported_dates(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, id=str(i)) for i in range(5)])
+        self.s.refresh()
+        recs = {r["job"]["id"]: r["recommendation_id"] for r in self.s.recommendations("alice")}
+        def report(i, stage, **extra):
+            return self.s.feedback("alice", {"recommendation_id": recs["demo:" + str(i)],
+                                             "outcome": stage, **extra})
+        start = 1700000000
+        # Two valid pairs: 1 and 3 days. Arrival order is irrelevant.
+        report(0, "interview", outcome_at=start + 86400)
+        report(0, "applied", outcome_at=start)
+        report(0, "applied")  # A retry without a date preserves the explicit date.
+        report(1, "applied", outcome_at=start)
+        report(1, "interview", outcome_at=start + 259200)
+        # Old-style records, impossible chronology and a different job's application.
+        report(2, "applied")
+        report(2, "interview")
+        report(3, "applied", outcome_at=start + 100)
+        report(3, "interview", outcome_at=start)
+        report(4, "interview", outcome_at=start)
+        bob = next(r for r in self.s.recommendations("bob") if r["job"]["id"] == "demo:4")
+        self.s.feedback("bob", {"recommendation_id": bob["recommendation_id"],
+                                "outcome": "applied", "outcome_at": start - 100})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        timing = restarted.status("alice")["interview_timing"]
+        self.assertEqual(timing, {"basis": "candidate_reported_event_time", "verified": False,
+                                  "interviews_reported": 5, "paired_interviews": 2,
+                                  "missing_event_times": 2, "out_of_order": 1,
+                                  "median_applied_to_interview_seconds": 172800})
+        self.assertIsNone(restarted.status("bob")["interview_timing"]["median_applied_to_interview_seconds"])
+        # Explicit corrections are allowed and repeated submissions do not create events.
+        report(3, "interview", outcome_at=start + 100)
+        report(3, "interview", outcome_at=start + 100)
+        timing = restarted.status("alice")["interview_timing"]
+        self.assertEqual(timing["paired_interviews"], 3)
+        self.assertEqual(timing["out_of_order"], 0)
+        self.assertEqual(timing["median_applied_to_interview_seconds"], 86400)
+        self.assertEqual(restarted.status("alice")["outcomes"]["interview"], 5)
+        restarted.delete_profile("alice")
+        self.assertEqual(restarted.status("alice")["interview_timing"]["interviews_reported"], 0)
+        with restarted.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_event_times WHERE user='alice'").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_event_times WHERE user='bob'").fetchone()[0], 1)
+
+    def test_outcome_date_validation_and_legacy_database(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        data = {"recommendation_id": self.s.recommendations("alice")[0]["recommendation_id"]}
+        for value in (None, True, 0, -1, 1700000000.5, "1700000000", 2**62):
+            with self.assertRaises(ValueError):
+                self.s.feedback("alice", dict(data, outcome="interview", outcome_at=value))
+        with self.assertRaises(ValueError):
+            self.s.feedback("alice", dict(data, rating=1, outcome_at=1700000000))
+        self.assertEqual(self.s.status("alice")["outcomes"], {})
+        self.s.feedback("alice", dict(data, outcome="applied"))
+        self.s.feedback("alice", dict(data, outcome="interview"))
+        # Simulate upgrading an existing database with receipt-only outcomes.
+        with self.s.db() as db:
+            db.execute("DROP TABLE outcome_event_times")
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        timing = restarted.status("alice")["interview_timing"]
+        self.assertEqual(timing["missing_event_times"], 1)
+        self.assertIsNone(timing["median_applied_to_interview_seconds"])
+        for stage in ("applied", "interview"):
+            restarted.feedback("alice", dict(data, outcome=stage, outcome_at=1700000000))
+        timing = restarted.status("alice")["interview_timing"]
+        self.assertEqual(timing["paired_interviews"], 1)
+        self.assertEqual(timing["median_applied_to_interview_seconds"], 0)
+
     def test_satisfaction_is_release_scoped_and_deduplicated(self):
         store = Store(Path(self.tmp.name) / "sat.sqlite", "release-1")
         self.assertEqual(store.status("u0")["release"], "release-1")
@@ -208,6 +321,43 @@ class RecruitingTests(unittest.TestCase):
         self.assertTrue(self.s.satisfaction("alice", valid)["accepted"])
         self.assertEqual(self.s.status("alice")["outcomes"], {})
         self.assertNotIn("alice", json.dumps(self.s.satisfaction_report()))
+
+
+    def test_release_feedback_and_interview_timing_coexist_after_upgrade(self):
+        # Model the existing PR #1 database before the release-satisfaction table.
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        for user in ("alice", "bob"):
+            rec = self.s.recommendations(user)[0]["recommendation_id"]
+            for stage, stamp in (("applied", 1700000000), ("interview", 1700000100)):
+                self.s.feedback(user, {"recommendation_id": rec, "outcome": stage,
+                                       "outcome_at": stamp})
+        with self.s.db() as db:
+            db.execute("DROP TABLE satisfaction")
+        updated = Store(Path(self.tmp.name) / "data.sqlite", "release-1")
+        for user in ("alice", "bob"):
+            updated.satisfaction(user, {"release": "release-1", "area": "overall", "rating": 4})
+            before = updated.status(user)
+            self.assertEqual(before["release"], "release-1")
+            self.assertEqual(before["interview_timing"]["median_applied_to_interview_seconds"], 100)
+            self.assertFalse(before["interview_timing"]["verified"])
+            self.assertEqual(before["outcomes"], {"applied": 1, "interview": 1})
+            updated.save_profile(user, self.p)
+            self.assertEqual(updated.status(user), before)
+        restarted = Store(Path(self.tmp.name) / "data.sqlite", "release-1")
+        restarted.delete_profile("alice")
+        with restarted.db() as db:
+            for table in ("satisfaction", "outcome_event_times"):
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table + " WHERE user=?",
+                                            ("alice",)).fetchone()[0], 0)
+                self.assertGreater(db.execute("SELECT COUNT(*) FROM " + table + " WHERE user=?",
+                                              ("bob",)).fetchone()[0], 0)
+        self.assertEqual(restarted.status("bob")["interview_timing"]["paired_interviews"], 1)
+        self.assertEqual(restarted.status("alice")["interview_timing"]["paired_interviews"], 0)
+        self.assertEqual(restarted.satisfaction_report()["areas"]["overall"]["state"],
+                         "insufficient_evidence")
 
 
 if __name__ == "__main__":
