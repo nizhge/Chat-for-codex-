@@ -1,0 +1,29 @@
+name: Recruiting customer feedback developer
+on:
+  schedule:
+    - cron: '23 * * * *'
+  workflow_dispatch:
+  issues:
+    types: [labeled]
+permissions:
+  contents: read
+  issues: read
+concurrency:
+  group: recruiting-feedback-dispatch
+  cancel-in-progress: false
+jobs:
+  dispatch:
+    if: ${{ github.ref_name == github.event.repository.default_branch && (github.event_name != 'issues' || github.event.sender.login == github.repository_owner) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Dispatch next owner-approved feedback task (dry run by default)
+        working-directory: recruiting-agent
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RECRUITING_FEEDBACK_AGENT_ENABLED: ${{ vars.RECRUITING_FEEDBACK_AGENT_ENABLED }}
+          RECRUITING_COPILOT_TOKEN: ${{ vars.RECRUITING_FEEDBACK_AGENT_ENABLED == 'true' && secrets.RECRUITING_COPILOT_TOKEN || '' }}
+        run: python3 feedback_dispatch.py

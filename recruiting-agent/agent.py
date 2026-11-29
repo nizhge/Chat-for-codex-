@@ -19,6 +19,9 @@ FRESH_SECONDS = 14 * 86400
 OUTCOMES = {"applied", "reply", "interview", "offer", "rejected", "withdrawn"}
 REASONS = {"wrong_role", "wrong_location", "wrong_skills", "closed", "other"}
 MODES = {"any", "remote", "hybrid", "onsite"}
+SATISFACTION_AREAS = ("overall", "matching", "usability", "application_drafts", "reliability")
+SATISFACTION_MIN_RESPONDENTS = 10
+SATISFACTION_TARGET = 0.80
 ID = re.compile(r"^[a-zA-Z0-9_.-]{1,100}$")
 
 
@@ -159,6 +162,10 @@ CREATE TABLE IF NOT EXISTS ratings(user TEXT NOT NULL, job TEXT NOT NULL, rev TE
   PRIMARY KEY(user,job,rev));
 CREATE TABLE IF NOT EXISTS outcomes(user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL,
   created REAL NOT NULL, PRIMARY KEY(user,job,stage));
+CREATE TABLE IF NOT EXISTS satisfaction(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
+  rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5), created REAL NOT NULL,
+  PRIMARY KEY(user,release,area));
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, version TEXT NOT NULL,
   weights TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
@@ -166,8 +173,9 @@ CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, 
 
 
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, release="development"):
         self.path = str(path)
+        self.release = identifier(release)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
             db.executescript(SCHEMA)
@@ -214,7 +222,7 @@ class Store:
     def delete_profile(self, user):
         with self.db() as db:
             for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
-                          "model_history", "profiles"):
+                          "model_history", "satisfaction", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
     def feedback(self, user, data):
@@ -338,12 +346,51 @@ class Store:
                                 "model_version": r["version"], **snapshot})
             return results
 
+    def satisfaction(self, user, data):
+        """Explicit candidate feedback about the deployed product, separate from job ratings."""
+        if not isinstance(data, dict) or set(data) != {"release", "area", "rating"}:
+            raise ValueError("Expected release, area and rating only")
+        if data["release"] != self.release:
+            raise ValueError("Feedback release does not match the current service")
+        area, rating = data["area"], data["rating"]
+        if area not in SATISFACTION_AREAS or type(rating) is not int or not 1 <= rating <= 5:
+            raise ValueError("Invalid satisfaction area or rating")
+        with self.db() as db:
+            if not db.execute("SELECT 1 FROM profiles WHERE user=?", (user,)).fetchone():
+                raise LookupError("Profile not found")
+            db.execute("INSERT INTO satisfaction VALUES(?,?,?,?,?) "
+                       "ON CONFLICT(user,release,area) DO UPDATE SET "
+                       "rating=excluded.rating,created=excluded.created "
+                       "WHERE satisfaction.rating<>excluded.rating",
+                       (user, self.release, area, rating, time.time()))
+        return {"accepted": True, "release": self.release}
+
+    def satisfaction_report(self):
+        """Private release-level aggregates. Missing/undersized cohorts are not success."""
+        with self.db() as db:
+            rows = db.execute("SELECT area,COUNT(*) n,SUM(rating>=4) positive,"
+                              "SUM(rating<=2) negative FROM satisfaction "
+                              "WHERE release=? GROUP BY area", (self.release,)).fetchall()
+        grouped = {r["area"]: r for r in rows}
+        areas = {}
+        for area in SATISFACTION_AREAS:
+            r = grouped.get(area)
+            if not r or r["n"] < SATISFACTION_MIN_RESPONDENTS:
+                areas[area] = {"state": "insufficient_evidence"}
+                continue
+            ratio = r["positive"] / r["n"]
+            areas[area] = {"state": "target_met" if ratio >= SATISFACTION_TARGET else "needs_improvement",
+                           "respondents": r["n"], "positive_share": round(ratio, 4),
+                           "negative_share": round(r["negative"] / r["n"], 4)}
+        return {"release": self.release, "target_positive_share": SATISFACTION_TARGET,
+                "min_respondents": SATISFACTION_MIN_RESPONDENTS, "areas": areas}
+
     def status(self, user):
         with self.db() as db:
             model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
             counts = {r["stage"]: r["n"] for r in db.execute(
                 "SELECT stage,COUNT(*) n FROM outcomes WHERE user=? GROUP BY stage", (user,))}
-            return {"model_version": model["version"] if model else None,
+            return {"release": self.release, "model_version": model["version"] if model else None,
                     "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts}
 
     def health(self):
@@ -435,6 +482,8 @@ def handler(store, admin, users, interval):
                         return self.reply(200, {"ingested": store.ingest(data.get("source"), data.get("jobs"))})
                     if (self.command, self.path) == ("GET", "/admin/status"):
                         return self.reply(200, store.health())
+                    if (self.command, self.path) == ("GET", "/admin/satisfaction"):
+                        return self.reply(200, store.satisfaction_report())
                     return self.reply(404, {"error": "Not found"})
                 user = next((u for u, t in users.items() if hmac.compare_digest(token, t)), None)
                 if user is None:
@@ -449,6 +498,8 @@ def handler(store, admin, users, interval):
                     return self.reply(200, {"recommendations": store.recommendations(user)})
                 if route == ("POST", "/feedback"):
                     return self.reply(200, store.feedback(user, self.body()))
+                if route == ("POST", "/satisfaction"):
+                    return self.reply(200, store.satisfaction(user, self.body()))
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})
@@ -467,7 +518,8 @@ def handler(store, admin, users, interval):
 def main():
     admin, users, feeds = configuration()
     interval = max(60, min(3600, int(os.environ.get("RECRUITING_INTERVAL", "300"))))
-    store = Store(os.environ.get("RECRUITING_DB", "./data/recruiting.sqlite3"))
+    store = Store(os.environ.get("RECRUITING_DB", "./data/recruiting.sqlite3"),
+                  os.environ.get("RECRUITING_RELEASE", "development"))
     stop = threading.Event()
     def worker():
         while not stop.is_set():

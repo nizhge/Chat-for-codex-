@@ -167,6 +167,48 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(self.s.status("alice")["evaluation"]["train"], 0)
         self.assertEqual(self.s.status("alice")["evaluation"]["holdout"], 0)
 
+    def test_satisfaction_is_release_scoped_and_deduplicated(self):
+        store = Store(Path(self.tmp.name) / "sat.sqlite", "release-1")
+        self.assertEqual(store.status("u0")["release"], "release-1")
+        for i in range(10):
+            user = "u" + str(i)
+            store.save_profile(user, self.p)
+            data = {"release": "release-1", "area": "overall", "rating": 1 if i < 3 else 5}
+            for _ in range(2):
+                store.satisfaction(user, data)
+            if i == 8:
+                self.assertEqual(store.satisfaction_report()["areas"]["overall"],
+                                 {"state": "insufficient_evidence"})
+        result = store.satisfaction_report()["areas"]["overall"]
+        self.assertEqual(result["respondents"], 10)
+        self.assertEqual(result["positive_share"], .7)
+        self.assertEqual(result["state"], "needs_improvement")
+        restarted = Store(Path(self.tmp.name) / "sat.sqlite", "release-1")
+        restarted.satisfaction("u0", {"release": "release-1", "area": "overall", "rating": 5})
+        self.assertEqual(restarted.satisfaction_report()["areas"]["overall"]["state"], "target_met")
+        self.assertEqual(restarted.satisfaction_report()["areas"]["overall"]["respondents"], 10)
+        newer = Store(Path(self.tmp.name) / "sat.sqlite", "release-2")
+        self.assertEqual(newer.satisfaction_report()["areas"]["overall"]["state"],
+                         "insufficient_evidence")
+        with self.assertRaises(ValueError):
+            newer.satisfaction("u0", {"release": "release-1", "area": "overall", "rating": 5})
+        restarted.delete_profile("u0")
+        self.assertEqual(restarted.satisfaction_report()["areas"]["overall"]["state"],
+                         "insufficient_evidence")
+
+    def test_satisfaction_rejects_non_structured_or_unscoped_feedback(self):
+        self.s.save_profile("alice", self.p)
+        valid = {"release": "development", "area": "usability", "rating": 3}
+        for bad in [dict(valid, rating=True), dict(valid, rating=6), dict(valid, area="private text"),
+                    dict(valid, message="raw text"), dict(valid, user="bob"), dict(valid, release="other")]:
+            with self.assertRaises(ValueError):
+                self.s.satisfaction("alice", bad)
+        with self.assertRaises(LookupError):
+            self.s.satisfaction("unknown", valid)
+        self.assertTrue(self.s.satisfaction("alice", valid)["accepted"])
+        self.assertEqual(self.s.status("alice")["outcomes"], {})
+        self.assertNotIn("alice", json.dumps(self.s.satisfaction_report()))
+
 
 if __name__ == "__main__":
     unittest.main()

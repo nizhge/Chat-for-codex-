@@ -18,4 +18,4 @@ jobs:
           persist-credentials: false
       - name: Test recruiting worker
         working-directory: recruiting-agent
-        run: python3 -m unittest -v test_agent
+        run: python3 -m unittest discover -v
