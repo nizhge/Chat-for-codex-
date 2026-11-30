@@ -29,6 +29,19 @@ PROMPT_CONTEXTS = {"recommendations_viewed": "matching", "product_used": "overal
 PROMPT_QUESTIONS = {"matching": "How relevant were these recommendations?",
                     "overall": "How satisfied are you with the product?",
                     "application_drafts": "How useful was the application draft?"}
+# Fixed hypotheses, not user-authored text or proven root causes.
+IMPROVEMENT_HYPOTHESES = {
+    "matching": ("Investigate recommendation relevance",
+                 "Reproduce a specific mismatch with synthetic candidate/job fixtures; compare ranking and hard filters before and after."),
+    "usability": ("Investigate candidate workflow friction",
+                  "Identify a concrete blocked or confusing interaction; demonstrate the fix with a client or HTTP regression test."),
+    "application_drafts": ("Investigate usefulness of application drafts",
+                           "Reproduce a specific draft deficiency; test that the draft is grounded in declared skills and remains editable."),
+    "reliability": ("Investigate service reliability",
+                    "Reproduce a specific failure; test recovery, persistence and isolation without exposing candidate data."),
+    "overall": ("Investigate overall candidate satisfaction",
+                "Identify a concrete, independently reproducible product defect or gap before changing code; add a regression test."),
+}
 ID = re.compile(r"^[a-zA-Z0-9_.-]{1,100}$")
 
 
@@ -493,6 +506,38 @@ class Store:
         return {"release": self.release, "target_positive_share": SATISFACTION_TARGET,
                 "min_respondents": SATISFACTION_MIN_RESPONDENTS, "areas": areas}
 
+    def improvement_candidates(self):
+        """Private, read-only triage; never create an issue or disclose individual answers."""
+        report = self.satisfaction_report()
+        candidates = []
+        for area, result in report["areas"].items():
+            if result["state"] != "needs_improvement":
+                continue
+            title, test = IMPROVEMENT_HYPOTHESES[area]
+            candidates.append({
+                # Stable across releases so a maintainer can reuse an open task.
+                "dedup_key": "recruiting-satisfaction:" + area,
+                "area": area,
+                "private_evidence": dict(result),
+                # Constant templates deliberately exclude release IDs and aggregate values.
+                "issue_draft": {
+                    "title": title,
+                    "body": ("Hypothesis requiring maintainer validation, not a diagnosed defect. "
+                             + test + " Do not expose candidate data or send applications. "
+                             "After reviewed release, collect new opt-in ratings for this area; "
+                             "CI alone does not establish satisfaction."),
+                },
+            })
+        candidates.sort(key=lambda c: (c["private_evidence"]["positive_share"],
+                                       -c["private_evidence"]["respondents"], c["area"]))
+        return {"release": report["release"], "target_positive_share": report["target_positive_share"],
+                "min_respondents": report["min_respondents"],
+                "state": ("review_required" if candidates else
+                          "insufficient_evidence" if any(
+                              r["state"] == "insufficient_evidence" for r in report["areas"].values())
+                          else "targets_met_in_reported_cohort"),
+                "candidates": candidates}
+
     def status(self, user):
         with self.db() as db:
             model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
@@ -593,6 +638,8 @@ def handler(store, admin, users, interval):
                         return self.reply(200, store.health())
                     if (self.command, self.path) == ("GET", "/admin/satisfaction"):
                         return self.reply(200, store.satisfaction_report())
+                    if (self.command, self.path) == ("GET", "/admin/improvement-candidates"):
+                        return self.reply(200, store.improvement_candidates())
                     return self.reply(404, {"error": "Not found"})
                 user = next((u for u, t in users.items() if hmac.compare_digest(token, t)), None)
                 if user is None:

@@ -126,6 +126,62 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/satisfaction/preferences", user="b"),
                          (200, {"enabled": False}))
 
+    def test_improvement_candidates_private_threshold_and_priorities(self):
+        route = "/admin/improvement-candidates"
+        for user, status in [("a", 404), ("b", 404), ("invalid", 401)]:
+            self.assertEqual(self.request("GET", route, user=user)[0], status)
+        empty = self.request("GET", route, user="admin")[1]
+        self.assertEqual(empty["state"], "insufficient_evidence")
+        self.assertEqual(empty["candidates"], [])
+        for i in range(10):
+            user = "synthetic-private-" + str(i)
+            self.store.save_profile(user, self.profile)
+            for area, rating in [("matching", 5 if i < 3 else 1),
+                                 ("usability", 5 if i < 6 else 2),
+                                 ("overall", 5)]:
+                self.store.satisfaction(user, {"release": "release-1", "area": area, "rating": rating})
+            if i < 9:
+                self.store.satisfaction(user, {"release": "release-1", "area": "reliability", "rating": 1})
+            if i == 8:
+                self.assertEqual(self.request("GET", route, user="admin")[1]["candidates"], [])
+        result = self.request("GET", route, user="admin")[1]
+        self.assertEqual(result["state"], "review_required")
+        self.assertEqual([c["area"] for c in result["candidates"]], ["matching", "usability"])
+        first = result["candidates"][0]
+        self.assertEqual(first["private_evidence"]["positive_share"], .3)
+        self.assertEqual(first["dedup_key"], "recruiting-satisfaction:matching")
+        self.assertNotIn("synthetic-private-", json.dumps(result))
+        self.assertNotIn("release-1", json.dumps(first["issue_draft"]))
+        self.assertNotIn("positive_share", json.dumps(first["issue_draft"]))
+        self.assertEqual(result, self.request("GET", route, user="admin")[1])
+        restarted = Store(Path(self.tmp.name) / "db.sqlite", "release-1")
+        self.assertEqual(result, restarted.improvement_candidates())
+        # A correction does not inflate sample size. Exactly 80% meets the target.
+        for i in range(3, 8):
+            restarted.satisfaction("synthetic-private-" + str(i),
+                                   {"release": "release-1", "area": "matching", "rating": 5})
+        self.assertEqual([c["area"] for c in restarted.improvement_candidates()["candidates"]], ["usability"])
+        newer = Store(Path(self.tmp.name) / "db.sqlite", "release-2")
+        self.assertEqual(newer.improvement_candidates()["state"], "insufficient_evidence")
+        self.assertEqual(newer.improvement_candidates()["candidates"], [])
+        # Deletion suppresses a now undersized cohort rather than retaining a task.
+        restarted.delete_profile("synthetic-private-0")
+        self.assertEqual(restarted.improvement_candidates()["candidates"], [])
+
+    def test_improvement_candidates_all_targets_require_all_areas(self):
+        for i in range(10):
+            user = "fixture-" + str(i)
+            self.store.save_profile(user, self.profile)
+            for area in ("overall", "matching", "usability", "application_drafts"):
+                self.store.satisfaction(user, {"release": "release-1", "area": area, "rating": 5})
+        self.assertEqual(self.store.improvement_candidates()["state"], "insufficient_evidence")
+        for i in range(10):
+            self.store.satisfaction("fixture-" + str(i),
+                                    {"release": "release-1", "area": "reliability", "rating": 4})
+        result = self.store.improvement_candidates()
+        self.assertEqual(result["state"], "targets_met_in_reported_cohort")
+        self.assertEqual(result["candidates"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
