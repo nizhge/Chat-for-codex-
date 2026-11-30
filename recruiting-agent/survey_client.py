@@ -1,0 +1,211 @@
+"""Optional synchronous candidate survey reference client; no Telegram dependency."""
+import argparse
+import getpass
+import json
+import os
+from urllib.parse import urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+
+CONTEXTS = ("recommendations_viewed", "product_used", "draft_reviewed")
+QUESTIONS_RU = {
+    "satisfaction.matching": "Насколько тебе подходят эти вакансии?",
+    "satisfaction.overall": "Насколько ты доволен сервисом?",
+    "satisfaction.application_drafts": "Насколько полезен текст отклика?",
+}
+REASONS_RU = {
+    "not_enough_value": "Мало пользы", "missing_feature": "Не хватает функции",
+    "difficult_to_use": "Неудобно пользоваться", "wrong_role": "Не та должность",
+    "wrong_location": "Не та локация", "wrong_skills": "Не те навыки",
+    "outdated_vacancies": "Устаревшие вакансии", "confusing_navigation": "Непонятная навигация",
+    "too_many_steps": "Слишком много действий", "unclear_next_step": "Непонятно, что делать дальше",
+    "generic_text": "Шаблонный текст", "inaccurate_content": "Неточности",
+    "difficult_to_edit": "Сложно редактировать", "slow_response": "Медленная работа",
+    "error": "Ошибка", "lost_progress": "Потерян прогресс", "other": "Другое",
+}
+
+
+class NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        raise ValueError("Redirects are disabled")
+
+
+class CandidateAPI:
+    """Use a candidate token only, over HTTPS or an explicit loopback connection."""
+    def __init__(self, origin, token):
+        p = urlsplit(origin)
+        if (not p.hostname or p.username or p.password or p.query or p.fragment
+                or p.path not in ("", "/") or
+                (p.scheme != "https" and not (p.scheme == "http" and p.hostname in
+                                               ("127.0.0.1", "::1", "localhost")))):
+            raise ValueError("Expected HTTPS or loopback HTTP origin")
+        if not isinstance(token, str) or not token.isascii() or not token or any(
+                ord(c) <= 32 or ord(c) == 127 for c in token):
+            raise ValueError("Invalid candidate token")
+        self.origin = origin.rstrip("/")
+        self.token = token
+
+    def request(self, method, path, data=None):
+        if (method, path) not in {
+            ("GET", "/status"), ("GET", "/satisfaction/preferences"),
+            ("PUT", "/satisfaction/preferences"), ("POST", "/satisfaction/prompt"),
+            ("POST", "/satisfaction"),
+        }:
+            raise ValueError("Unsupported client route")
+        request = Request(self.origin + path, method=method,
+                          data=None if data is None else json.dumps(data).encode(),
+                          headers={"Authorization": "Bearer " + self.token,
+                                   "Content-Type": "application/json", "Accept": "application/json"})
+        with build_opener(NoRedirect()).open(request, timeout=10) as response:
+            raw = response.read(1_048_577)
+        if len(raw) > 1_048_576:
+            raise ValueError("Response too large")
+        result = json.loads(raw)
+        if not isinstance(result, dict):
+            raise ValueError("Invalid API response")
+        return result
+
+
+class SurveySession:
+    """One short-lived interaction per authenticated candidate, not a background poller.
+
+    The caller owns session identity and serializes callbacks. Do not share an instance
+    between candidates or persist callbacks across a user/session switch.
+    """
+    def __init__(self, api):
+        self.api = api
+        self.pending = None
+        self.generation = 0
+
+    def skip(self):
+        self.pending = None
+        self.generation += 1
+
+    def preferences(self):
+        return self.api.request("GET", "/satisfaction/preferences")["enabled"] is True
+
+    def consent(self, enabled):
+        if type(enabled) is not bool:
+            raise ValueError("Expected boolean")
+        self.skip()
+        return self.api.request("PUT", "/satisfaction/preferences", {"enabled": enabled})
+
+    def current(self, release):
+        return (self.preferences() and
+                self.api.request("GET", "/status")["release"] == release)
+
+    def begin(self, context):
+        if context not in CONTEXTS:
+            raise ValueError("Unknown context")
+        self.skip()
+        if not self.preferences():
+            return None
+        prompt = self.api.request("POST", "/satisfaction/prompt", {"context": context})["prompt"]
+        if not prompt or not self.current(prompt["release"]):
+            return None
+        self.pending = ("rating", self.generation, prompt)
+        return self.generation, prompt
+
+    def take(self, phase, generation):
+        if not self.pending or self.pending[:2] != (phase, generation):
+            raise ValueError("Inactive survey interaction")
+        payload = self.pending[2]
+        self.skip()  # Consume before I/O; never replay automatically on an uncertain response.
+        if not self.current(payload["release"]):
+            raise ValueError("Survey no longer current or enabled")
+        return payload
+
+    def rate(self, generation, rating):
+        if type(rating) is not int or not 1 <= rating <= 5:
+            raise ValueError("Expected rating 1–5")
+        prompt = self.take("rating", generation)
+        result = self.api.request("POST", "/satisfaction", {
+            "release": prompt["release"], "area": prompt["area"], "rating": rating})
+        if result.get("accepted") is not True or result.get("release") != prompt["release"]:
+            raise ValueError("Rating receipt not confirmed")
+        follow = result.get("follow_up")
+        if follow and self.current(prompt["release"]):
+            if (follow["release"], follow["area"], follow["rating"]) != (
+                    prompt["release"], prompt["area"], rating):
+                raise ValueError("Unexpected follow-up identity")
+            self.pending = ("reason", self.generation, follow)
+            return self.generation, follow
+        return None
+
+    def reason(self, generation, code):
+        if (not self.pending or self.pending[:2] != ("reason", generation)
+                or code not in self.pending[2]["reason_codes"]):
+            raise ValueError("Invalid or stale reason")
+        follow = self.take("reason", generation)
+        result = self.api.request("POST", "/satisfaction", {
+            "release": follow["release"], "area": follow["area"],
+            "rating": follow["rating"], "reason": code})
+        if result.get("accepted") is not True or result.get("release") != follow["release"]:
+            raise ValueError("Reason receipt not confirmed")
+        return result
+
+
+def run_interaction(session, context, lang="ru", ask=input, show=print):
+    """Render a single in-context question, with explicit consent, skip and opt-out."""
+    ru = lang == "ru"
+    if not session.preferences():
+        choice = ask("Разрешить редкие вопросы о сервисе? [y/N] " if ru else
+                     "Allow occasional product questions? [y/N] ").strip().lower()
+        if choice != "y":
+            return
+        session.consent(True)
+    item = session.begin(context)
+    if not item:
+        return
+    generation, prompt = item
+    show(QUESTIONS_RU.get(prompt["question_key"], prompt["question"]) if ru else prompt["question"])
+    choice = ask("1–5 (1 плохо, 5 отлично), s — пропустить, x — отключить: " if ru else
+                 "1–5 (1 poor, 5 excellent), s skip, x opt out: ").strip().lower()
+    if choice == "x":
+        session.consent(False)
+        return
+    if choice not in ("1", "2", "3", "4", "5"):
+        session.skip()
+        return
+    item = session.rate(generation, int(choice))
+    show("Спасибо, оценка сохранена." if ru else "Thanks, rating saved.")
+    if not item:
+        return
+    generation, follow = item
+    show("Что можно улучшить?" if ru else follow["question"])
+    codes = follow["reason_codes"]
+    for index, code in enumerate(codes, 1):
+        show(f"{index}. " + (REASONS_RU.get(code, code) if ru else code.replace("_", " ")))
+    choice = ask("Номер причины, s — пропустить, x — отключить: " if ru else
+                 "Reason number, s skip, x opt out: ").strip().lower()
+    if choice == "x":
+        session.consent(False)
+    elif choice in tuple(str(i) for i in range(1, len(codes) + 1)):
+        session.reason(generation, codes[int(choice) - 1])
+        show("Спасибо, причина сохранена." if ru else "Thanks, reason saved.")
+    else:
+        session.skip()
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Optional candidate survey reference")
+    parser.add_argument("context", choices=CONTEXTS + ("opt-out",))
+    parser.add_argument("--origin", default="http://127.0.0.1:8765")
+    parser.add_argument("--lang", choices=("ru", "en"), default="ru")
+    args = parser.parse_args()
+    try:
+        token = os.environ.get("RECRUITING_CANDIDATE_TOKEN") or getpass.getpass("Candidate token: ")
+        session = SurveySession(CandidateAPI(args.origin, token))
+        if args.context == "opt-out":
+            session.consent(False)
+            print("Optional surveys disabled.")
+        else:
+            run_interaction(session, args.context, args.lang)
+    except (Exception, KeyboardInterrupt) as exc:
+        # Never print tokens, response bodies, URLs or candidate payloads.
+        print("Survey interrupted:", type(exc).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
