@@ -119,7 +119,8 @@ class SurveySession:
             raise ValueError("Expected rating 1–5")
         prompt = self.take("rating", generation)
         result = self.api.request("POST", "/satisfaction", {
-            "release": prompt["release"], "area": prompt["area"], "rating": rating})
+            "release": prompt["release"], "area": prompt["area"], "rating": rating,
+            "interaction_token": prompt["interaction_token"]})
         if result.get("accepted") is not True or result.get("release") != prompt["release"]:
             raise ValueError("Rating receipt not confirmed")
         follow = result.get("follow_up")
@@ -138,7 +139,8 @@ class SurveySession:
         follow = self.take("reason", generation)
         result = self.api.request("POST", "/satisfaction", {
             "release": follow["release"], "area": follow["area"],
-            "rating": follow["rating"], "reason": code})
+            "rating": follow["rating"], "reason": code,
+            "interaction_token": follow["interaction_token"]})
         if result.get("accepted") is not True or result.get("release") != follow["release"]:
             raise ValueError("Reason receipt not confirmed")
         return result

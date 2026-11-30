@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -202,6 +203,10 @@ CREATE TABLE IF NOT EXISTS satisfaction_preferences(
 CREATE TABLE IF NOT EXISTS satisfaction_prompts(
   user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL, issued REAL NOT NULL,
   PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_interactions(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
+  token TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('rating','reason')),
+  PRIMARY KEY(user,release,area));
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, version TEXT NOT NULL,
   weights TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
@@ -209,6 +214,10 @@ CREATE TABLE IF NOT EXISTS outcome_event_times(
   user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, event_at INTEGER NOT NULL,
   PRIMARY KEY(user,job,stage));
 """
+
+
+class StaleInteraction(Exception):
+    """An optional survey callback no longer refers to the active interaction."""
 
 
 class Store:
@@ -262,6 +271,8 @@ class Store:
                        "payload=excluded.payload,rev=excluded.rev", (user, payload, rev))
             db.execute("DELETE FROM shortlist WHERE user=?", (user,))
             db.execute("DELETE FROM models WHERE user=? AND rev<>?", (user, rev))
+            if p["paused"]:
+                db.execute("DELETE FROM satisfaction_interactions WHERE user=?", (user,))
         return p
 
     def delete_profile(self, user):
@@ -269,7 +280,7 @@ class Store:
             db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
             for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
                           "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
-                          "satisfaction_prompts", "profiles"):
+                          "satisfaction_prompts", "satisfaction_interactions", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
     def feedback(self, user, data):
@@ -443,6 +454,8 @@ class Store:
                 db.execute("INSERT INTO satisfaction_preferences VALUES(?,?) "
                            "ON CONFLICT(user) DO UPDATE SET enabled=excluded.enabled",
                            (user, int(data["enabled"])))
+                if not data["enabled"]:
+                    db.execute("DELETE FROM satisfaction_interactions WHERE user=?", (user,))
             row = db.execute("SELECT enabled FROM satisfaction_preferences WHERE user=?",
                              (user,)).fetchone()
             return {"enabled": bool(row and row["enabled"])}
@@ -473,7 +486,10 @@ class Store:
                 return {"prompt": None}
             db.execute("INSERT INTO satisfaction_prompts VALUES(?,?,?,?)",
                        (user, self.release, area, now))
-            return {"prompt": {"release": self.release, "area": area,
+            token = secrets.token_hex(24)
+            db.execute("INSERT INTO satisfaction_interactions VALUES(?,?,?,?,?)",
+                       (user, self.release, area, token, "rating"))
+            return {"prompt": {"release": self.release, "area": area, "interaction_token": token,
                                "question_key": "satisfaction." + area,
                                "question": PROMPT_QUESTIONS[area],
                                "rating_min": 1, "rating_max": 5, "skippable": True}}
@@ -482,7 +498,7 @@ class Store:
         """Explicit rating with an optional structured reason for a non-positive response."""
         required = {"release", "area", "rating"}
         if (not isinstance(data, dict) or not required <= set(data)
-                or set(data) - required - {"reason"}):
+                or set(data) - required - {"reason", "interaction_token"}):
             raise ValueError("Expected release, area, rating and optional reason")
         if data["release"] != self.release:
             raise ValueError("Feedback release does not match the current service")
@@ -494,11 +510,30 @@ class Store:
                                    or reason not in SATISFACTION_REASONS[area]):
             raise ValueError("Invalid satisfaction reason")
         key = (user, self.release, area)
+        guarded = "interaction_token" in data
+        token = data.get("interaction_token")
+        if guarded and (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{48}", token)):
+            raise ValueError("Invalid interaction token")
+        next_token = None
         with self.db() as db:
-            if not db.execute("SELECT 1 FROM profiles WHERE user=?", (user,)).fetchone():
+            p = db.execute("SELECT payload FROM profiles WHERE user=?", (user,)).fetchone()
+            if not p:
                 raise LookupError("Profile not found")
             previous = db.execute("SELECT rating FROM satisfaction WHERE user=? AND release=? AND area=?",
                                   key).fetchone()
+            if guarded:
+                pref = db.execute("SELECT enabled FROM satisfaction_preferences WHERE user=?", (user,)).fetchone()
+                active = db.execute("SELECT token,phase FROM satisfaction_interactions "
+                                    "WHERE user=? AND release=? AND area=?", key).fetchone()
+                phase = "reason" if "reason" in data else "rating"
+                if (not pref or not pref["enabled"] or json.loads(p["payload"])["paused"]
+                        or not active or active["token"] != token or active["phase"] != phase
+                        or (phase == "rating" and previous)
+                        or (phase == "reason" and (reason is None or not previous
+                                                   or previous["rating"] != rating))):
+                    raise StaleInteraction()
+            # Any accepted direct answer or guarded callback invalidates older callbacks.
+            db.execute("DELETE FROM satisfaction_interactions WHERE user=? AND release=? AND area=?", key)
             db.execute("INSERT INTO satisfaction VALUES(?,?,?,?,?) "
                        "ON CONFLICT(user,release,area) DO UPDATE SET "
                        "rating=excluded.rating,created=excluded.created "
@@ -515,6 +550,10 @@ class Store:
                            (*key, reason))
             saved = db.execute("SELECT 1 FROM satisfaction_reasons WHERE user=? AND release=? AND area=?",
                                key).fetchone()
+            if guarded and "reason" not in data and rating <= 3 and not saved:
+                next_token = secrets.token_hex(24)
+                db.execute("INSERT INTO satisfaction_interactions VALUES(?,?,?,?,?)",
+                           (*key, next_token, "reason"))
         result = {"accepted": True, "release": self.release}
         if rating <= 3 and not saved:
             # Render only in the current voluntary rating interaction; no message is sent.
@@ -523,6 +562,8 @@ class Store:
                                    "question": "What could we improve?",
                                    "reason_codes": list(SATISFACTION_REASONS[area]),
                                    "skippable": True}
+            if next_token is not None:
+                result["follow_up"]["interaction_token"] = next_token
         return result
 
     def satisfaction_report(self):
@@ -716,6 +757,8 @@ def handler(store, admin, users, interval):
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})
+            except StaleInteraction:
+                self.reply(409, {"error": "Survey interaction no longer active"})
             except LookupError:
                 self.reply(404, {"error": "Not found"})
             except (ValueError, TypeError, KeyError, OverflowError):

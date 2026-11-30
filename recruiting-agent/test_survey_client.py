@@ -4,6 +4,8 @@ import threading
 import unittest
 from pathlib import Path
 from http.server import ThreadingHTTPServer
+from urllib.error import HTTPError
+from concurrent.futures import ThreadPoolExecutor
 
 from agent import Store, handler
 from survey_client import CandidateAPI, SurveySession, run_interaction
@@ -76,6 +78,67 @@ class SurveyClientTests(unittest.TestCase):
         with self.store.db() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT reason FROM satisfaction_reasons").fetchone()[0], "wrong_role")
+
+    def assert_conflict(self, api, data):
+        with self.assertRaises(HTTPError) as caught:
+            api.request("POST", "/satisfaction", data)
+        self.assertEqual(caught.exception.code, 409)
+
+    def test_server_rejects_prompt_after_opt_out_even_if_reenabled(self):
+        self.a.consent(True)
+        _, prompt = self.a.begin("product_used")
+        data = dict(release=prompt["release"], area=prompt["area"], rating=5,
+                    interaction_token=prompt["interaction_token"])
+        self.store.satisfaction_preferences("a", {"enabled": False})
+        self.assert_conflict(self.a.api, data)
+        self.store.satisfaction_preferences("a", {"enabled": True})
+        self.assert_conflict(self.a.api, data)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 0)
+        # A deliberate voluntary answer is still allowed without an interaction token.
+        self.a.api.request("POST", "/satisfaction", dict(release="release-1", area="overall", rating=4))
+
+    def test_stale_followup_cannot_overwrite_newer_answer_even_after_aba(self):
+        self.a.consent(True)
+        generation, _ = self.a.begin("recommendations_viewed")
+        follow_gen, follow = self.a.rate(generation, 2)
+        data = dict(release=follow["release"], area=follow["area"], rating=2,
+                    reason="wrong_role", interaction_token=follow["interaction_token"])
+        self.assert_conflict(self.b.api, data)
+        for rating in (5, 2):
+            self.a.api.request("POST", "/satisfaction",
+                               dict(release="release-1", area="matching", rating=rating))
+        self.assert_conflict(self.a.api, data)
+        with self.assertRaises(HTTPError) as caught:
+            self.a.reason(follow_gen, "wrong_role")
+        self.assertEqual(caught.exception.code, 409)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT rating FROM satisfaction").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_reasons").fetchone()[0], 0)
+
+    def test_prompt_callback_is_atomic_one_shot_and_survives_restart(self):
+        self.a.consent(True)
+        _, prompt = self.a.begin("draft_reviewed")
+        data = dict(release=prompt["release"], area=prompt["area"], rating=3,
+                    interaction_token=prompt["interaction_token"])
+        reopened = Store(self.store.path, "release-1")
+        def submit(_):
+            try:
+                return reopened.satisfaction("a", data)
+            except Exception as exc:
+                return type(exc).__name__
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, range(2)))
+        self.assertEqual(results.count("StaleInteraction"), 1)
+        follow = next(x["follow_up"] for x in results if isinstance(x, dict))
+        reason_data = dict(release=follow["release"], area=follow["area"], rating=3,
+                           reason="generic_text", interaction_token=follow["interaction_token"])
+        self.a.api.request("POST", "/satisfaction", reason_data)
+        self.assert_conflict(self.a.api, reason_data)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT reason FROM satisfaction_reasons").fetchone()[0],
+                             "generic_text")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_interactions").fetchone()[0], 0)
 
     def test_transport_rejects_insecure_origin_and_unexpected_routes(self):
         for origin in ("http://example.org", "https://user@example.org", "https://example.org/path"):
