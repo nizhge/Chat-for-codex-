@@ -182,6 +182,59 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(result["state"], "targets_met_in_reported_cohort")
         self.assertEqual(result["candidates"], [])
 
+    def test_structured_reason_followup_retry_correction_and_validation(self):
+        path = "/satisfaction"
+        data = {"release": "release-1", "area": "matching", "rating": 2}
+        status, answer = self.request("POST", path, data)
+        self.assertEqual(status, 200)
+        self.assertTrue(answer["follow_up"]["skippable"])
+        self.assertIn("wrong_role", answer["follow_up"]["reason_codes"])
+        self.assertNotIn("slow_response", answer["follow_up"]["reason_codes"])
+        for bad in (dict(data, reason="slow_response"), dict(data, reason="arbitrary text"),
+                    dict(data, reason=[]), dict(data, rating=5, reason="wrong_role"),
+                    dict(data, user="b")):
+            self.assertEqual(self.request("POST", path, bad)[0], 400)
+        self.assertNotIn("follow_up", self.request("POST", path, dict(data, reason="wrong_role"))[1])
+        self.assertNotIn("follow_up", self.request("POST", path, data)[1])
+        self.assertIn("follow_up", self.request("POST", path, dict(data, reason=None))[1])
+        self.request("POST", path, dict(data, reason="wrong_role"))
+        self.assertIn("follow_up", self.request("POST", path, dict(data, rating=3))[1])
+        self.request("POST", path, dict(data, reason="wrong_location"))
+        self.assertNotIn("follow_up", self.request("POST", path, dict(data, rating=5))[1])
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_reasons").fetchone()[0], 0)
+        # A separate candidate has a separate response; prompt opt-in is not needed for voluntary feedback.
+        self.assertIn("follow_up", self.request("POST", path, data, user="b")[1])
+        self.assertEqual(self.request("GET", "/satisfaction/preferences", user="b")[1], {"enabled": False})
+
+    def test_reason_privacy_threshold_release_restart_and_deletion(self):
+        for i in range(12):
+            user = "synthetic-reason-" + str(i)
+            self.store.save_profile(user, self.profile)
+            self.store.satisfaction(user, {"release": "release-1", "area": "matching",
+                                          "rating": 2, "reason": "wrong_role" if i < 9 else "wrong_skills"})
+        report = self.store.satisfaction_report()
+        self.assertNotIn("reported_reasons", report["areas"]["matching"])
+        data = {"release": "release-1", "area": "matching", "rating": 2, "reason": "wrong_role"}
+        for _ in range(3):
+            self.store.satisfaction("synthetic-reason-9", data)
+        expected = [{"code": "wrong_role", "respondents": 10}]
+        restarted = Store(Path(self.tmp.name) / "db.sqlite", "release-1")
+        self.assertEqual(restarted.satisfaction_report()["areas"]["matching"]["reported_reasons"], expected)
+        queue = self.request("GET", "/admin/improvement-candidates", user="admin")[1]
+        candidate = queue["candidates"][0]
+        self.assertEqual(candidate["private_evidence"]["reported_reasons"], expected)
+        self.assertNotIn("wrong_role", json.dumps(candidate["issue_draft"]))
+        self.assertNotIn("synthetic-reason-", json.dumps(queue))
+        self.assertEqual(self.request("GET", "/admin/improvement-candidates")[0], 404)
+        newer = Store(Path(self.tmp.name) / "db.sqlite", "release-2")
+        self.assertEqual(newer.satisfaction_report()["areas"]["matching"], {"state": "insufficient_evidence"})
+        restarted.delete_profile("synthetic-reason-0")
+        self.assertNotIn("reported_reasons", restarted.satisfaction_report()["areas"]["matching"])
+        with restarted.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_reasons WHERE user=?",
+                                        ("synthetic-reason-0",)).fetchone()[0], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

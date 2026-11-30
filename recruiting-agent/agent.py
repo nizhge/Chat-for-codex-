@@ -23,6 +23,14 @@ MODES = {"any", "remote", "hybrid", "onsite"}
 SATISFACTION_AREAS = ("overall", "matching", "usability", "application_drafts", "reliability")
 SATISFACTION_MIN_RESPONDENTS = 10
 SATISFACTION_TARGET = 0.80
+# Fixed codes only. No arbitrary user text or instructions enter the engineering queue.
+SATISFACTION_REASONS = {
+    "overall": ("not_enough_value", "missing_feature", "difficult_to_use", "other"),
+    "matching": ("wrong_role", "wrong_location", "wrong_skills", "outdated_vacancies", "other"),
+    "usability": ("confusing_navigation", "too_many_steps", "unclear_next_step", "other"),
+    "application_drafts": ("generic_text", "inaccurate_content", "difficult_to_edit", "other"),
+    "reliability": ("slow_response", "error", "lost_progress", "other"),
+}
 PROMPT_COOLDOWN = 7 * 86400
 PROMPT_CONTEXTS = {"recommendations_viewed": "matching", "product_used": "overall",
                    "draft_reviewed": "application_drafts"}
@@ -186,6 +194,9 @@ CREATE TABLE IF NOT EXISTS satisfaction(
   user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
   rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5), created REAL NOT NULL,
   PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_reasons(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL, reason TEXT NOT NULL,
+  PRIMARY KEY(user,release,area));
 CREATE TABLE IF NOT EXISTS satisfaction_preferences(
   user TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
 CREATE TABLE IF NOT EXISTS satisfaction_prompts(
@@ -257,7 +268,7 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
             for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
-                          "model_history", "satisfaction", "satisfaction_preferences",
+                          "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
                           "satisfaction_prompts", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
@@ -468,23 +479,51 @@ class Store:
                                "rating_min": 1, "rating_max": 5, "skippable": True}}
 
     def satisfaction(self, user, data):
-        """Explicit candidate feedback about the deployed product, separate from job ratings."""
-        if not isinstance(data, dict) or set(data) != {"release", "area", "rating"}:
-            raise ValueError("Expected release, area and rating only")
+        """Explicit rating with an optional structured reason for a non-positive response."""
+        required = {"release", "area", "rating"}
+        if (not isinstance(data, dict) or not required <= set(data)
+                or set(data) - required - {"reason"}):
+            raise ValueError("Expected release, area, rating and optional reason")
         if data["release"] != self.release:
             raise ValueError("Feedback release does not match the current service")
         area, rating = data["area"], data["rating"]
         if area not in SATISFACTION_AREAS or type(rating) is not int or not 1 <= rating <= 5:
             raise ValueError("Invalid satisfaction area or rating")
+        reason = data.get("reason")
+        if reason is not None and (rating >= 4 or not isinstance(reason, str)
+                                   or reason not in SATISFACTION_REASONS[area]):
+            raise ValueError("Invalid satisfaction reason")
+        key = (user, self.release, area)
         with self.db() as db:
             if not db.execute("SELECT 1 FROM profiles WHERE user=?", (user,)).fetchone():
                 raise LookupError("Profile not found")
+            previous = db.execute("SELECT rating FROM satisfaction WHERE user=? AND release=? AND area=?",
+                                  key).fetchone()
             db.execute("INSERT INTO satisfaction VALUES(?,?,?,?,?) "
                        "ON CONFLICT(user,release,area) DO UPDATE SET "
                        "rating=excluded.rating,created=excluded.created "
                        "WHERE satisfaction.rating<>excluded.rating",
-                       (user, self.release, area, rating, time.time()))
-        return {"accepted": True, "release": self.release}
+                       (*key, rating, time.time()))
+            # A same-rating network retry without a reason preserves the prior answer.
+            # Explicit null or a changed rating invalidates an old explanation.
+            if (rating >= 4 or ("reason" in data and reason is None)
+                    or (previous and previous["rating"] != rating)):
+                db.execute("DELETE FROM satisfaction_reasons WHERE user=? AND release=? AND area=?", key)
+            if reason is not None:
+                db.execute("INSERT INTO satisfaction_reasons VALUES(?,?,?,?) "
+                           "ON CONFLICT(user,release,area) DO UPDATE SET reason=excluded.reason",
+                           (*key, reason))
+            saved = db.execute("SELECT 1 FROM satisfaction_reasons WHERE user=? AND release=? AND area=?",
+                               key).fetchone()
+        result = {"accepted": True, "release": self.release}
+        if rating <= 3 and not saved:
+            # Render only in the current voluntary rating interaction; no message is sent.
+            result["follow_up"] = {"release": self.release, "area": area, "rating": rating,
+                                   "question_key": "satisfaction.reason." + area,
+                                   "question": "What could we improve?",
+                                   "reason_codes": list(SATISFACTION_REASONS[area]),
+                                   "skippable": True}
+        return result
 
     def satisfaction_report(self):
         """Private release-level aggregates. Missing/undersized cohorts are not success."""
@@ -492,6 +531,15 @@ class Store:
             rows = db.execute("SELECT area,COUNT(*) n,SUM(rating>=4) positive,"
                               "SUM(rating<=2) negative FROM satisfaction "
                               "WHERE release=? GROUP BY area", (self.release,)).fetchall()
+            reason_rows = db.execute(
+                "SELECT r.area,r.reason,COUNT(*) n FROM satisfaction_reasons r "
+                "JOIN satisfaction s ON s.user=r.user AND s.release=r.release AND s.area=r.area "
+                "WHERE r.release=? AND s.rating<=3 GROUP BY r.area,r.reason HAVING COUNT(*)>=?",
+                (self.release, SATISFACTION_MIN_RESPONDENTS)).fetchall()
+        reasons = {}
+        for r in reason_rows:
+            if r["reason"] in SATISFACTION_REASONS.get(r["area"], ()):
+                reasons.setdefault(r["area"], []).append({"code": r["reason"], "respondents": r["n"]})
         grouped = {r["area"]: r for r in rows}
         areas = {}
         for area in SATISFACTION_AREAS:
@@ -503,6 +551,9 @@ class Store:
             areas[area] = {"state": "target_met" if ratio >= SATISFACTION_TARGET else "needs_improvement",
                            "respondents": r["n"], "positive_share": round(ratio, 4),
                            "negative_share": round(r["negative"] / r["n"], 4)}
+            if area in reasons:
+                areas[area]["reported_reasons"] = sorted(reasons[area],
+                                                        key=lambda r: (-r["respondents"], r["code"]))
         return {"release": self.release, "target_positive_share": SATISFACTION_TARGET,
                 "min_respondents": SATISFACTION_MIN_RESPONDENTS, "areas": areas}
 
