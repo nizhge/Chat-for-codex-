@@ -514,14 +514,17 @@ class Store:
                     metadata_basis = "latest_source_record_not_historical"
                 else:
                     meta, metadata_basis = {}, "unavailable"
-                stages = [r[0] for r in db.execute(
-                    "SELECT stage FROM outcomes WHERE user=? AND job=? ORDER BY stage",
-                    (user, row["job"]))]
+                events = {r["stage"]: r["event_at"] for r in db.execute(
+                    "SELECT o.stage,e.event_at FROM outcomes o "
+                    "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "
+                    "AND e.stage=o.stage WHERE o.user=? AND o.job=? ORDER BY o.stage",
+                    (user, row["job"]))}
                 items.append({"recommendation_id": row["id"], "source_job_id": row["job"],
                               "title": meta.get("title"), "company": meta.get("company"),
                               "metadata_basis": metadata_basis, "selected_at": row["selected"],
                               "selection_time_basis": row["basis"],
-                              "reported_outcomes": stages})
+                              "reported_outcomes": list(events),
+                              "outcome_event_times": events})
             return {"history": items, "kind": "historical_selections_not_current_vacancies",
                     "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None}
 

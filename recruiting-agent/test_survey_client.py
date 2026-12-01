@@ -456,6 +456,65 @@ class SurveyClientTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             page(self.a.api, "../admin")
 
+    def test_history_client_explicit_date_backfill_and_correction(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        self.a.api.request("POST", "/feedback", {"recommendation_id": rid, "outcome": "interview"})
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"interview": None})
+        self.assertEqual(page(self.b.api)[0][0]["outcome_event_times"], {})
+        original = self.a.api.request
+        writes = []
+
+        def request(method, path, data=None):
+            if method == "POST":
+                writes.append(dict(data))
+            return original(method, path, data)
+
+        self.a.api.request = request
+        output = []
+        def run(*values):
+            answers = iter(values)
+            run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+
+        run("1", "c", "1", "2025-01-01T12:00+03:00", "y")
+        self.assertIn("Date saved (candidate-reported).", output)
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"interview": 1735722000})
+        self.assertTrue(any("interview | unknown" in line for line in output))
+        run("1", "c", "1", "")
+        run("1", "c", "1", "2025-01-01T09:00Z")
+        run("1", "c", "1", "2025-01-02T09:00Z", "n")
+        self.assertEqual(len(writes), 1)
+        run("1", "c", "1", "2025-01-02T09:00Z", "y")
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"interview": 1735808400})
+        self.assertEqual(page(self.b.api)[0][0]["outcome_event_times"], {})
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 1)
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_history("a")["history"][0]["outcome_event_times"],
+                         {"interview": 1735808400})
+
+    def test_history_client_lost_correction_response_is_readable_without_replay(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        self.a.api.request("POST", "/feedback", {"recommendation_id": rid, "outcome": "offer"})
+        original = self.a.api.request
+        writes = []
+        def request(method, path, data=None):
+            result = original(method, path, data)
+            if method == "POST":
+                writes.append(data)
+                raise TimeoutError("synthetic response loss")
+            return result
+        self.a.api.request = request
+        answers = iter(["1", "c", "1", "2025-01-01T09:00Z", "y"])
+        output = []
+        run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertEqual(len(writes), 1)
+        self.assertIn("Save unconfirmed. No write was retried. Reopen history to check.", output)
+        self.assertNotIn("Date saved (candidate-reported).", output)
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"offer": 1735722000})
+
     def test_history_client_source_text_and_event_time(self):
         self.assertEqual(safe_text("A\x1b[31m\nB\u202e"), "A [31m B ")
         self.assertIsNone(event_timestamp(""))
