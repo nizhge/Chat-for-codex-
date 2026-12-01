@@ -4,6 +4,7 @@ import getpass
 import json
 import os
 import secrets
+from http.client import HTTPException
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -79,11 +80,13 @@ class SurveySession:
         self.retry = None
         self.generation = 0
         self.uncertain = None
+        self.follow_up_unavailable = False
 
     def clear(self):
         self.pending = None
         self.retry = None
         self.uncertain = None
+        self.follow_up_unavailable = False
         self.generation += 1
 
     def skip(self):
@@ -113,6 +116,7 @@ class SurveySession:
         if self.pending:
             self.skip()
         self.uncertain = None
+        self.follow_up_unavailable = False
         self.generation += 1
         if not self.preferences():
             self.retry = None
@@ -157,13 +161,21 @@ class SurveySession:
 
     def restore_follow_up(self, prompt, rating, result):
         follow = result.get("follow_up")
-        if follow and self.current(prompt["release"]):
+        if not follow:
+            return None
+        # The answer is already confirmed. A failed optional-question read must
+        # neither downgrade that confirmation nor expose an unchecked callback.
+        try:
+            if not self.current(prompt["release"]):
+                return None
             if (follow["release"], follow["area"], follow["rating"]) != (
                     prompt["release"], prompt["area"], rating):
                 raise ValueError("Unexpected follow-up identity")
-            self.pending = ("reason", self.generation, follow)
-            return self.generation, follow
-        return None
+        except (OSError, HTTPException, ValueError, KeyError, TypeError):
+            self.follow_up_unavailable = True
+            return None
+        self.pending = ("reason", self.generation, follow)
+        return self.generation, follow
 
     def recover_answer(self):
         """Return (confirmed, optional follow-up); never replay an answer."""
@@ -176,8 +188,8 @@ class SurveySession:
             return False, None
         if result.get("release") != data["release"]:
             raise ValueError("Unexpected receipt identity")
-        follow = self.restore_follow_up(data, data["rating"], result) if "reason" not in data else None
         self.uncertain = None
+        follow = self.restore_follow_up(data, data["rating"], result) if "reason" not in data else None
         return True, follow
 
     def reason(self, generation, code):
@@ -240,6 +252,9 @@ def run_interaction(session, context, lang="ru", ask=input, show=print):
     if not confirmed:
         return
     show("Спасибо, оценка сохранена." if ru else "Thanks, rating saved.")
+    if session.follow_up_unavailable:
+        show("Дополнительный вопрос недоступен. Оценка сохранена." if ru else
+             "Optional question unavailable. Your rating is saved.")
     if not item:
         return
     generation, follow = item

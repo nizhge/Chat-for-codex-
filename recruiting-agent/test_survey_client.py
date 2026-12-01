@@ -333,6 +333,72 @@ class SurveyClientTests(unittest.TestCase):
         self.assertIsNone(self.a.uncertain)
         self.assertNotIn("Thanks, rating saved.", output)
 
+    def check_confirmed_rating_with_failed_followup(self, recover):
+        for session, failing_path in ((self.a, "/satisfaction/preferences"),
+                                      (self.b, "/status")):
+            with self.subTest(recover=recover, failing_path=failing_path):
+                original = session.api.request
+                writes, receipts = [], []
+
+                def request(method, path, data=None):
+                    if path == "/satisfaction":
+                        result = original(method, path, data)
+                        writes.append(dict(data))
+                        if recover:
+                            raise TimeoutError("synthetic lost answer response")
+                        return result
+                    if path == "/satisfaction/receipt":
+                        receipts.append(dict(data))
+                        return original(method, path, data)
+                    if path == failing_path and writes:
+                        raise TimeoutError("synthetic optional read failure")
+                    return original(method, path, data)
+
+                session.api.request = request
+                answers = iter(["y", "2", "y"] if recover else ["y", "2"])
+                output = []
+                run_interaction(session, "recommendations_viewed", lang="en",
+                                ask=lambda _: next(answers), show=output.append)
+                self.assertIn("Thanks, rating saved.", output)
+                self.assertIn("Optional question unavailable. Your rating is saved.", output)
+                self.assertNotIn("Save unconfirmed. No answer was resent.", output)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(len(receipts), int(recover))
+                self.assertIsNone(session.uncertain)
+                self.assertIsNone(session.pending)
+                self.assertTrue(session.follow_up_unavailable)
+                session.api.request = original
+                session.clear()
+                self.assertFalse(session.follow_up_unavailable)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_reasons").fetchone()[0], 0)
+
+    def test_cli_confirmed_rating_survives_failed_optional_read(self):
+        self.check_confirmed_rating_with_failed_followup(recover=False)
+
+    def test_cli_recovered_rating_survives_failed_optional_read(self):
+        self.check_confirmed_rating_with_failed_followup(recover=True)
+
+    def test_mismatched_followup_is_not_rendered_after_confirmed_rating(self):
+        self.a.consent(True)
+        generation, _ = self.a.begin("recommendations_viewed")
+        original = self.a.api.request
+
+        def request(method, path, data=None):
+            result = original(method, path, data)
+            if path == "/satisfaction":
+                result["follow_up"]["area"] = "overall"
+            return result
+
+        self.a.api.request = request
+        self.assertIsNone(self.a.rate(generation, 2))
+        self.assertTrue(self.a.follow_up_unavailable)
+        self.assertIsNone(self.a.uncertain)
+        self.assertIsNone(self.a.pending)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 1)
+
     def test_transport_rejects_insecure_origin_and_unexpected_routes(self):
         for origin in ("http://example.org", "https://user@example.org", "https://example.org/path"):
             with self.assertRaises(ValueError):
