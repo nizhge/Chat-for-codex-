@@ -222,6 +222,117 @@ class SurveyClientTests(unittest.TestCase):
         self.assertEqual(self.b.api.request("POST", "/satisfaction/receipt", receipt_b),
                          {"accepted": False})
 
+    def test_cli_recovers_lost_rating_and_reason_responses_without_replay(self):
+        original = self.a.api.request
+        writes, lookups = [], []
+
+        def request(method, path, data=None):
+            result = original(method, path, data)
+            if path == "/satisfaction":
+                writes.append(dict(data))
+                raise TimeoutError("synthetic response loss after commit")
+            if path == "/satisfaction/receipt":
+                lookups.append(dict(data))
+            return result
+
+        self.a.api.request = request
+        answers = iter(["y", "2", "y", "1", "y"])
+        output = []
+        run_interaction(self.a, "recommendations_viewed", lang="en",
+                        ask=lambda _: next(answers), show=output.append)
+        self.assertIn("Thanks, rating saved.", output)
+        self.assertIn("Thanks, reason saved.", output)
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(len(lookups), 2)
+        self.assertEqual([x["interaction_token"] for x in lookups],
+                         [x["interaction_token"] for x in writes])
+        self.assertNotEqual(writes[0]["interaction_token"], writes[1]["interaction_token"])
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT reason FROM satisfaction_reasons").fetchone()[0],
+                             "wrong_role")
+
+    def test_cli_reports_unknown_receipt_without_claiming_save_or_replaying(self):
+        original = self.a.api.request
+        writes, lookups = [], []
+
+        def request(method, path, data=None):
+            if path == "/satisfaction":
+                writes.append(dict(data))
+                raise TimeoutError("synthetic response loss before delivery")
+            if path == "/satisfaction/receipt":
+                lookups.append(dict(data))
+            return original(method, path, data)
+
+        self.a.api.request = request
+        answers = iter(["y", "2", "y"])
+        output = []
+        run_interaction(self.a, "recommendations_viewed", lang="en",
+                        ask=lambda _: next(answers), show=output.append)
+        self.assertEqual(len(writes), 1)
+        self.assertEqual(len(lookups), 1)
+        self.assertIn("Save unconfirmed. No answer was resent.", output)
+        self.assertNotIn("Thanks, rating saved.", output)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 0)
+
+    def test_cli_declined_or_failed_receipt_lookup_does_not_repeat_write(self):
+        for session, choice in ((self.a, "n"), (self.b, "y")):
+            with self.subTest(choice=choice):
+                original = session.api.request
+                writes, lookups = [], []
+
+                def request(method, path, data=None):
+                    if path == "/satisfaction":
+                        result = original(method, path, data)
+                        writes.append(dict(data))
+                        raise TimeoutError("synthetic response loss after commit")
+                    if path == "/satisfaction/receipt":
+                        lookups.append(dict(data))
+                        raise TimeoutError("synthetic receipt transport failure")
+                    return original(method, path, data)
+
+                session.api.request = request
+                answers = iter(["y", "2", choice])
+                output = []
+                run_interaction(session, "recommendations_viewed", lang="en",
+                                ask=lambda _: next(answers), show=output.append)
+                self.assertEqual(len(writes), 1)
+                self.assertEqual(len(lookups), int(choice == "y"))
+                self.assertIn("Save unconfirmed. No answer was resent.", output)
+                self.assertNotIn("Thanks, rating saved.", output)
+                session.api.request = original
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 2)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_reasons").fetchone()[0], 0)
+
+    def test_cli_pre_submission_failure_does_not_offer_receipt(self):
+        original = self.a.api.request
+        asked = []
+        output = []
+
+        def request(method, path, data=None):
+            if path == "/status" and asked.count("rating") == 1:
+                raise TimeoutError("synthetic pre-submission failure")
+            if path in ("/satisfaction", "/satisfaction/receipt"):
+                self.fail("No write or receipt lookup expected")
+            return original(method, path, data)
+
+        def ask(prompt):
+            if "Allow" in prompt:
+                return "y"
+            if "1–5" in prompt:
+                asked.append("rating")
+                return "2"
+            self.fail("Unexpected receipt prompt")
+
+        self.a.api.request = request
+        with self.assertRaises(TimeoutError):
+            run_interaction(self.a, "recommendations_viewed", lang="en",
+                            ask=ask, show=output.append)
+        self.assertIsNone(self.a.uncertain)
+        self.assertNotIn("Thanks, rating saved.", output)
+
     def test_transport_rejects_insecure_origin_and_unexpected_routes(self):
         for origin in ("http://example.org", "https://user@example.org", "https://example.org/path"):
             with self.assertRaises(ValueError):

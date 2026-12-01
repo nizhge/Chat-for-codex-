@@ -191,6 +191,28 @@ class SurveySession:
             "interaction_token": follow["interaction_token"]})
 
 
+def confirm_answer(session, submit, ru, ask, show):
+    """Offer one explicit read-only receipt check; never replay the answer."""
+    try:
+        return True, submit()
+    except Exception:
+        if session.uncertain is None:
+            raise
+    choice = ask("Ответ не подтверждён. Проверить сохранение? [y/N] " if ru else
+                 "Answer unconfirmed. Check whether it was saved? [y/N] ").strip().lower()
+    if choice == "y":
+        try:
+            confirmed, follow = session.recover_answer()
+            if confirmed:
+                return True, follow
+        except Exception:
+            # A lookup failure is not proof that an answer was unsaved.
+            pass
+    show("Сохранение не подтверждено. Повторной отправки не было." if ru else
+         "Save unconfirmed. No answer was resent.")
+    return False, None
+
+
 def run_interaction(session, context, lang="ru", ask=input, show=print):
     """Render a single in-context question, with explicit consent, skip and opt-out."""
     ru = lang == "ru"
@@ -213,7 +235,10 @@ def run_interaction(session, context, lang="ru", ask=input, show=print):
     if choice not in ("1", "2", "3", "4", "5"):
         session.skip()
         return
-    item = session.rate(generation, int(choice))
+    confirmed, item = confirm_answer(
+        session, lambda: session.rate(generation, int(choice)), ru, ask, show)
+    if not confirmed:
+        return
     show("Спасибо, оценка сохранена." if ru else "Thanks, rating saved.")
     if not item:
         return
@@ -227,7 +252,10 @@ def run_interaction(session, context, lang="ru", ask=input, show=print):
     if choice == "x":
         session.consent(False)
     elif choice in tuple(str(i) for i in range(1, len(codes) + 1)):
-        session.reason(generation, codes[int(choice) - 1])
+        confirmed, _ = confirm_answer(
+            session, lambda: session.reason(generation, codes[int(choice) - 1]), ru, ask, show)
+        if not confirmed:
+            return
         show("Спасибо, причина сохранена." if ru else "Thanks, reason saved.")
     else:
         session.skip()
