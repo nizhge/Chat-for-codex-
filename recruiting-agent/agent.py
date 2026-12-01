@@ -33,6 +33,7 @@ SATISFACTION_REASONS = {
     "reliability": ("slow_response", "error", "lost_progress", "other"),
 }
 PROMPT_COOLDOWN = 7 * 86400
+PROMPT_RECOVERY_SECONDS = 600
 PROMPT_CONTEXTS = {"recommendations_viewed": "matching", "product_used": "overall",
                    "draft_reviewed": "application_drafts"}
 PROMPT_QUESTIONS = {"matching": "How relevant were these recommendations?",
@@ -203,6 +204,9 @@ CREATE TABLE IF NOT EXISTS satisfaction_preferences(
 CREATE TABLE IF NOT EXISTS satisfaction_prompts(
   user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL, issued REAL NOT NULL,
   PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_prompt_requests(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL, request_id TEXT NOT NULL,
+  PRIMARY KEY(user,release,area), UNIQUE(user,release,request_id));
 CREATE TABLE IF NOT EXISTS satisfaction_interactions(
   user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
   token TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('rating','reason')),
@@ -280,7 +284,7 @@ class Store:
             db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
             for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
                           "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
-                          "satisfaction_prompts", "satisfaction_interactions", "profiles"):
+                          "satisfaction_prompts", "satisfaction_prompt_requests", "satisfaction_interactions", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
     def feedback(self, user, data):
@@ -461,10 +465,15 @@ class Store:
             return {"enabled": bool(row and row["enabled"])}
 
     def satisfaction_prompt(self, user, data):
-        """Reserve one optional question atomically; no outbound messages."""
-        if (not isinstance(data, dict) or set(data) != {"context"} or
-                not isinstance(data["context"], str) or data["context"] not in PROMPT_CONTEXTS):
+        """Reserve once; recover the same pending question for an explicit request ID."""
+        if (not isinstance(data, dict) or "context" not in data
+                or set(data) - {"context", "request_id"}
+                or not isinstance(data["context"], str) or data["context"] not in PROMPT_CONTEXTS):
             raise ValueError("Expected known prompt context")
+        request_id = data.get("request_id")
+        if "request_id" in data and (not isinstance(request_id, str)
+                                     or not re.fullmatch(r"[0-9a-f]{48}", request_id)):
+            raise ValueError("Invalid prompt request ID")
         area = PROMPT_CONTEXTS[data["context"]]
         with self.db() as db:
             p = db.execute("SELECT payload FROM profiles WHERE user=?", (user,)).fetchone()
@@ -475,6 +484,18 @@ class Store:
             if not pref or not pref["enabled"] or json.loads(p["payload"])["paused"]:
                 return {"prompt": None}
             now = time.time()
+            if request_id is not None:
+                retry = db.execute(
+                    "SELECT q.area,p.issued,i.token,i.phase FROM satisfaction_prompt_requests q "
+                    "JOIN satisfaction_prompts p USING(user,release,area) "
+                    "LEFT JOIN satisfaction_interactions i USING(user,release,area) "
+                    "WHERE q.user=? AND q.release=? AND q.request_id=?",
+                    (user, self.release, request_id)).fetchone()
+                if retry:
+                    if (retry["area"] == area and retry["phase"] == "rating"
+                            and 0 <= now - retry["issued"] < PROMPT_RECOVERY_SECONDS):
+                        return self.prompt_response(area, retry["token"])
+                    return {"prompt": None}
             last = db.execute("SELECT MAX(issued) FROM satisfaction_prompts WHERE user=?",
                               (user,)).fetchone()[0]
             if last is not None and now - last < PROMPT_COOLDOWN:
@@ -489,10 +510,32 @@ class Store:
             token = secrets.token_hex(24)
             db.execute("INSERT INTO satisfaction_interactions VALUES(?,?,?,?,?)",
                        (user, self.release, area, token, "rating"))
-            return {"prompt": {"release": self.release, "area": area, "interaction_token": token,
-                               "question_key": "satisfaction." + area,
-                               "question": PROMPT_QUESTIONS[area],
-                               "rating_min": 1, "rating_max": 5, "skippable": True}}
+            if request_id is not None:
+                db.execute("INSERT INTO satisfaction_prompt_requests VALUES(?,?,?,?)",
+                           (user, self.release, area, request_id))
+            return self.prompt_response(area, token)
+
+    def prompt_response(self, area, token):
+        return {"prompt": {"release": self.release, "area": area, "interaction_token": token,
+                           "question_key": "satisfaction." + area,
+                           "question": PROMPT_QUESTIONS[area],
+                           "rating_min": 1, "rating_max": 5, "skippable": True}}
+
+    def skip_satisfaction(self, user, data):
+        """Dismiss only the identified callback; preserve reservation and answer."""
+        if (not isinstance(data, dict) or set(data) != {"release", "area", "interaction_token"}
+                or not isinstance(data["release"], str)
+                or not isinstance(data["area"], str) or data["area"] not in SATISFACTION_AREAS
+                or not isinstance(data["interaction_token"], str)
+                or not re.fullmatch(r"[0-9a-f]{48}", data["interaction_token"])):
+            raise ValueError("Invalid skip request")
+        if data["release"] != self.release:
+            return {"skipped": False}
+        with self.db() as db:
+            deleted = db.execute(
+                "DELETE FROM satisfaction_interactions WHERE user=? AND release=? AND area=? AND token=?",
+                (user, self.release, data["area"], data["interaction_token"])).rowcount
+        return {"skipped": bool(deleted)}
 
     def satisfaction(self, user, data):
         """Explicit rating with an optional structured reason for a non-positive response."""
@@ -754,6 +797,8 @@ def handler(store, admin, users, interval):
                     return self.reply(200, store.satisfaction_preferences(user, self.body()))
                 if route == ("POST", "/satisfaction/prompt"):
                     return self.reply(200, store.satisfaction_prompt(user, self.body()))
+                if route == ("POST", "/satisfaction/skip"):
+                    return self.reply(200, store.skip_satisfaction(user, self.body()))
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})

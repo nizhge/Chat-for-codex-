@@ -140,6 +140,31 @@ class SurveyClientTests(unittest.TestCase):
                              "generic_text")
             self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_interactions").fetchone()[0], 0)
 
+    def test_explicit_begin_retry_after_response_loss_and_skip(self):
+        self.a.consent(True)
+        original_request = self.a.api.request
+        lost = []
+        def request(method, path, data=None):
+            result = original_request(method, path, data)
+            if path == "/satisfaction/prompt" and not lost:
+                lost.append((data, result))
+                raise TimeoutError("synthetic response loss")
+            return result
+        self.a.api.request = request
+        with self.assertRaises(TimeoutError):
+            self.a.begin("product_used")
+        generation, prompt = self.a.begin("product_used")
+        self.assertEqual(prompt, lost[0][1]["prompt"])
+        self.a.skip()
+        self.assertIsNone(self.a.begin("product_used"))
+        self.assertEqual(original_request("POST", "/satisfaction/prompt", lost[0][0]),
+                         {"prompt": None})
+        with self.assertRaises(ValueError):
+            self.a.rate(generation, 4)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_prompts").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_interactions").fetchone()[0], 0)
+
     def test_transport_rejects_insecure_origin_and_unexpected_routes(self):
         for origin in ("http://example.org", "https://user@example.org", "https://example.org/path"):
             with self.assertRaises(ValueError):

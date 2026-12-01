@@ -3,6 +3,7 @@ import argparse
 import getpass
 import json
 import os
+import secrets
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -48,7 +49,7 @@ class CandidateAPI:
         if (method, path) not in {
             ("GET", "/status"), ("GET", "/satisfaction/preferences"),
             ("PUT", "/satisfaction/preferences"), ("POST", "/satisfaction/prompt"),
-            ("POST", "/satisfaction"),
+            ("POST", "/satisfaction"), ("POST", "/satisfaction/skip"),
         }:
             raise ValueError("Unsupported client route")
         request = Request(self.origin + path, method=method,
@@ -74,11 +75,21 @@ class SurveySession:
     def __init__(self, api):
         self.api = api
         self.pending = None
+        self.retry = None
         self.generation = 0
 
-    def skip(self):
+    def clear(self):
         self.pending = None
+        self.retry = None
         self.generation += 1
+
+    def skip(self):
+        pending = self.pending
+        self.clear()
+        if pending:
+            payload = pending[2]
+            self.api.request("POST", "/satisfaction/skip", {
+                key: payload[key] for key in ("release", "area", "interaction_token")})
 
     def preferences(self):
         return self.api.request("GET", "/satisfaction/preferences")["enabled"] is True
@@ -86,7 +97,7 @@ class SurveySession:
     def consent(self, enabled):
         if type(enabled) is not bool:
             raise ValueError("Expected boolean")
-        self.skip()
+        self.clear()
         return self.api.request("PUT", "/satisfaction/preferences", {"enabled": enabled})
 
     def current(self, release):
@@ -96,12 +107,21 @@ class SurveySession:
     def begin(self, context):
         if context not in CONTEXTS:
             raise ValueError("Unknown context")
-        self.skip()
+        if self.pending:
+            self.skip()
+        self.generation += 1
         if not self.preferences():
+            self.retry = None
             return None
-        prompt = self.api.request("POST", "/satisfaction/prompt", {"context": context})["prompt"]
+        if not self.retry or self.retry[0] != context:
+            self.retry = (context, secrets.token_hex(24))
+        # Keep the same key only if the caller explicitly retries an uncertain begin.
+        prompt = self.api.request("POST", "/satisfaction/prompt", {
+            "context": context, "request_id": self.retry[1]})["prompt"]
         if not prompt or not self.current(prompt["release"]):
+            self.retry = None
             return None
+        self.retry = None
         self.pending = ("rating", self.generation, prompt)
         return self.generation, prompt
 
@@ -109,7 +129,7 @@ class SurveySession:
         if not self.pending or self.pending[:2] != (phase, generation):
             raise ValueError("Inactive survey interaction")
         payload = self.pending[2]
-        self.skip()  # Consume before I/O; never replay automatically on an uncertain response.
+        self.clear()  # Consume locally before I/O; never replay an uncertain answer.
         if not self.current(payload["release"]):
             raise ValueError("Survey no longer current or enabled")
         return payload

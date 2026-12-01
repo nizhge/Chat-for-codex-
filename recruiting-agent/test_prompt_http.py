@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
-from agent import Store, handler, PROMPT_COOLDOWN
+from agent import Store, handler, PROMPT_COOLDOWN, PROMPT_RECOVERY_SECONDS
 
 
 class PromptHTTPTests(unittest.TestCase):
@@ -111,6 +111,70 @@ class PromptHTTPTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table + " WHERE user='a'").fetchone()[0], 0)
         self.assertEqual(self.request("GET", "/satisfaction/preferences", user="b"),
                          (200, {"enabled": True}))
+
+    def test_prompt_recovery_and_explicit_skip(self):
+        self.enable()
+        path = "/satisfaction/prompt"
+        data = {"context": "recommendations_viewed", "request_id": "1" * 48}
+        status, original = self.request("POST", path, data)
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(original["prompt"])
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.satisfaction_prompt("a", data), original)
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            replies = list(pool.map(lambda _: self.request("POST", path, data), range(3)))
+        self.assertEqual(replies, [(200, original)] * 3)
+        self.assertEqual(self.request("POST", path, dict(data, request_id="2" * 48)),
+                         (200, {"prompt": None}))
+        self.assertEqual(self.request("POST", path, dict(data, context="product_used")),
+                         (200, {"prompt": None}))
+        self.enable("b")
+        other = self.request("POST", path, data, "b")[1]["prompt"]
+        self.assertNotEqual(other["interaction_token"], original["prompt"]["interaction_token"])
+        skip = {k: original["prompt"][k] for k in ("release", "area", "interaction_token")}
+        self.assertEqual(self.request("POST", "/satisfaction/skip", skip, "b"),
+                         (200, {"skipped": False}))
+        self.assertEqual(self.request("POST", "/satisfaction/skip", skip),
+                         (200, {"skipped": True}))
+        self.assertEqual(self.request("POST", "/satisfaction/skip", skip),
+                         (200, {"skipped": False}))
+        self.assertEqual(self.request("POST", path, data), (200, {"prompt": None}))
+        self.assertEqual(self.request("POST", "/satisfaction", dict(skip, rating=5))[0], 409)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_prompts WHERE user='a'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 0)
+        self.store.delete_profile("a")
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_prompt_requests WHERE user='a'").fetchone()[0], 0)
+
+    def test_recovery_window_consent_and_consumed_rating(self):
+        self.enable()
+        self.enable("b")
+        data = {"context": "product_used", "request_id": "3" * 48}
+        start = 1700000000
+        with patch("agent.time.time", return_value=start):
+            original = self.store.satisfaction_prompt("a", data)
+            other = self.store.satisfaction_prompt("b", data)["prompt"]
+        with patch("agent.time.time", return_value=start + PROMPT_RECOVERY_SECONDS - 1):
+            self.assertEqual(self.store.satisfaction_prompt("a", data), original)
+        with patch("agent.time.time", return_value=start + PROMPT_RECOVERY_SECONDS):
+            self.assertEqual(self.store.satisfaction_prompt("a", data), {"prompt": None})
+        with patch("agent.time.time", return_value=start + 1):
+            self.enable(enabled=False)
+            self.enable()
+            self.assertEqual(self.store.satisfaction_prompt("a", data), {"prompt": None})
+            result = self.store.satisfaction("b", {**{k: other[k] for k in
+                ("release", "area", "interaction_token")}, "rating": 2})
+            self.assertIn("follow_up", result)
+            self.assertEqual(self.store.satisfaction_prompt("b", data), {"prompt": None})
+            follow = result["follow_up"]
+            skip = {k: follow[k] for k in ("release", "area", "interaction_token")}
+            self.assertTrue(self.store.skip_satisfaction("b", skip)["skipped"])
+            self.assertEqual(self.request("POST", "/satisfaction",
+                dict(skip, rating=2, reason="missing_feature"), "b")[0], 409)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT rating FROM satisfaction WHERE user='b'").fetchone()[0], 2)
+        self.assertEqual(self.request("POST", "/satisfaction/prompt", dict(data, request_id="bad"))[0], 400)
 
     def test_http_authorization_and_strict_payloads(self):
         path = "/satisfaction/prompt"
