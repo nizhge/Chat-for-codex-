@@ -494,6 +494,32 @@ class SurveyClientTests(unittest.TestCase):
         self.assertEqual(reopened.recommendation_history("a")["history"][0]["outcome_event_times"],
                          {"interview": 1735808400})
 
+    def test_history_client_stale_correction_does_not_overwrite(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        original = self.a.api.request
+        original("POST", "/feedback", {"recommendation_id": rid, "outcome": "interview"})
+        answers = iter(["1", "c", "1", "2025-01-01T09:00Z", "y"])
+        output, writes = [], []
+
+        def request(method, path, data=None):
+            if method == "POST":
+                writes.append((path, dict(data)))
+                # Simulate a second device editing after the first displayed its date.
+                original("POST", "/feedback", {"recommendation_id": rid,
+                         "outcome": "interview", "outcome_at": 1700000000})
+            return original(method, path, data)
+
+        self.a.api.request = request
+        run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertEqual(writes, [("/feedback/outcome-date", {"recommendation_id": rid,
+                         "outcome": "interview", "outcome_at": 1735722000,
+                         "expected_outcome_at": None})])
+        self.assertIn("Date changed. Reopen history before editing.", output)
+        self.assertNotIn("Date saved (candidate-reported).", output)
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"],
+                         {"interview": 1700000000})
+
     def test_history_client_lost_correction_response_is_readable_without_replay(self):
         self.seed_history()
         rid = page(self.a.api)[0][0]["recommendation_id"]

@@ -54,6 +54,38 @@ class PromptHTTPTests(unittest.TestCase):
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
 
+    def test_conditional_outcome_date_concurrent_writers_and_scope(self):
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                    "company": "Synthetic", "url": "https://example.org/one"}])
+        self.store.refresh()
+        rid = self.store.recommendations("a")[0]["recommendation_id"]
+        self.store.feedback("a", {"recommendation_id": rid, "outcome": "interview"})
+        route = "/feedback/outcome-date"
+        data = {"recommendation_id": rid, "outcome": "interview",
+                "outcome_at": 1700000000, "expected_outcome_at": None}
+        self.assertEqual(self.request("POST", route, data, user="b")[0], 404)
+        self.assertEqual(self.request("POST", route, data, user="admin")[0], 404)
+        self.assertEqual(self.request("POST", route, data, user="missing")[0], 401)
+        self.assertEqual(self.request("POST", route, dict(data, outcome="offer"))[0], 409)
+        for invalid in (dict(data, expected_outcome_at=True), dict(data, rating=1),
+                        dict(data, outcome_at=None),
+                        {k: v for k, v in data.items() if k != "expected_outcome_at"}):
+            self.assertEqual(self.request("POST", route, invalid)[0], 400)
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda stamp: self.request(
+                "POST", route, dict(data, outcome_at=stamp))[0], (1700000000, 1700000001)))
+        self.assertEqual(sorted(results), [200, 409])
+        winner = 1700000000 + results.index(200)
+        self.assertEqual(self.request("POST", route, data)[0], 409)
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_history("a")["history"][0]["outcome_event_times"],
+                         {"interview": winner})
+        self.assertEqual(self.request("POST", route, dict(data, expected_outcome_at=winner,
+                                                          outcome_at=1700000002))[0], 200)
+        self.assertEqual(self.store.status("a")["outcomes"], {"interview": 1})
+        self.assertEqual(self.store.recommendation_history("a")["history"][0]["outcome_event_times"],
+                         {"interview": 1700000002})
+
     def test_history_pagination_dedup_and_candidate_scope(self):
         path = "/recommendations/history"
         start = 1700000000

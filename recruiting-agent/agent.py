@@ -235,6 +235,10 @@ class StaleInteraction(Exception):
     """An optional survey callback no longer refers to the active interaction."""
 
 
+class OutcomeDateConflict(Exception):
+    """The candidate's previously displayed outcome date is no longer current."""
+
+
 class Store:
     def __init__(self, path, release="development"):
         self.path = str(path)
@@ -301,9 +305,16 @@ class Store:
                           "satisfaction_receipts", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
-    def feedback(self, user, data):
+    def feedback(self, user, data, *, conditional_date=False):
         if not isinstance(data, dict):
             raise ValueError("Expected feedback object")
+        if conditional_date:
+            if set(data) != {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}:
+                raise ValueError("Expected explicit date and prior date")
+            expected = data["expected_outcome_at"]
+            if expected is not None and (type(expected) is not int
+                                         or not 0 < expected <= int(time.time())):
+                raise ValueError("Invalid prior date")
         rating, reason, outcome = data.get("rating"), data.get("reason"), data.get("outcome")
         if rating is not None and (type(rating) is not int or rating not in (0, 1)):
             raise ValueError("Rating must be 0 or 1")
@@ -332,6 +343,16 @@ class Store:
                     (user, rec_id, now - OUTCOME_ATTRIBUTION_SECONDS)).fetchone()
             if not rec:
                 raise LookupError("Recommendation not found")
+            if conditional_date:
+                current = db.execute(
+                    "SELECT e.event_at FROM outcomes o LEFT JOIN outcome_event_times e "
+                    "ON e.user=o.user AND e.job=o.job AND e.stage=o.stage "
+                    "WHERE o.user=? AND o.job=? AND o.stage=?",
+                    (user, rec["job"], outcome)).fetchone()
+                # The comparison and write share the BEGIN IMMEDIATE transaction.
+                # A missing stage is not equivalent to an existing undated stage.
+                if current is None or current["event_at"] != expected:
+                    raise OutcomeDateConflict()
             if rating is not None:
                 db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?) "
                            "ON CONFLICT(user,job,rev) DO UPDATE SET rec=excluded.rec,"
@@ -950,6 +971,8 @@ def handler(store, admin, users, interval):
                         user, int(raw_limit), query.get("after", [None])[0]))
                 if route == ("POST", "/feedback"):
                     return self.reply(200, store.feedback(user, self.body()))
+                if route == ("POST", "/feedback/outcome-date"):
+                    return self.reply(200, store.feedback(user, self.body(), conditional_date=True))
                 if route == ("POST", "/satisfaction"):
                     return self.reply(200, store.satisfaction(user, self.body()))
                 if route == ("GET", "/satisfaction/preferences"):
@@ -965,6 +988,8 @@ def handler(store, admin, users, interval):
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})
+            except OutcomeDateConflict:
+                self.reply(409, {"error": "Outcome date changed; reopen history"})
             except StaleInteraction:
                 self.reply(409, {"error": "Survey interaction no longer active"})
             except LookupError:
