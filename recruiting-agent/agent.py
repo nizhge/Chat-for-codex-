@@ -211,6 +211,11 @@ CREATE TABLE IF NOT EXISTS satisfaction_interactions(
   user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
   token TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('rating','reason')),
   PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_receipts(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK(phase IN ('rating','reason')),
+  token_hash TEXT NOT NULL, next_hash TEXT, created REAL NOT NULL,
+  PRIMARY KEY(user,release,area,phase));
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, version TEXT NOT NULL,
   weights TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
@@ -277,6 +282,7 @@ class Store:
             db.execute("DELETE FROM models WHERE user=? AND rev<>?", (user, rev))
             if p["paused"]:
                 db.execute("DELETE FROM satisfaction_interactions WHERE user=?", (user,))
+                db.execute("DELETE FROM satisfaction_receipts WHERE user=?", (user,))
         return p
 
     def delete_profile(self, user):
@@ -284,7 +290,8 @@ class Store:
             db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
             for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
                           "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
-                          "satisfaction_prompts", "satisfaction_prompt_requests", "satisfaction_interactions", "profiles"):
+                          "satisfaction_prompts", "satisfaction_prompt_requests", "satisfaction_interactions",
+                          "satisfaction_receipts", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
     def feedback(self, user, data):
@@ -460,6 +467,7 @@ class Store:
                            (user, int(data["enabled"])))
                 if not data["enabled"]:
                     db.execute("DELETE FROM satisfaction_interactions WHERE user=?", (user,))
+                    db.execute("DELETE FROM satisfaction_receipts WHERE user=?", (user,))
             row = db.execute("SELECT enabled FROM satisfaction_preferences WHERE user=?",
                              (user,)).fetchone()
             return {"enabled": bool(row and row["enabled"])}
@@ -575,6 +583,8 @@ class Store:
                         or (phase == "reason" and (reason is None or not previous
                                                    or previous["rating"] != rating))):
                     raise StaleInteraction()
+            if not guarded:
+                db.execute("DELETE FROM satisfaction_receipts WHERE user=? AND release=? AND area=?", key)
             # Any accepted direct answer or guarded callback invalidates older callbacks.
             db.execute("DELETE FROM satisfaction_interactions WHERE user=? AND release=? AND area=?", key)
             db.execute("INSERT INTO satisfaction VALUES(?,?,?,?,?) "
@@ -597,6 +607,11 @@ class Store:
                 next_token = secrets.token_hex(24)
                 db.execute("INSERT INTO satisfaction_interactions VALUES(?,?,?,?,?)",
                            (*key, next_token, "reason"))
+            if guarded:
+                db.execute("INSERT INTO satisfaction_receipts VALUES(?,?,?,?,?,?,?) "
+                           "ON CONFLICT(user,release,area,phase) DO UPDATE SET "
+                           "token_hash=excluded.token_hash,next_hash=excluded.next_hash,created=excluded.created",
+                           (*key, phase, digest(token), digest(next_token) if next_token else None, time.time()))
         result = {"accepted": True, "release": self.release}
         if rating <= 3 and not saved:
             # Render only in the current voluntary rating interaction; no message is sent.
@@ -608,6 +623,39 @@ class Store:
             if next_token is not None:
                 result["follow_up"]["interaction_token"] = next_token
         return result
+
+    def satisfaction_receipt(self, user, data):
+        """Confirm an original guarded operation without replaying its write."""
+        if (not isinstance(data, dict) or set(data) != {"release", "area", "interaction_token"}
+                or not isinstance(data["release"], str)
+                or not isinstance(data["area"], str) or data["area"] not in SATISFACTION_AREAS
+                or not isinstance(data["interaction_token"], str)
+                or not re.fullmatch(r"[0-9a-f]{48}", data["interaction_token"])):
+            raise ValueError("Invalid receipt request")
+        if data["release"] != self.release:
+            return {"accepted": False}
+        area = data["area"]
+        key = (user, self.release, area)
+        with self.db() as db:
+            row = db.execute("SELECT next_hash,created FROM satisfaction_receipts "
+                             "WHERE user=? AND release=? AND area=? AND token_hash=?",
+                             (*key, digest(data["interaction_token"]))).fetchone()
+            if not row or not 0 <= time.time() - row["created"] < PROMPT_RECOVERY_SECONDS:
+                return {"accepted": False}
+            result = {"accepted": True, "release": self.release}
+            if row["next_hash"]:
+                active = db.execute("SELECT token,phase FROM satisfaction_interactions "
+                                    "WHERE user=? AND release=? AND area=?", key).fetchone()
+                if active and active["phase"] == "reason" and digest(active["token"]) == row["next_hash"]:
+                    rating = db.execute("SELECT rating FROM satisfaction WHERE user=? AND release=? AND area=?",
+                                        key).fetchone()
+                    if rating:
+                        result["follow_up"] = {"release": self.release, "area": area, "rating": rating["rating"],
+                                               "question_key": "satisfaction.reason." + area,
+                                               "question": "What could we improve?",
+                                               "reason_codes": list(SATISFACTION_REASONS[area]),
+                                               "skippable": True, "interaction_token": active["token"]}
+            return result
 
     def satisfaction_report(self):
         """Private release-level aggregates. Missing/undersized cohorts are not success."""
@@ -799,6 +847,8 @@ def handler(store, admin, users, interval):
                     return self.reply(200, store.satisfaction_prompt(user, self.body()))
                 if route == ("POST", "/satisfaction/skip"):
                     return self.reply(200, store.skip_satisfaction(user, self.body()))
+                if route == ("POST", "/satisfaction/receipt"):
+                    return self.reply(200, store.satisfaction_receipt(user, self.body()))
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})

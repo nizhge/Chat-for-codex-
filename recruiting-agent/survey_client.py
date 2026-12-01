@@ -50,6 +50,7 @@ class CandidateAPI:
             ("GET", "/status"), ("GET", "/satisfaction/preferences"),
             ("PUT", "/satisfaction/preferences"), ("POST", "/satisfaction/prompt"),
             ("POST", "/satisfaction"), ("POST", "/satisfaction/skip"),
+            ("POST", "/satisfaction/receipt"),
         }:
             raise ValueError("Unsupported client route")
         request = Request(self.origin + path, method=method,
@@ -77,10 +78,12 @@ class SurveySession:
         self.pending = None
         self.retry = None
         self.generation = 0
+        self.uncertain = None
 
     def clear(self):
         self.pending = None
         self.retry = None
+        self.uncertain = None
         self.generation += 1
 
     def skip(self):
@@ -109,6 +112,7 @@ class SurveySession:
             raise ValueError("Unknown context")
         if self.pending:
             self.skip()
+        self.uncertain = None
         self.generation += 1
         if not self.preferences():
             self.retry = None
@@ -138,11 +142,20 @@ class SurveySession:
         if type(rating) is not int or not 1 <= rating <= 5:
             raise ValueError("Expected rating 1–5")
         prompt = self.take("rating", generation)
-        result = self.api.request("POST", "/satisfaction", {
+        result = self.submit_answer({
             "release": prompt["release"], "area": prompt["area"], "rating": rating,
             "interaction_token": prompt["interaction_token"]})
-        if result.get("accepted") is not True or result.get("release") != prompt["release"]:
-            raise ValueError("Rating receipt not confirmed")
+        return self.restore_follow_up(prompt, rating, result)
+
+    def submit_answer(self, data):
+        self.uncertain = data
+        result = self.api.request("POST", "/satisfaction", data)
+        if result.get("accepted") is not True or result.get("release") != data["release"]:
+            raise ValueError("Answer receipt not confirmed")
+        self.uncertain = None
+        return result
+
+    def restore_follow_up(self, prompt, rating, result):
         follow = result.get("follow_up")
         if follow and self.current(prompt["release"]):
             if (follow["release"], follow["area"], follow["rating"]) != (
@@ -152,18 +165,30 @@ class SurveySession:
             return self.generation, follow
         return None
 
+    def recover_answer(self):
+        """Return (confirmed, optional follow-up); never replay an answer."""
+        if self.uncertain is None:
+            raise ValueError("No uncertain answer")
+        data = self.uncertain
+        result = self.api.request("POST", "/satisfaction/receipt", {
+            key: data[key] for key in ("release", "area", "interaction_token")})
+        if result.get("accepted") is not True:
+            return False, None
+        if result.get("release") != data["release"]:
+            raise ValueError("Unexpected receipt identity")
+        follow = self.restore_follow_up(data, data["rating"], result) if "reason" not in data else None
+        self.uncertain = None
+        return True, follow
+
     def reason(self, generation, code):
         if (not self.pending or self.pending[:2] != ("reason", generation)
                 or code not in self.pending[2]["reason_codes"]):
             raise ValueError("Invalid or stale reason")
         follow = self.take("reason", generation)
-        result = self.api.request("POST", "/satisfaction", {
+        return self.submit_answer({
             "release": follow["release"], "area": follow["area"],
             "rating": follow["rating"], "reason": code,
             "interaction_token": follow["interaction_token"]})
-        if result.get("accepted") is not True or result.get("release") != follow["release"]:
-            raise ValueError("Reason receipt not confirmed")
-        return result
 
 
 def run_interaction(session, context, lang="ru", ask=input, show=print):

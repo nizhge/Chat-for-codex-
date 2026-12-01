@@ -165,6 +165,63 @@ class SurveyClientTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_prompts").fetchone()[0], 1)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_interactions").fetchone()[0], 0)
 
+    def test_uncertain_answer_receipt_recovers_follow_up_without_replaying(self):
+        self.a.consent(True)
+        generation, prompt = self.a.begin("recommendations_viewed")
+        original_request = self.a.api.request
+        writes = []
+        def request(method, path, data=None):
+            result = original_request(method, path, data)
+            if path == "/satisfaction":
+                writes.append(data)
+                raise TimeoutError("synthetic lost response")
+            return result
+        self.a.api.request = request
+        with self.assertRaises(TimeoutError):
+            self.a.rate(generation, 2)
+        receipt = {key: prompt[key] for key in ("release", "area", "interaction_token")}
+        self.assertEqual(self.b.api.request("POST", "/satisfaction/receipt", receipt),
+                         {"accepted": False})
+        reopened = Store(self.store.path, "release-1")
+        self.assertTrue(reopened.satisfaction_receipt("a", receipt)["accepted"])
+        confirmed, (follow_gen, _) = self.a.recover_answer()
+        self.assertTrue(confirmed)
+        self.assertEqual(len(writes), 1)
+        with self.assertRaises(TimeoutError):
+            self.a.reason(follow_gen, "wrong_role")
+        self.assertEqual(self.a.recover_answer(), (True, None))
+        self.assertEqual(len(writes), 2)
+        self.assertNotIn("follow_up", reopened.satisfaction_receipt("a", receipt))
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT reason FROM satisfaction_reasons").fetchone()[0], "wrong_role")
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_receipts").fetchone()[0], 2)
+
+    def test_receipt_expiry_and_invalidation(self):
+        self.a.consent(True)
+        generation, prompt = self.a.begin("product_used")
+        receipt = {key: prompt[key] for key in ("release", "area", "interaction_token")}
+        lookup = lambda: self.a.api.request("POST", "/satisfaction/receipt", receipt)
+        self.assertEqual(lookup(), {"accepted": False})
+        self.a.rate(generation, 2)
+        self.assertTrue(lookup()["accepted"])
+        self.a.skip()
+        self.assertNotIn("follow_up", lookup())
+        with self.store.db() as db:
+            db.execute("UPDATE satisfaction_receipts SET created=0")
+        self.assertEqual(lookup(), {"accepted": False})
+        self.a.api.request("POST", "/satisfaction", dict(release="release-1", area="overall", rating=2))
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_receipts").fetchone()[0], 0)
+        self.b.consent(True)
+        generation, prompt = self.b.begin("draft_reviewed")
+        self.b.rate(generation, 5)
+        receipt_b = {key: prompt[key] for key in ("release", "area", "interaction_token")}
+        self.b.consent(False)
+        self.b.consent(True)
+        self.assertEqual(self.b.api.request("POST", "/satisfaction/receipt", receipt_b),
+                         {"accepted": False})
+
     def test_transport_rejects_insecure_origin_and_unexpected_routes(self):
         for origin in ("http://example.org", "https://user@example.org", "https://example.org/path"):
             with self.assertRaises(ValueError):
