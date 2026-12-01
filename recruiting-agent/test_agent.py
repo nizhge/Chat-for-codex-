@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 from agent import Store, learn, holdout, features, profile, job, score
 
@@ -39,6 +40,81 @@ class RecruitingTests(unittest.TestCase):
         self.s.delete_profile("alice")
         self.assertEqual(self.s.recommendations("alice"), [])
         self.assertEqual(len(self.s.recommendations("bob")), 1)
+
+    def test_delayed_outcomes_survive_snapshot_expiry_without_retaining_snapshot(self):
+        day = 86400
+        start = 1700000000
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.save_profile("bob", self.p)
+            self.s.ingest("demo", [self.j])
+            self.s.refresh()
+            rid = self.s.recommendations("alice")[0]["recommendation_id"]
+            other = self.s.recommendations("bob")[0]["recommendation_id"]
+            self.s.feedback("alice", {"recommendation_id": rid, "outcome": "applied",
+                                      "outcome_at": start})
+        # The unchanged recommendation remains selected on day 80. Its full
+        # snapshot keeps the original creation time, attribution is renewed.
+        with patch("agent.time.time", return_value=start + 80 * day):
+            self.s.ingest("demo", [self.j])
+            self.s.refresh()
+            self.assertEqual(self.s.recommendations("alice")[0]["recommendation_id"], rid)
+        with patch("agent.time.time", return_value=start + 100 * day):
+            self.s.refresh()
+            with self.s.db() as db:
+                self.assertIsNone(db.execute("SELECT id FROM recommendations WHERE id=?", (rid,)).fetchone())
+                self.assertEqual(db.execute("SELECT selected FROM outcome_attribution WHERE id=?",
+                                            (rid,)).fetchone()[0], start + 80 * day)
+        # 400 days after creation but only 320 since last selection.
+        with patch("agent.time.time", return_value=start + 400 * day):
+            restarted = Store(Path(self.tmp.name) / "data.sqlite")
+            for _ in range(2):
+                restarted.feedback("alice", {"recommendation_id": rid, "outcome": "interview",
+                                             "outcome_at": start + 300 * day})
+            with self.assertRaises(LookupError):
+                restarted.feedback("bob", {"recommendation_id": rid, "outcome": "offer"})
+            with self.assertRaises(LookupError):
+                restarted.feedback("alice", {"recommendation_id": rid, "rating": 1, "outcome": "offer"})
+            self.assertEqual(restarted.status("alice")["outcomes"], {"applied": 1, "interview": 1})
+            self.assertEqual(restarted.status("bob")["outcomes"], {})
+            restarted.delete_profile("bob")
+            with restarted.db() as db:
+                self.assertIsNone(db.execute("SELECT id FROM outcome_attribution WHERE id=?", (other,)).fetchone())
+                self.assertIsNotNone(db.execute("SELECT id FROM outcome_attribution WHERE id=?", (rid,)).fetchone())
+        # Expiry is enforced even before a refresh cleans the old key.
+        with patch("agent.time.time", return_value=start + 446 * day):
+            with self.assertRaises(LookupError):
+                restarted.feedback("alice", {"recommendation_id": rid, "outcome": "offer"})
+            restarted.refresh()
+            with restarted.db() as db:
+                self.assertIsNone(db.execute("SELECT id FROM outcome_attribution WHERE id=?", (rid,)).fetchone())
+            self.assertEqual(restarted.status("alice")["outcomes"], {"applied": 1, "interview": 1})
+
+    def test_legacy_snapshot_gets_conservative_outcome_attribution_on_prune(self):
+        start = 1700000000
+        day = 86400
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [self.j])
+            self.s.refresh()
+            rid = self.s.recommendations("alice")[0]["recommendation_id"]
+            # Simulate upgrading a database without the new additive table.
+            with self.s.db() as db:
+                db.execute("DROP TABLE outcome_attribution")
+        with patch("agent.time.time", return_value=start + 100 * day):
+            restarted = Store(Path(self.tmp.name) / "data.sqlite")
+            restarted.refresh()
+            with restarted.db() as db:
+                self.assertEqual(db.execute("SELECT selected FROM outcome_attribution WHERE id=?",
+                                            (rid,)).fetchone()[0], start)
+                self.assertIsNone(db.execute("SELECT id FROM recommendations WHERE id=?", (rid,)).fetchone())
+            restarted.feedback("alice", {"recommendation_id": rid, "outcome": "offer"})
+            self.assertEqual(restarted.status("alice")["outcomes"], {"offer": 1})
+            restarted.delete_profile("alice")
+            with restarted.db() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attribution").fetchone()[0], 0)
+            with self.assertRaises(LookupError):
+                restarted.feedback("alice", {"recommendation_id": rid, "outcome": "interview"})
 
     def test_match_explanation_distinguishes_role_and_skill_evidence(self):
         self.s.save_profile("alice", self.p)

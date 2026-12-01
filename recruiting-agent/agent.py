@@ -18,6 +18,8 @@ from urllib.request import HTTPRedirectHandler, build_opener, Request
 MAX_BODY = 1_048_576
 MAX_JOBS = 2000
 FRESH_SECONDS = 14 * 86400
+SNAPSHOT_RETENTION_SECONDS = 90 * 86400
+OUTCOME_ATTRIBUTION_SECONDS = 365 * 86400
 OUTCOMES = {"applied", "reply", "interview", "offer", "rejected", "withdrawn"}
 REASONS = {"wrong_role", "wrong_location", "wrong_skills", "closed", "other"}
 MODES = {"any", "remote", "hybrid", "onsite"}
@@ -185,6 +187,10 @@ CREATE TABLE IF NOT EXISTS recommendations(id TEXT PRIMARY KEY, user TEXT NOT NU
   rev TEXT NOT NULL, features TEXT NOT NULL, base REAL NOT NULL, score REAL NOT NULL,
   version TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS rec_user ON recommendations(user);
+CREATE TABLE IF NOT EXISTS outcome_attribution(
+  id TEXT PRIMARY KEY, user TEXT NOT NULL, job TEXT NOT NULL, selected REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS outcome_attribution_user ON outcome_attribution(user);
+CREATE INDEX IF NOT EXISTS outcome_attribution_selected ON outcome_attribution(selected);
 CREATE TABLE IF NOT EXISTS shortlist(user TEXT NOT NULL, position INTEGER NOT NULL, rec TEXT NOT NULL,
   PRIMARY KEY(user,position));
 CREATE TABLE IF NOT EXISTS ratings(user TEXT NOT NULL, job TEXT NOT NULL, rev TEXT NOT NULL,
@@ -288,6 +294,7 @@ class Store:
     def delete_profile(self, user):
         with self.db() as db:
             db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
+            db.execute("DELETE FROM outcome_attribution WHERE user=?", (user,))
             for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
                           "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
                           "satisfaction_prompts", "satisfaction_prompt_requests", "satisfaction_interactions",
@@ -316,9 +323,15 @@ class Store:
         with self.db() as db:
             rec = db.execute("SELECT * FROM recommendations WHERE user=? AND id=?",
                              (user, rec_id)).fetchone()
+            now = time.time()
+            if not rec and rating is None and outcome is not None:
+                # A compact attribution is sufficient for a delayed funnel event,
+                # but never for learning from an expired recommendation snapshot.
+                rec = db.execute(
+                    "SELECT job FROM outcome_attribution WHERE user=? AND id=? AND selected>=?",
+                    (user, rec_id, now - OUTCOME_ATTRIBUTION_SECONDS)).fetchone()
             if not rec:
                 raise LookupError("Recommendation not found")
-            now = time.time()
             if rating is not None:
                 db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?) "
                            "ON CONFLICT(user,job,rev) DO UPDATE SET rec=excluded.rec,"
@@ -400,9 +413,22 @@ class Store:
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
                     db.execute("INSERT INTO shortlist VALUES(?,?,?)", (user, pos, rid))
-            # Retain rated snapshots and current recommendations; expire older unused snapshots.
+                    db.execute("INSERT INTO outcome_attribution VALUES(?,?,?,?) "
+                               "ON CONFLICT(id) DO UPDATE SET selected=excluded.selected",
+                               (rid, user, jid, now))
+            # Before expiring full snapshots, preserve only the minimal outcome key.
+            # For pre-upgrade rows the creation time is the conservative fallback:
+            # do not invent a later selection or a candidate impression.
+            cutoff = now - SNAPSHOT_RETENTION_SECONDS
+            attribution_cutoff = now - OUTCOME_ATTRIBUTION_SECONDS
+            db.execute("INSERT OR IGNORE INTO outcome_attribution "
+                       "SELECT id,user,job,created FROM recommendations "
+                       "WHERE created<? AND created>=? AND id NOT IN "
+                       "(SELECT rec FROM ratings UNION SELECT rec FROM shortlist)",
+                       (cutoff, attribution_cutoff))
             db.execute("DELETE FROM recommendations WHERE created<? AND id NOT IN "
-                       "(SELECT rec FROM ratings UNION SELECT rec FROM shortlist)", (now - 90 * 86400,))
+                       "(SELECT rec FROM ratings UNION SELECT rec FROM shortlist)", (cutoff,))
+            db.execute("DELETE FROM outcome_attribution WHERE selected<?", (attribution_cutoff,))
             db.execute("INSERT INTO state VALUES('last_cycle',?) ON CONFLICT(key) DO UPDATE "
                        "SET value=excluded.value", (str(now),))
 
