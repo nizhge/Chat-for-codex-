@@ -54,6 +54,94 @@ class PromptHTTPTests(unittest.TestCase):
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
 
+    def test_history_pagination_dedup_and_candidate_scope(self):
+        path = "/recommendations/history"
+        start = 1700000000
+        day = 86400
+        vacancy = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+                   "url": "https://example.org/one", "mode": "remote"}
+        other = dict(vacancy, id="two", url="https://example.org/two")
+        with patch("agent.time.time", return_value=start):
+            self.store.ingest("demo", [vacancy, other])
+            self.store.refresh()
+            original = self.store.recommendations("a")[0]["recommendation_id"]
+            self.store.feedback("a", {"recommendation_id": original, "outcome": "applied"})
+            self.assertEqual(self.request("GET", path, user="missing")[0], 401)
+            self.assertEqual(self.request("GET", path, user="admin")[0], 404)
+            for suffix in ("?limit=0", "?limit=101", "?limit=1&limit=2",
+                           "?after=", "?extra=1", "?limit=1.0"):
+                self.assertEqual(self.request("GET", path + suffix)[0], 400)
+            status, first = self.request("GET", path + "?limit=1")
+            self.assertEqual(status, 200)
+            self.assertEqual(first["kind"], "historical_selections_not_current_vacancies")
+            self.assertEqual(len(first["history"]), 1)
+            cursor = first["next_cursor"]
+            self.assertIsNotNone(cursor)
+            status, second = self.request("GET", path + "?limit=1&after=" + cursor)
+            self.assertEqual(status, 200)
+            self.assertIsNone(second["next_cursor"])
+            self.assertNotEqual(first["history"][0]["source_job_id"],
+                                second["history"][0]["source_job_id"])
+            self.assertEqual(self.request("GET", path + "?after=" + cursor, user="b")[0], 404)
+            self.assertEqual({i["recommendation_id"] for i in first["history"] + second["history"]},
+                             {i["recommendation_id"] for i in self.store.recommendations("a")})
+        with patch("agent.time.time", return_value=start + day):
+            self.store.ingest("demo", [dict(vacancy, company="Updated"), other])
+            self.store.refresh()
+            history = self.request("GET", path)[1]["history"]
+            self.assertEqual(len(history), 2)
+            by_job = {i["source_job_id"]: i for i in history}
+            self.assertEqual(by_job["demo:one"]["company"], "Updated")
+            self.assertEqual(by_job["demo:one"]["metadata_basis"], "recommendation_snapshot")
+            reported = next(i for i in history if i["reported_outcomes"])
+            self.assertEqual(reported["reported_outcomes"], ["applied"])
+            self.assertNotIn("draft", reported)
+            self.assertNotIn("url", reported)
+            self.assertTrue(all(not i["reported_outcomes"] for i in
+                                self.request("GET", path, user="b")[1]["history"]))
+
+    def test_history_recovers_expired_snapshot_and_respects_deletion(self):
+        path = "/recommendations/history"
+        start, day = 1700000000, 86400
+        vacancy = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+                   "url": "https://example.org/one"}
+        with patch("agent.time.time", return_value=start):
+            self.store.ingest("demo", [vacancy])
+            self.store.refresh()
+            rid = self.store.recommendations("a")[0]["recommendation_id"]
+            # Legacy database has snapshots but no compact keys yet.
+            with self.store.db() as db:
+                db.execute("DELETE FROM outcome_attribution WHERE user='a'")
+            legacy = self.request("GET", path)[1]["history"][0]
+            self.assertEqual(legacy["selection_time_basis"], "snapshot_creation")
+        with patch("agent.time.time", return_value=start + 100 * day):
+            self.store.refresh()
+            self.assertEqual(self.request("GET", "/recommendations")[1]["recommendations"], [])
+            self.store.ingest("demo", [dict(vacancy, active=False, company="Renamed")])
+            history = self.request("GET", path)[1]["history"]
+            self.assertEqual(len(history), 1)
+            item = history[0]
+            self.assertEqual(item["recommendation_id"], rid)
+            self.assertEqual(item["metadata_basis"], "latest_source_record_not_historical")
+            self.assertEqual(item["company"], "Renamed")
+            self.assertNotIn("url", item)
+            self.assertNotIn("active", item)
+            self.assertEqual(self.request("POST", "/feedback",
+                                          {"recommendation_id": rid, "outcome": "interview"})[0], 200)
+            self.assertEqual(self.request("GET", path)[1]["history"][0]["reported_outcomes"],
+                             ["interview"])
+            reopened = Store(self.store.path, "release-1")
+            self.assertEqual(reopened.recommendation_history("a")["history"][0]["recommendation_id"], rid)
+            self.assertEqual(self.request("DELETE", "/profile", user="b")[0], 200)
+            self.assertEqual(self.request("GET", path, user="b")[1]["history"], [])
+        with patch("agent.time.time", return_value=start + 366 * day):
+            self.assertEqual(self.request("GET", path)[1]["history"], [])
+            self.assertEqual(self.request("POST", "/feedback",
+                                          {"recommendation_id": rid, "outcome": "offer"})[0], 404)
+            self.assertEqual(self.store.status("a")["outcomes"], {"interview": 1})
+            self.assertEqual(self.request("DELETE", "/profile")[0], 200)
+            self.assertEqual(self.request("GET", path)[1]["history"], [])
+
     def test_consent_concurrency_retry_and_no_repeat(self):
         self.assertEqual(self.request("GET", "/satisfaction/preferences"),
                          (200, {"enabled": False}))

@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
 MAX_BODY = 1_048_576
@@ -466,6 +466,65 @@ class Store:
                                 "match_explanation": explanation})
             return results
 
+    def recommendation_history(self, user, limit=50, after=None):
+        """Bounded, candidate-scoped job history; not an active shortlist."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Invalid history limit")
+        if after is not None and (not isinstance(after, str) or
+                                  not re.fullmatch(r"[0-9a-f]{64}", after)):
+            raise ValueError("Invalid history cursor")
+        cutoff = time.time() - OUTCOME_ATTRIBUTION_SECONDS
+        # Legacy snapshots without an attribution key have only a creation
+        # timestamp. Never substitute a later date for historical selection.
+        cte = """
+            WITH eligible AS (
+                SELECT id,job,selected,'last_selection' AS basis
+                FROM outcome_attribution WHERE user=? AND selected>=?
+                UNION ALL
+                SELECT r.id,r.job,r.created,'snapshot_creation' AS basis
+                FROM recommendations r WHERE r.user=? AND r.created>=?
+                  AND NOT EXISTS (SELECT 1 FROM outcome_attribution a WHERE a.id=r.id)
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY job ORDER BY selected DESC,id DESC) AS n
+                FROM eligible
+            )
+        """
+        args = (user, cutoff, user, cutoff)
+        with self.db() as db:
+            if after is not None and not db.execute(
+                    cte + "SELECT 1 FROM ranked WHERE n=1 AND id=?", (*args, after)).fetchone():
+                raise LookupError("History cursor not found")
+            rows = db.execute(cte + """
+                SELECT h.*,r.snapshot,j.payload
+                FROM ranked h
+                LEFT JOIN recommendations r ON r.id=h.id AND r.user=?
+                LEFT JOIN jobs j ON j.id=h.job
+                WHERE h.n=1 AND (? IS NULL OR (h.selected,h.id) <
+                    (SELECT selected,id FROM ranked WHERE n=1 AND id=?))
+                ORDER BY h.selected DESC,h.id DESC LIMIT ?
+            """, (*args, user, after, after, limit + 1)).fetchall()
+            items = []
+            for row in rows[:limit]:
+                if row["snapshot"] is not None:
+                    meta = json.loads(row["snapshot"])["job"]
+                    metadata_basis = "recommendation_snapshot"
+                elif row["payload"] is not None:
+                    meta = json.loads(row["payload"])
+                    metadata_basis = "latest_source_record_not_historical"
+                else:
+                    meta, metadata_basis = {}, "unavailable"
+                stages = [r[0] for r in db.execute(
+                    "SELECT stage FROM outcomes WHERE user=? AND job=? ORDER BY stage",
+                    (user, row["job"]))]
+                items.append({"recommendation_id": row["id"], "source_job_id": row["job"],
+                              "title": meta.get("title"), "company": meta.get("company"),
+                              "metadata_basis": metadata_basis, "selected_at": row["selected"],
+                              "selection_time_basis": row["basis"],
+                              "reported_outcomes": stages})
+            return {"history": items, "kind": "historical_selections_not_current_vacancies",
+                    "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None}
+
     @staticmethod
     def interview_timing(db, user):
         """Paired, candidate-reported event times only; never infer dates from receipt."""
@@ -875,6 +934,17 @@ def handler(store, admin, users, interval):
                     return self.reply(200, {"deleted": True})
                 if route == ("GET", "/recommendations"):
                     return self.reply(200, {"recommendations": store.recommendations(user)})
+                if self.command == "GET" and (self.path == "/recommendations/history" or
+                                               self.path.startswith("/recommendations/history?")):
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True,
+                                     strict_parsing=True, max_num_fields=2)
+                    if set(query) - {"limit", "after"} or any(len(v) != 1 for v in query.values()):
+                        raise ValueError("Invalid history query")
+                    raw_limit = query.get("limit", ["50"])[0]
+                    if not re.fullmatch(r"[0-9]{1,3}", raw_limit):
+                        raise ValueError("Invalid history limit")
+                    return self.reply(200, store.recommendation_history(
+                        user, int(raw_limit), query.get("after", [None])[0]))
                 if route == ("POST", "/feedback"):
                     return self.reply(200, store.feedback(user, self.body()))
                 if route == ("POST", "/satisfaction"):
