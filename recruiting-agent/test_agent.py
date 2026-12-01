@@ -387,6 +387,49 @@ class RecruitingTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_event_times WHERE user='alice'").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_event_times WHERE user='bob'").fetchone()[0], 1)
 
+    def test_offer_timing_uses_only_same_job_reported_dates(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, id=str(i)) for i in range(5)])
+        self.s.refresh()
+        recs = {r["job"]["id"]: r["recommendation_id"] for r in self.s.recommendations("alice")}
+        def report(i, stage, **extra):
+            self.s.feedback("alice", {"recommendation_id": recs["demo:" + str(i)],
+                                      "outcome": stage, **extra})
+        start = 1700000000
+        # Valid zero and two-day pairs, including reporting the offer first.
+        report(0, "offer", outcome_at=start)
+        report(0, "applied", outcome_at=start)
+        report(1, "applied", outcome_at=start)
+        report(1, "offer", outcome_at=start + 172800)
+        report(1, "interview", outcome_at=start + 3600)
+        report(2, "applied")
+        report(2, "offer")
+        report(3, "applied", outcome_at=start + 100)
+        report(3, "offer", outcome_at=start)
+        report(4, "offer", outcome_at=start)
+        bob = next(r for r in self.s.recommendations("bob") if r["job"]["id"] == "demo:4")
+        self.s.feedback("bob", {"recommendation_id": bob["recommendation_id"],
+                                "outcome": "applied", "outcome_at": start - 100})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        status = restarted.status("alice")
+        self.assertEqual(status["offer_timing"],
+                         {"basis": "candidate_reported_event_time", "verified": False,
+                          "offers_reported": 5, "paired_offers": 2, "missing_event_times": 2,
+                          "out_of_order": 1, "median_applied_to_offer_seconds": 86400})
+        self.assertEqual(status["interview_timing"]["median_applied_to_interview_seconds"], 3600)
+        self.assertIsNone(restarted.status("bob")["offer_timing"]["median_applied_to_offer_seconds"])
+        report(3, "offer", outcome_at=start + 100)
+        report(3, "offer")  # No duplicate event or loss of the explicit correction.
+        timing = restarted.status("alice")["offer_timing"]
+        self.assertEqual(timing["offers_reported"], 5)
+        self.assertEqual(timing["paired_offers"], 3)
+        self.assertEqual(timing["out_of_order"], 0)
+        self.assertEqual(timing["median_applied_to_offer_seconds"], 0)
+        restarted.delete_profile("alice")
+        self.assertEqual(restarted.status("alice")["offer_timing"]["offers_reported"], 0)
+        self.assertIsNone(restarted.status("alice")["offer_timing"]["median_applied_to_offer_seconds"])
+
     def test_outcome_date_validation_and_legacy_database(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])

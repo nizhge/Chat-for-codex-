@@ -550,21 +550,23 @@ class Store:
                     "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None}
 
     @staticmethod
-    def interview_timing(db, user):
+    def application_timing(db, user, stage):
         """Paired, candidate-reported event times only; never infer dates from receipt."""
+        if stage not in ("interview", "offer"):
+            raise ValueError("Unsupported timing stage")
         rows = db.execute(
-            "SELECT a.event_at AS applied_at,i.event_at AS interview_at "
+            "SELECT a.event_at AS applied_at,e.event_at AS end_at "
             "FROM outcomes o "
             "LEFT JOIN outcome_event_times a ON a.user=o.user AND a.job=o.job "
             "AND a.stage='applied' "
-            "LEFT JOIN outcome_event_times i ON i.user=o.user AND i.job=o.job "
-            "AND i.stage='interview' "
-            "WHERE o.user=? AND o.stage='interview'", (user,))
+            "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "
+            "AND e.stage=o.stage "
+            "WHERE o.user=? AND o.stage=?", (user, stage))
         durations = []
         missing = reversed_order = total = 0
         for row in rows:
             total += 1
-            start, end = row["applied_at"], row["interview_at"]
+            start, end = row["applied_at"], row["end_at"]
             if start is None or end is None:
                 missing += 1
             elif end < start:
@@ -572,9 +574,13 @@ class Store:
             else:
                 durations.append(end - start)
         return {"basis": "candidate_reported_event_time", "verified": False,
-                "interviews_reported": total, "paired_interviews": len(durations),
+                f"{stage}s_reported": total, f"paired_{stage}s": len(durations),
                 "missing_event_times": missing, "out_of_order": reversed_order,
-                "median_applied_to_interview_seconds": median(durations) if durations else None}
+                f"median_applied_to_{stage}_seconds": median(durations) if durations else None}
+
+    @staticmethod
+    def interview_timing(db, user):
+        return Store.application_timing(db, user, "interview")
 
     def satisfaction_preferences(self, user, data=None):
         """Opt-in for optional in-product prompts, independent of voluntary ratings."""
@@ -851,7 +857,8 @@ class Store:
                 "SELECT stage,COUNT(*) n FROM outcomes WHERE user=? GROUP BY stage", (user,))}
             return {"release": self.release, "model_version": model["version"] if model else None,
                     "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts,
-                    "interview_timing": self.interview_timing(db, user)}
+                    "interview_timing": self.interview_timing(db, user),
+                    "offer_timing": self.application_timing(db, user, "offer")}
 
     def health(self):
         with self.db() as db:

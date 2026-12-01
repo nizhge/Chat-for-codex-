@@ -86,6 +86,31 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(self.store.recommendation_history("a")["history"][0]["outcome_event_times"],
                          {"interview": 1700000002})
 
+    def test_offer_timing_status_is_candidate_scoped(self):
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                    "company": "Synthetic", "url": "https://example.org/one"}])
+        self.store.refresh()
+        rid = self.store.recommendations("a")[0]["recommendation_id"]
+        for stage, stamp in (("applied", 1700000000), ("offer", 1700007200)):
+            self.assertEqual(self.request("POST", "/feedback",
+                                         {"recommendation_id": rid, "outcome": stage,
+                                          "outcome_at": stamp})[0], 200)
+        status, payload = self.request("GET", "/status")
+        self.assertEqual(status, 200)
+        self.assertEqual(payload["offer_timing"]["median_applied_to_offer_seconds"], 7200)
+        self.assertEqual(payload["offer_timing"]["paired_offers"], 1)
+        self.assertFalse(payload["offer_timing"]["verified"])
+        self.assertEqual(payload["interview_timing"]["interviews_reported"], 0)
+        self.assertEqual(self.request("GET", "/status", user="b")[1]["offer_timing"]["offers_reported"], 0)
+        self.assertEqual(self.request("GET", "/status", user="admin")[0], 404)
+        self.assertEqual(self.request("GET", "/status", user="missing")[0], 401)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date",
+                                     {"recommendation_id": rid, "outcome": "offer",
+                                      "outcome_at": 1700003600,
+                                      "expected_outcome_at": 1700007200})[0], 200)
+        self.assertEqual(self.request("GET", "/status")[1]["offer_timing"]
+                         ["median_applied_to_offer_seconds"], 3600)
+
     def test_history_pagination_dedup_and_candidate_scope(self):
         path = "/recommendations/history"
         start = 1700000000
