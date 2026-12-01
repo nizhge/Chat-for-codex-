@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from agent import Store, handler
 from survey_client import CandidateAPI, SurveySession, run_interaction
+from history_client import run_history, page, event_timestamp, safe_text
 
 
 class SurveyClientTests(unittest.TestCase):
@@ -398,6 +399,69 @@ class SurveyClientTests(unittest.TestCase):
         self.assertIsNone(self.a.pending)
         with self.store.db() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 1)
+
+
+    def seed_history(self, count=1):
+        self.store.ingest("demo", [
+            {"id": str(i), "title": "Product Manager", "company": "Synthetic",
+             "url": f"https://example.org/{i}"} for i in range(count)])
+        self.store.refresh()
+
+    def test_history_client_reports_only_explicit_new_stage(self):
+        self.seed_history()
+        self.store.refresh()
+        answers = iter(["1", "3", "2025-01-01T12:00+03:00", "y"])
+        output = []
+        run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertIn("Stage saved (candidate-reported).", output)
+        item = page(self.a.api)[0][0]
+        self.assertEqual(item["reported_outcomes"], ["interview"])
+        self.assertEqual(page(self.b.api)[0][0]["reported_outcomes"], [])
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT event_at FROM outcome_event_times").fetchone()[0],
+                             1735722000)
+        # A cancelled stage and an invalid time never write.
+        for answers in (iter(["1", "1", "", "n"]), iter(["1", "1", "2025-01-01"])):
+            run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertEqual(page(self.a.api)[0][0]["reported_outcomes"], ["interview"])
+
+    def test_history_client_pagination_and_uncertain_write(self):
+        self.seed_history(12)
+        original = self.a.api.request
+        writes = []
+
+        def request(method, path, data=None):
+            result = original(method, path, data)
+            if method == "POST":
+                writes.append(data)
+                raise TimeoutError("synthetic response loss")
+            return result
+
+        first, cursor = page(self.a.api)
+        self.assertEqual(len(first), 10)
+        second, end = page(self.a.api, cursor)
+        self.assertEqual(len(second), 2)
+        self.assertIsNone(end)
+        self.a.api.request = request
+        answers = iter(["n", "1", "4", "", "y"])
+        output = []
+        run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertEqual(writes, [{"recommendation_id": second[0]["recommendation_id"],
+                                  "outcome": "offer"}])
+        self.assertIn("Save unconfirmed. No write was retried. Reopen history to check.", output)
+        self.assertNotIn("Stage saved (candidate-reported).", output)
+        self.assertEqual(page(self.a.api, cursor)[0][0]["reported_outcomes"], ["offer"])
+        with self.assertRaises(ValueError):
+            self.a.api.request("GET", "/recommendations/history?limit=10&extra=1")
+        with self.assertRaises(ValueError):
+            page(self.a.api, "../admin")
+
+    def test_history_client_source_text_and_event_time(self):
+        self.assertEqual(safe_text("A\x1b[31m\nB\u202e"), "A [31m B ")
+        self.assertIsNone(event_timestamp(""))
+        for value in ("2025-01-01", "2025-01-01T12:00", "9999-01-01T12:00Z"):
+            with self.assertRaises(ValueError):
+                event_timestamp(value)
 
     def test_transport_rejects_insecure_origin_and_unexpected_routes(self):
         for origin in ("http://example.org", "https://user@example.org", "https://example.org/path"):

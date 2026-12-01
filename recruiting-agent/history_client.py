@@ -1,0 +1,149 @@
+"""Candidate-initiated history and outcome reporting; no applications or polling."""
+import argparse
+import getpass
+import os
+import re
+import unicodedata
+from datetime import datetime, timezone
+from urllib.error import HTTPError
+
+from survey_client import CandidateAPI
+
+STAGES = ("applied", "reply", "interview", "offer", "rejected", "withdrawn")
+STAGES_RU = ("Отклик", "Ответ", "Интервью", "Оффер", "Отказ", "Отозван отклик")
+KIND = "historical_selections_not_current_vacancies"
+
+
+def safe_text(value):
+    """Source metadata is untrusted terminal text, never instructions or links."""
+    if not isinstance(value, str) or not value:
+        return "—"
+    return "".join(c if not unicodedata.category(c).startswith("C")
+                   and c.isprintable() else " " for c in value[:200])
+
+
+def page(api, cursor=None):
+    if cursor is not None and (not isinstance(cursor, str) or
+                               not re.fullmatch(r"[0-9a-f]{64}", cursor)):
+        raise ValueError("Invalid history cursor")
+    path = "/recommendations/history?limit=10"
+    if cursor is not None:
+        path += "&after=" + cursor
+    result = api.request("GET", path)
+    items, next_cursor = result["history"], result["next_cursor"]
+    if (result.get("kind") != KIND or not isinstance(items, list) or len(items) > 10
+            or (next_cursor is not None and (not isinstance(next_cursor, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", next_cursor)))):
+        raise ValueError("Invalid history page")
+    for item in items:
+        if (not isinstance(item, dict) or not isinstance(item.get("recommendation_id"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", item["recommendation_id"])
+                or not isinstance(item.get("reported_outcomes"), list)
+                or any(stage not in STAGES for stage in item["reported_outcomes"])
+                or item.get("metadata_basis") not in (
+                    "recommendation_snapshot", "latest_source_record_not_historical", "unavailable")):
+            raise ValueError("Invalid history item")
+    if next_cursor is not None and (not items or next_cursor != items[-1]["recommendation_id"]
+                                    or next_cursor == cursor):
+        raise ValueError("Invalid history continuation")
+    return items, next_cursor
+
+
+def event_timestamp(value):
+    """Only a deliberate, timezone-aware event time; never infer from receipt."""
+    if not value:
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})", value):
+        raise ValueError("Specify date, time and UTC offset")
+    stamp = int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+    if not 0 < stamp <= int(datetime.now(timezone.utc).timestamp()):
+        raise ValueError("Event must be in the past")
+    return stamp
+
+
+def run_history(api, lang="ru", ask=input, show=print):
+    """Browse live history and explicitly report one new stage; no implicit writes."""
+    ru = lang == "ru"
+    labels = dict(zip(STAGES, STAGES_RU if ru else STAGES))
+    cursor = None
+    show("История рекомендаций — не список актуальных вакансий." if ru else
+         "Recommendation history — not a list of current vacancies.")
+    while True:
+        try:
+            items, next_cursor = page(api, cursor)
+        except HTTPError as exc:
+            if cursor is not None and exc.code == 404:
+                show("История изменилась. Откройте её заново." if ru else
+                     "History changed. Reopen it from the first page.")
+                return
+            raise
+        if not items:
+            show("История пуста." if ru else "No historical recommendations.")
+            return
+        for index, item in enumerate(items, 1):
+            basis = item["metadata_basis"]
+            marker = "" if basis == "recommendation_snapshot" else (
+                " [метаданные не исторические]" if ru else " [not historical metadata]")
+            reported = ", ".join(labels[s] for s in item["reported_outcomes"]) or "—"
+            show(f"{index}. {safe_text(item.get('title'))} / {safe_text(item.get('company'))}"
+                 f"{marker} | {reported}")
+        choice = ask("Номер вакансии, n — далее, q — выход: " if ru else
+                     "Job number, n next, q quit: ").strip().lower()
+        if choice == "n" and next_cursor is not None:
+            cursor = next_cursor
+            continue
+        if choice not in tuple(str(i) for i in range(1, len(items) + 1)):
+            return
+        item = items[int(choice) - 1]
+        break
+    stages = [s for s in STAGES if s not in item["reported_outcomes"]]
+    if not stages:
+        show("Все этапы уже отмечены." if ru else "All stages already reported.")
+        return
+    for index, stage in enumerate(stages, 1):
+        show(f"{index}. {labels[stage]}")
+    choice = ask("Новый этап, q — выход: " if ru else "New stage, q quit: ").strip().lower()
+    if choice not in tuple(str(i) for i in range(1, len(stages) + 1)):
+        return
+    stage = stages[int(choice) - 1]
+    value = ask("Время события (2026-01-01T12:00+03:00), Enter если неизвестно: " if ru else
+                "Event time (2026-01-01T12:00+03:00), Enter if unknown: ").strip()
+    try:
+        stamp = event_timestamp(value)
+    except (ValueError, OverflowError):
+        show("Некорректное время. Ничего не отправлено." if ru else
+             "Invalid event time. Nothing was sent.")
+        return
+    confirm = ask("Подтвердить этап? [y/N] " if ru else "Confirm this stage? [y/N] ")
+    if confirm.strip().lower() != "y":
+        return
+    data = {"recommendation_id": item["recommendation_id"], "outcome": stage}
+    if stamp is not None:
+        data["outcome_at"] = stamp
+    try:
+        result = api.request("POST", "/feedback", data)
+        if result.get("accepted") is not True:
+            raise ValueError("Unconfirmed outcome")
+    except Exception:
+        show("Сохранение не подтверждено. Повторной отправки не было. Проверьте историю." if ru else
+             "Save unconfirmed. No write was retried. Reopen history to check.")
+        return
+    show("Этап сохранён (со слов кандидата)." if ru else "Stage saved (candidate-reported).")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Candidate recommendation history")
+    parser.add_argument("--origin", default="http://127.0.0.1:8765")
+    parser.add_argument("--lang", choices=("ru", "en"), default="ru")
+    args = parser.parse_args()
+    try:
+        token = os.environ.get("RECRUITING_CANDIDATE_TOKEN") or getpass.getpass("Candidate token: ")
+        run_history(CandidateAPI(args.origin, token), args.lang)
+    except (Exception, KeyboardInterrupt) as exc:
+        print("History interrupted:", type(exc).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
