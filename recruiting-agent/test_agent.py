@@ -40,6 +40,63 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(self.s.recommendations("alice"), [])
         self.assertEqual(len(self.s.recommendations("bob")), 1)
 
+    def test_match_explanation_distinguishes_role_and_skill_evidence(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", dict(self.p, roles=["data analyst"]))
+        self.s.ingest("demo", [self.j,
+                               dict(self.j, id="role-only", skills=[]),
+                               dict(self.j, id="skill-only", title="Data Analyst", skills=["python"])])
+        self.s.refresh()
+        def by_job(store, user):
+            return {r["job"]["id"]: r for r in store.recommendations(user)}
+        before = by_job(self.s, "alice")
+        both = before["demo:one"]["match_explanation"]
+        self.assertEqual(both, {"matched_role_phrases": ["product manager"],
+                                "matched_skill_count": 1, "listed_skill_count": 2,
+                                "listed_skill_coverage": .5, "baseline_score": .815,
+                                "personalization_adjustment": 0.0,
+                                "score_kind": "heuristic_relevance_not_probability"})
+        role = before["demo:role-only"]["match_explanation"]
+        self.assertEqual(role["matched_role_phrases"], ["product manager"])
+        self.assertEqual(role["listed_skill_count"], 0)
+        self.assertIsNone(role["listed_skill_coverage"])
+        skill = before["demo:skill-only"]["match_explanation"]
+        self.assertEqual(skill["matched_role_phrases"], [])
+        self.assertEqual(skill["listed_skill_coverage"], 1.0)
+        self.assertEqual(skill["baseline_score"], .58)
+        self.assertEqual(by_job(self.s, "bob")["demo:skill-only"]["match_explanation"]
+                         ["matched_role_phrases"], ["data analyst"])
+        # Existing persisted snapshots never need a schema migration.
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        self.assertEqual(by_job(restarted, "alice"), before)
+        self.s.ingest("demo", [dict(self.j, skills=["sql"])])
+        self.assertNotIn("demo:one", by_job(self.s, "alice"))
+        self.s.refresh()
+        revised = by_job(self.s, "alice")["demo:one"]["match_explanation"]
+        self.assertEqual(revised["listed_skill_coverage"], 0.0)
+        self.assertEqual(revised["matched_role_phrases"], ["product manager"])
+
+    def test_match_explanation_reports_stored_clipped_personalization(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, skills=["python"])])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]
+        # Synthetic incumbent, not measured learning evidence. Refresh uses this
+        # unchanged-evidence model to exercise score clipping and attribution.
+        with self.s.db() as db:
+            db.execute("UPDATE models SET weights=? WHERE user=?", (json.dumps({"bias": .25}), "alice"))
+        self.assertEqual(self.s.recommendations("alice")[0], old)
+        self.s.refresh()
+        rec = self.s.recommendations("alice")[0]
+        explanation = rec["match_explanation"]
+        self.assertEqual(rec["score"], .99)
+        self.assertEqual(explanation["baseline_score"], .98)
+        self.assertEqual(explanation["personalization_adjustment"], .01)
+        self.assertEqual(self.s.recommendations("bob")[0]["match_explanation"]
+                         ["personalization_adjustment"], 0.0)
+        self.assertNotEqual(old["recommendation_id"], rec["recommendation_id"])
+
     def test_filters_pause_and_closure(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j, dict(self.j, id="two", mode="onsite")])

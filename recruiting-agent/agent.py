@@ -422,8 +422,22 @@ class Store:
                 if (snapshot["job"] != json.loads(r["current_job"]) or
                         dismissed.get(r["job"]) == snapshot["job"]):
                     continue
-                results.append({"recommendation_id": r["id"], "score": round(r["score"], 4),
-                                "model_version": r["version"], **snapshot})
+                # Explain the evidence actually used for this stored recommendation.
+                # Do not recompute it against a newer profile or model.
+                matched_roles = [f[5:] for f in json.loads(r["features"]) if f.startswith("role:")]
+                listed = len(snapshot["job"]["skills"])
+                matched = len(snapshot["matched_skills"])
+                baseline = round(r["base"], 4)
+                final = round(r["score"], 4)
+                explanation = {"matched_role_phrases": matched_roles,
+                               "matched_skill_count": matched, "listed_skill_count": listed,
+                               "listed_skill_coverage": round(matched / listed, 4) if listed else None,
+                               "baseline_score": baseline,
+                               "personalization_adjustment": round(final - baseline, 4),
+                               "score_kind": "heuristic_relevance_not_probability"}
+                results.append({"recommendation_id": r["id"], "score": final,
+                                "model_version": r["version"], **snapshot,
+                                "match_explanation": explanation})
             return results
 
     @staticmethod
