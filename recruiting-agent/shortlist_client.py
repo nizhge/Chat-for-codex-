@@ -1,7 +1,8 @@
-"""Candidate-initiated, read-only current shortlist with freshness provenance."""
+"""Candidate-initiated shortlist with optional explicit relevance feedback."""
 import argparse
 import getpass
 import os
+import re
 import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
@@ -45,7 +46,56 @@ def display_url(value):
     return None
 
 
-def run_shortlist(api, lang="ru", show=print):
+REASONS = (
+    ("wrong_role", "Не та должность", "Wrong role"),
+    ("wrong_location", "Не та локация", "Wrong location"),
+    ("wrong_skills", "Не те навыки", "Wrong skills"),
+    ("closed", "Вакансия закрыта", "Closed vacancy"),
+    ("other", "Другое", "Other"),
+)
+
+
+def rate_one(api, items, lang, ask, show):
+    """One explicit rating of the displayed snapshot, with no automatic retry."""
+    ru = lang == "ru"
+    choice = ask("Номер вакансии, Enter — выход: " if ru else
+                 "Job number to rate, Enter to exit: ").strip()
+    if choice not in {str(i) for i in range(1, len(items) + 1)}:
+        return
+    item = items[int(choice) - 1]
+    value = ask("1 — подходит, 0 — не подходит, Enter — отмена: " if ru else
+                "1 relevant, 0 not relevant, Enter to cancel: ").strip()
+    if value not in ("0", "1"):
+        return
+    data = {"recommendation_id": item["recommendation_id"], "rating": int(value)}
+    if value == "0":
+        for i, (_, label_ru, label_en) in enumerate(REASONS, 1):
+            show(f"{i}. {label_ru if ru else label_en}")
+        reason = ask("Причина, Enter — без причины: " if ru else
+                     "Optional reason, Enter for none: ").strip()
+        if reason:
+            if reason not in {str(i) for i in range(1, len(REASONS) + 1)}:
+                return
+            data["reason"] = REASONS[int(reason) - 1][0]
+    job = item["job"]
+    show(f"{safe_text(job.get('title'))} / {safe_text(job.get('company'))}")
+    if value == "0":
+        show("Отрицательная оценка может скрыть эту версию вакансии для вас." if ru else
+             "A negative rating may hide this version of the vacancy for you.")
+    if ask("Сохранить оценку? [y/N] " if ru else "Save rating? [y/N] ").strip().lower() != "y":
+        return
+    try:
+        result = api.request("POST", "/feedback", data)
+        if result.get("accepted") is not True:
+            raise ValueError("Unconfirmed rating")
+    except (Exception, KeyboardInterrupt):
+        show("Сохранение не подтверждено. Повторной отправки не было." if ru else
+             "Save unconfirmed. No write was retried.")
+        return
+    show("Оценка сохранена." if ru else "Rating saved.")
+
+
+def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
     ru = lang == "ru"
     payload = api.request("GET", "/recommendations")
     items = payload.get("recommendations")
@@ -53,9 +103,16 @@ def run_shortlist(api, lang="ru", show=print):
         raise ValueError("Invalid shortlist")
     # Validate the complete response before displaying any recommendations.
     lines = []
+    ids = set()
     for i, rec in enumerate(items, 1):
         if not isinstance(rec, dict) or not isinstance(rec.get("job"), dict):
             raise ValueError("Invalid shortlist item")
+        if feedback:
+            rec_id = rec.get("recommendation_id")
+            if (not isinstance(rec_id, str) or not re.fullmatch(r"[0-9a-f]{64}", rec_id)
+                    or rec_id in ids):
+                raise ValueError("Invalid or duplicate recommendation ID")
+            ids.add(rec_id)
         job = rec["job"]
         lines.append(f"{i}. {safe_text(job.get('title'))} / {safe_text(job.get('company'))}")
         lines.append(freshness_label(rec, lang))
@@ -68,16 +125,19 @@ def run_shortlist(api, lang="ru", show=print):
         show("Пока нет рекомендаций." if ru else "No current recommendations.")
     for line in lines:
         show(line)
+    if feedback and items:
+        rate_one(api, items, lang, ask, show)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Read-only candidate shortlist")
+    parser = argparse.ArgumentParser(description="Candidate shortlist (optional relevance feedback)")
     parser.add_argument("--origin", default="http://127.0.0.1:8765")
     parser.add_argument("--lang", choices=("ru", "en"), default="ru")
+    parser.add_argument("--feedback", action="store_true", help="Optionally rate one displayed recommendation")
     args = parser.parse_args()
     try:
         token = os.environ.get("RECRUITING_CANDIDATE_TOKEN") or getpass.getpass("Candidate token: ")
-        run_shortlist(CandidateAPI(args.origin, token), args.lang)
+        run_shortlist(CandidateAPI(args.origin, token), args.lang, feedback=args.feedback)
     except (Exception, KeyboardInterrupt) as exc:
         print("Shortlist interrupted:", type(exc).__name__)
         return 1

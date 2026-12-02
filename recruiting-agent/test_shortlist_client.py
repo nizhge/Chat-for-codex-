@@ -57,3 +57,67 @@ class ShortlistRenderTests(unittest.TestCase):
         self.assertIn("No current recommendations.", out)
         with self.assertRaises(ValueError):
             run_shortlist(FakeAPI([rec("receipt_only", 1)] * 31), "en", out.append)
+
+
+class ShortlistFeedbackTests(unittest.TestCase):
+    class API(FakeAPI):
+        def __init__(self, items, response=None):
+            super().__init__(items)
+            self.response = {"accepted": True} if response is None else response
+
+        def request(self, method, path, data=None):
+            if method == "GET":
+                return super().request(method, path)
+            self.calls.append((method, path, data))
+            if isinstance(self.response, BaseException):
+                raise self.response
+            return self.response
+
+    def run_case(self, choices, *, response=None, items=None):
+        if items is None:
+            items = [dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64),
+                     dict(rec("receipt_only", 1700000001), recommendation_id="b" * 64)]
+        api = self.API(items, response)
+        out = []
+        answers = iter(choices)
+        run_shortlist(api, "en", out.append, feedback=True, ask=lambda _: next(answers))
+        return api.calls, out
+
+    def test_rating_bound_to_selected_snapshot(self):
+        calls, out = self.run_case(["2", "0", "3", "y"])
+        self.assertEqual(calls, [("GET", "/recommendations"), ("POST", "/feedback",
+                         {"recommendation_id": "b" * 64, "rating": 0, "reason": "wrong_skills"})])
+        self.assertIn("Rating saved.", out)
+        calls, _ = self.run_case(["1", "1", "y"])
+        self.assertEqual(calls[-1], ("POST", "/feedback",
+                                    {"recommendation_id": "a" * 64, "rating": 1}))
+        calls, _ = self.run_case(["1", "0", "", "y"])
+        self.assertNotIn("reason", calls[-1][2])
+
+    def test_cancel_invalid_choice_and_empty_never_write(self):
+        for choices in ([""], ["3"], ["1", ""], ["1", "0", "9"],
+                        ["1", "1", "n"], ["1", "0", "1", ""]):
+            with self.subTest(choices=choices):
+                calls, _ = self.run_case(choices)
+                self.assertEqual(calls, [("GET", "/recommendations")])
+        calls, _ = self.run_case([], items=[])
+        self.assertEqual(calls, [("GET", "/recommendations")])
+
+    def test_uncertain_write_never_replayed_or_claimed_saved(self):
+        for response in (TimeoutError(), KeyboardInterrupt(), {"accepted": False}, {"accepted": 1}):
+            with self.subTest(response=response):
+                calls, out = self.run_case(["1", "1", "y"], response=response)
+                self.assertEqual(len(calls), 2)
+                self.assertIn("Save unconfirmed. No write was retried.", out)
+                self.assertNotIn("Rating saved.", out)
+
+    def test_invalid_identity_fails_before_render_or_prompt(self):
+        good = dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64)
+        for bad in (rec("receipt_only", 1700000000), dict(good, recommendation_id="bad"), good):
+            api = self.API([good, bad])
+            out = []
+            with self.assertRaises(ValueError):
+                run_shortlist(api, "en", out.append, feedback=True,
+                              ask=lambda _: self.fail("Must not prompt"))
+            self.assertEqual(out, [])
+            self.assertEqual(api.calls, [("GET", "/recommendations")])
