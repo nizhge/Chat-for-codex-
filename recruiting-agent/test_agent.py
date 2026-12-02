@@ -574,6 +574,25 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual({r["job"]["id"] for r in self.s.recommendations("alice")},
                          {"other:one", "demo:new"})
 
+    def test_ingest_report_distinguishes_empty_stale_and_mixed_batches(self):
+        self.assertEqual(self.s.ingest_report("demo", []),
+                         {"received": 0, "ingested": 0, "ignored_stale": 0})
+        self.assertEqual(self.s.ingest("demo", [dict(self.j, source_revision=2)]), 1)
+        stale = dict(self.j, source_revision=1, active=False)
+        self.assertEqual(self.s.ingest_report("demo", [stale]),
+                         {"received": 1, "ingested": 0, "ignored_stale": 1})
+        self.assertEqual(self.s.ingest_report("demo", [
+            stale, dict(self.j, id="new"), dict(self.j, id="versioned", source_revision=3)]),
+            {"received": 3, "ingested": 2, "ignored_stale": 1})
+        self.assertEqual(self.s.ingest_report("demo", [dict(self.j, source_revision=2)]),
+                         {"received": 1, "ingested": 1, "ignored_stale": 0})
+        with self.assertRaises(ValueError):
+            self.s.ingest_report("demo", [
+                dict(self.j, id="rollback"), dict(self.j, source_revision=2, active=False)])
+        with self.s.db() as db:
+            self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='demo:rollback'").fetchone())
+        self.assertEqual(self.s.ingest("demo", [stale]), 0)
+
     def test_learning_gate(self):
         rows = []
         for i in range(200):

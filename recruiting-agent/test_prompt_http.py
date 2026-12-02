@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 from http.server import ThreadingHTTPServer
-from agent import Store, handler, PROMPT_COOLDOWN, PROMPT_RECOVERY_SECONDS
+from agent import Store, handler, poll, PROMPT_COOLDOWN, PROMPT_RECOVERY_SECONDS
 
 
 class PromptHTTPTests(unittest.TestCase):
@@ -53,6 +53,37 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("PUT", "/satisfaction/preferences",
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
+
+    def test_feed_ingestion_counts_are_admin_only_and_survive_restart(self):
+        j = {"id": "synthetic-one", "title": "Product Manager", "company": "Synthetic",
+             "url": "https://example.org/private-fixture", "source_revision": 2}
+        self.assertEqual(self.request("POST", "/jobs", {"source": "demo", "jobs": [j]},
+                                      user="admin"), (200, {"ingested": 1}))
+        feeds = {"demo": "https://example.org/feed"}
+        stale = dict(j, source_revision=1)
+        cases = [
+            ([], {"received": 0, "ingested": 0, "ignored_stale": 0}),
+            ([stale], {"received": 1, "ingested": 0, "ignored_stale": 1}),
+            ([stale, dict(j, id="new")], {"received": 2, "ingested": 1, "ignored_stale": 1}),
+            ([dict(j, id="rollback"), dict(j, active=False)], {"error": "ValueError"}),
+        ]
+        for batch, expected in cases:
+            with self.subTest(expected=expected), patch("agent.build_opener") as opener:
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = (
+                    json.dumps(batch).encode())
+                poll(self.store, feeds)
+                status, payload = self.request("GET", "/admin/status", user="admin")
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["feeds"], {"demo": expected})
+                self.assertEqual(Store(self.store.path, "release-1").health()["feeds"],
+                                 {"demo": expected})
+        with self.store.db() as db:
+            self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='demo:rollback'").fetchone())
+        self.assertEqual(self.request("GET", "/admin/status", user="a")[0], 404)
+        self.assertEqual(self.request("GET", "/admin/status", user="missing")[0], 401)
+        self.assertEqual(self.request("GET", "/health", user="missing"),
+                         (200, {"healthy": True}))
+        self.assertNotIn("feeds", self.request("GET", "/status")[1])
 
     def test_conditional_outcome_date_concurrent_writers_and_scope(self):
         self.store.ingest("demo", [{"id": "one", "title": "Product Manager",

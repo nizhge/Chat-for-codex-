@@ -313,6 +313,11 @@ class Store:
             db.close()
 
     def ingest(self, source, items):
+        # Preserve the integer return contract for manual ingestion and callers.
+        return self.ingest_report(source, items)["ingested"]
+
+    def ingest_report(self, source, items):
+        """Return counts only after the entire validated batch commits."""
         source = identifier(source)
         if not isinstance(items, list) or len(items) > MAX_JOBS:
             raise ValueError("Expected bounded jobs array")
@@ -346,7 +351,8 @@ class Store:
                     db.execute("INSERT INTO job_source_revisions VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
                                "revision=excluded.revision", (key, version))
                 accepted += 1
-        return accepted
+        return {"received": len(jobs), "ingested": accepted,
+                "ignored_stale": len(jobs) - accepted}
 
     def save_profile(self, user, raw):
         p = profile(raw)
@@ -1044,7 +1050,7 @@ def poll(store, feeds):
                 raw = response.read(MAX_BODY + 1)
             if len(raw) > MAX_BODY:
                 raise ValueError("Feed too large")
-            results[source] = {"ingested": store.ingest(source, json.loads(raw))}
+            results[source] = store.ingest_report(source, json.loads(raw))
         except Exception as exc:
             # Never log feed contents, URLs, or user data.
             results[source] = {"error": type(exc).__name__}
