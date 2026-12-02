@@ -137,6 +137,31 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/status", user="admin")[0], 404)
         self.assertEqual(self.request("GET", "/status", user="missing")[0], 401)
 
+    def test_application_cohort_http_scope_and_unknown_dates(self):
+        now = 1705000000
+        with patch("agent.time.time", return_value=now):
+            self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                        "company": "Synthetic", "url": "https://example.org/one"}])
+            self.store.refresh()
+            rid = self.store.recommendations("a")[0]["recommendation_id"]
+            for stage, stamp in (("applied", now - 30 * 86400), ("interview", now)):
+                self.assertEqual(self.request("POST", "/feedback",
+                                             {"recommendation_id": rid, "outcome": stage,
+                                              "outcome_at": stamp})[0], 200)
+            self.assertEqual(self.request("POST", "/feedback",
+                                         {"recommendation_id": rid, "outcome": "offer"})[0], 200)
+            cohort = self.request("GET", "/status")[1]["reported_application_cohort"]
+            self.assertEqual(cohort["mature_applications"], 1)
+            self.assertEqual(cohort["among_mature_applications"]["interview"]
+                             ["reported_within_window_share"], 1)
+            self.assertEqual(cohort["among_mature_applications"]["offer"]["missing_event_time"], 1)
+            other = self.request("GET", "/status", user="b")[1]["reported_application_cohort"]
+            self.assertEqual(other["mature_applications"], 0)
+            self.assertIsNone(other["among_mature_applications"]["interview"]
+                              ["reported_within_window_share"])
+            self.assertEqual(self.request("GET", "/status", user="admin")[0], 404)
+            self.assertEqual(self.request("GET", "/status", user="missing")[0], 401)
+
     def test_history_pagination_dedup_and_candidate_scope(self):
         path = "/recommendations/history"
         start = 1700000000

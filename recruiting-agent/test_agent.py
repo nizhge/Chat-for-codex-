@@ -476,6 +476,76 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(restarted.status("bob")["reported_application_funnel"]
                          ["applications_reported"], 1)
 
+    def test_application_cohort_fixed_window_and_date_corrections(self):
+        day = 86400
+        now = 1705000000
+        start = now - 30 * day
+        with patch("agent.time.time", return_value=now):
+            self.s.save_profile("alice", self.p)
+            self.s.save_profile("bob", self.p)
+            self.s.ingest("demo", [dict(self.j, id=str(i)) for i in range(8)])
+            self.s.refresh()
+            recs = {r["job"]["id"]: r["recommendation_id"] for r in self.s.recommendations("alice")}
+
+            def report(i, stage, stamp=None):
+                data = {"recommendation_id": recs["demo:" + str(i)], "outcome": stage}
+                if stamp is not None:
+                    data["outcome_at"] = stamp
+                self.s.feedback("alice", data)
+
+            report(0, "applied", start)
+            report(0, "interview", now)  # Exactly 30 days is eligible.
+            report(0, "interview", now)
+            report(0, "offer", start)  # Zero-day outcome is eligible.
+            report(1, "applied", start - day)
+            report(1, "interview", now)  # 31 days: outside the window.
+            report(2, "applied", start)
+            report(2, "interview")
+            report(3, "applied", start)
+            report(3, "interview", start - 1)
+            report(4, "applied", start)
+            report(5, "applied", start + 1)
+            report(5, "interview", now)  # Recent application excluded even with a result.
+            report(6, "applied")
+            report(7, "interview", start)  # No explicit application.
+            bob = next(r for r in self.s.recommendations("bob") if r["job"]["id"] == "demo:0")
+            self.s.feedback("bob", {"recommendation_id": bob["recommendation_id"],
+                                    "outcome": "applied", "outcome_at": start})
+            reopened = Store(Path(self.tmp.name) / "data.sqlite")
+            cohort = reopened.status("alice")["reported_application_cohort"]
+            self.assertFalse(cohort["verified"])
+            self.assertEqual(cohort["window_seconds"], 30 * day)
+            self.assertEqual(cohort["as_of"], now)
+            self.assertEqual((cohort["mature_applications"], cohort["recent_applications"],
+                              cohort["undated_applications"], cohort["invalid_application_times"]),
+                             (5, 1, 1, 0))
+            self.assertEqual(cohort["among_mature_applications"]["interview"],
+                             {"within_window": 1, "after_window": 1, "missing_event_time": 1,
+                              "invalid_event_time": 1, "not_reported": 1,
+                              "reported_within_window_share": .2})
+            self.assertEqual(cohort["among_mature_applications"]["offer"]["within_window"], 1)
+            self.assertEqual(cohort["among_mature_applications"]["offer"]["not_reported"], 4)
+            self.assertEqual(reopened.status("bob")["reported_application_cohort"]
+                             ["among_mature_applications"]["interview"]["not_reported"], 1)
+            report(3, "interview", start)  # Explicit correction.
+            self.assertEqual(reopened.status("alice")["reported_application_cohort"]
+                             ["among_mature_applications"]["interview"]["within_window"], 2)
+        with patch("agent.time.time", return_value=now + 1):
+            self.assertEqual(reopened.status("alice")["reported_application_cohort"]
+                             ["mature_applications"], 6)
+        # A clock rollback must not treat future-dated applications or results as observed.
+        with patch("agent.time.time", return_value=start - 1):
+            rollback = reopened.status("alice")["reported_application_cohort"]
+            self.assertEqual(rollback["invalid_application_times"], 5)
+            self.assertEqual(rollback["mature_applications"], 0)
+            self.assertIsNone(rollback["among_mature_applications"]["interview"]
+                              ["reported_within_window_share"])
+        reopened.delete_profile("alice")
+        self.assertEqual(reopened.status("alice")["reported_application_cohort"]
+                         ["mature_applications"], 0)
+        self.assertEqual(reopened.status("bob")["reported_application_cohort"]
+                         ["mature_applications"], 1)
+
     def test_outcome_date_validation_and_legacy_database(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])

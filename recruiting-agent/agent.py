@@ -20,6 +20,7 @@ MAX_JOBS = 2000
 FRESH_SECONDS = 14 * 86400
 SNAPSHOT_RETENTION_SECONDS = 90 * 86400
 OUTCOME_ATTRIBUTION_SECONDS = 365 * 86400
+APPLICATION_OBSERVATION_SECONDS = 30 * 86400
 OUTCOMES = {"applied", "reply", "interview", "offer", "rejected", "withdrawn"}
 REASONS = {"wrong_role", "wrong_location", "wrong_skills", "closed", "other"}
 MODES = {"any", "remote", "hybrid", "onsite"}
@@ -878,6 +879,57 @@ class Store:
                     for stage in stages},
                 "stage_reports_without_application": unlinked}
 
+    @staticmethod
+    def reported_application_cohort(db, user, as_of):
+        """Fixed 30-day event window on explicitly dated, mature applications."""
+        stages = ("interview", "offer")
+        categories = ("within_window", "after_window", "missing_event_time",
+                      "invalid_event_time", "not_reported")
+        counts = {stage: dict.fromkeys(categories, 0) for stage in stages}
+        mature = recent = undated = invalid = 0
+        rows = db.execute(
+            "SELECT o.job, a.event_at AS applied_at, "
+            "i.stage AS interview_report, ie.event_at AS interview_at, "
+            "f.stage AS offer_report, fe.event_at AS offer_at "
+            "FROM outcomes o "
+            "LEFT JOIN outcome_event_times a ON a.user=o.user AND a.job=o.job AND a.stage='applied' "
+            "LEFT JOIN outcomes i ON i.user=o.user AND i.job=o.job AND i.stage='interview' "
+            "LEFT JOIN outcome_event_times ie ON ie.user=i.user AND ie.job=i.job AND ie.stage=i.stage "
+            "LEFT JOIN outcomes f ON f.user=o.user AND f.job=o.job AND f.stage='offer' "
+            "LEFT JOIN outcome_event_times fe ON fe.user=f.user AND fe.job=f.job AND fe.stage=f.stage "
+            "WHERE o.user=? AND o.stage='applied'", (user,))
+        for row in rows:
+            start = row["applied_at"]
+            if start is None:
+                undated += 1
+            elif not 0 < start <= as_of:
+                invalid += 1
+            elif as_of - start < APPLICATION_OBSERVATION_SECONDS:
+                recent += 1
+            else:
+                mature += 1
+                for stage in stages:
+                    end = row[stage + "_at"]
+                    if row[stage + "_report"] is None:
+                        category = "not_reported"
+                    elif end is None:
+                        category = "missing_event_time"
+                    elif not start <= end <= as_of:
+                        category = "invalid_event_time"
+                    elif end - start <= APPLICATION_OBSERVATION_SECONDS:
+                        category = "within_window"
+                    else:
+                        category = "after_window"
+                    counts[stage][category] += 1
+        return {"basis": "candidate_reported_application_event_window", "verified": False,
+                "as_of": as_of, "window_seconds": APPLICATION_OBSERVATION_SECONDS,
+                "mature_applications": mature, "recent_applications": recent,
+                "undated_applications": undated, "invalid_application_times": invalid,
+                "among_mature_applications": {
+                    stage: {**counts[stage], "reported_within_window_share":
+                            round(counts[stage]["within_window"] / mature, 4) if mature else None}
+                    for stage in stages}}
+
     def status(self, user):
         with self.db() as db:
             model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
@@ -887,7 +939,8 @@ class Store:
                     "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts,
                     "interview_timing": self.interview_timing(db, user),
                     "offer_timing": self.application_timing(db, user, "offer"),
-                    "reported_application_funnel": self.reported_application_funnel(db, user)}
+                    "reported_application_funnel": self.reported_application_funnel(db, user),
+                    "reported_application_cohort": self.reported_application_cohort(db, user, int(time.time()))}
 
     def health(self):
         with self.db() as db:
