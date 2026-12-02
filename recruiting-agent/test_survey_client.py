@@ -589,7 +589,8 @@ class SurveyClientTests(unittest.TestCase):
                "url": "https://example.org/one"}
         self.store.ingest("demo", [job])
         self.store.refresh()
-        old = self.a.api.request("GET", "/recommendations")["recommendations"][0]["recommendation_id"]
+        old_snapshot = self.a.api.request("GET", "/recommendations")["recommendations"][0]
+        old = old_snapshot["recommendation_id"]
         # Update the source while the candidate is deciding.
         answers = iter(["1", "1", "y"])
         def choose(prompt):
@@ -603,13 +604,24 @@ class SurveyClientTests(unittest.TestCase):
         with self.store.db() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
         self.store.refresh()
-        new = self.a.api.request("GET", "/recommendations")["recommendations"][0]["recommendation_id"]
+        new_snapshot = self.a.api.request("GET", "/recommendations")["recommendations"][0]
+        new = new_snapshot["recommendation_id"]
         self.assertNotEqual(old, new)
         path = "/feedback/current-rating"
-        for api, rid, status in ((self.b.api, new, 404), (self.a.api, old, 409)):
+        # Missing version is a malformed request, not an eligibility conflict.
+        with self.assertRaises(HTTPError) as e:
+            self.a.api.request("POST", path, {"recommendation_id": new, "rating": 1})
+        self.assertEqual(e.exception.code, 400)
+        e.exception.close()
+        # Exercise actual eligibility/ownership checks using well-formed callbacks.
+        for api, snapshot, status in ((self.b.api, new_snapshot, 404),
+                                      (self.a.api, old_snapshot, 409)):
             with self.assertRaises(HTTPError) as e:
-                api.request("POST", path, {"recommendation_id": rid, "rating": 1})
+                api.request("POST", path, {"recommendation_id": snapshot["recommendation_id"],
+                                           "rating": 1,
+                                           "expected_rating_version": snapshot["rating_version"]})
             self.assertEqual(e.exception.code, status)
+            e.exception.close()
         answers = iter(["1", "0", "3", "y"])
         out = []
         run_shortlist(self.a.api, "en", out.append, feedback=True, ask=lambda _: next(answers))
@@ -621,8 +633,10 @@ class SurveyClientTests(unittest.TestCase):
         self.assertEqual(reopened.recommendations("a"), [])
         self.assertEqual(len(reopened.recommendations("b")), 1)
         with self.assertRaises(HTTPError) as e:
-            self.a.api.request("POST", path, {"recommendation_id": new, "rating": 1})
+            self.a.api.request("POST", path, {"recommendation_id": new, "rating": 1,
+                                              "expected_rating_version": new_snapshot["rating_version"]})
         self.assertEqual(e.exception.code, 409)
+        e.exception.close()
         with reopened.db() as db:
             self.assertEqual(tuple(db.execute("SELECT user,rec,rating,reason FROM ratings").fetchone()),
                              ("a", new, 0, "wrong_skills"))
