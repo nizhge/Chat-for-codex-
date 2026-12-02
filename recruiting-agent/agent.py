@@ -323,12 +323,15 @@ class Store:
             db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
 
     @contextmanager
-    def db(self):
+    def db(self, *, readonly=False):
         db = sqlite3.connect(self.path, timeout=20)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA busy_timeout=20000")
-            db.execute("BEGIN IMMEDIATE")
+            # Read-only routes need a consistent snapshot, not a reserved write lock.
+            if readonly:
+                db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
             yield db
             db.commit()
         except BaseException:
@@ -519,7 +522,7 @@ class Store:
 
     def dismissed_ratings(self, user):
         """List recent negative ratings for the current profile, not current vacancies."""
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             rows = db.execute(
                 "SELECT f.rec,f.reason,v.token,r.snapshot FROM ratings f "
                 "JOIN profiles p ON p.user=f.user AND p.rev=f.rev "
@@ -664,7 +667,7 @@ class Store:
                        "SET value=excluded.value", (str(now),))
 
     def recommendations(self, user):
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
                               "o.observed_at AS source_observed_at FROM shortlist s "
                               "JOIN recommendations r ON r.id=s.rec "
@@ -728,7 +731,7 @@ class Store:
             )
         """
         args = (user, cutoff, user, cutoff)
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             if after is not None and not db.execute(
                     cte + "SELECT 1 FROM ranked WHERE n=1 AND id=?", (*args, after)).fetchone():
                 raise LookupError("History cursor not found")
@@ -803,7 +806,7 @@ class Store:
         if data is not None and (not isinstance(data, dict) or set(data) != {"enabled"}
                                  or type(data["enabled"]) is not bool):
             raise ValueError("Expected boolean enabled")
-        with self.db() as db:
+        with self.db(readonly=data is None) as db:
             if not db.execute("SELECT 1 FROM profiles WHERE user=?", (user,)).fetchone():
                 raise LookupError("Profile not found")
             if data is not None:
@@ -981,7 +984,7 @@ class Store:
             return {"accepted": False}
         area = data["area"]
         key = (user, self.release, area)
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             row = db.execute("SELECT next_hash,created FROM satisfaction_receipts "
                              "WHERE user=? AND release=? AND area=? AND token_hash=?",
                              (*key, digest(data["interaction_token"]))).fetchone()
@@ -1004,7 +1007,7 @@ class Store:
 
     def satisfaction_report(self):
         """Private release-level aggregates. Missing/undersized cohorts are not success."""
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             rows = db.execute("SELECT area,COUNT(*) n,SUM(rating>=4) positive,"
                               "SUM(rating<=2) negative FROM satisfaction "
                               "WHERE release=? GROUP BY area", (self.release,)).fetchall()
@@ -1146,7 +1149,7 @@ class Store:
                     for stage in stages}}
 
     def status(self, user):
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
             counts = {r["stage"]: r["n"] for r in db.execute(
                 "SELECT stage,COUNT(*) n FROM outcomes WHERE user=? GROUP BY stage", (user,))}
@@ -1158,7 +1161,7 @@ class Store:
                     "reported_application_cohort": self.reported_application_cohort(db, user, int(time.time()))}
 
     def health(self):
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             row = db.execute("SELECT value FROM state WHERE key='last_cycle'").fetchone()
             feeds = db.execute("SELECT value FROM state WHERE key='feeds'").fetchone()
         return {"last_cycle": float(row[0]) if row else None,

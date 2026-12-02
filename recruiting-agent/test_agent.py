@@ -1,6 +1,8 @@
 import json
 import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import unittest
 from unittest.mock import patch
 from pathlib import Path
@@ -17,6 +19,67 @@ class RecruitingTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_read_routes_do_not_reserve_writer_lock(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        rec = self.s.recommendations("alice")[0]["recommendation_id"]
+
+        def read_snapshot():
+            return (self.s.recommendations("alice"), self.s.status("alice"),
+                    self.s.health(), self.s.recommendation_history("alice"),
+                    self.s.dismissed_ratings("alice"), self.s.satisfaction_report(),
+                    self.s.satisfaction_preferences("alice"))
+
+        # In rollback-journal mode a reserved writer permits a reader of the
+        # previous committed state, but not a second BEGIN IMMEDIATE.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.s.db() as writer:
+                writer.execute("UPDATE jobs SET payload=json_set(payload,'$.active',json('false'))")
+                future = pool.submit(read_snapshot)
+                recommendations, status, health, history, dismissed, report, preferences = future.result(timeout=5)
+                self.assertEqual(recommendations[0]["recommendation_id"], rec)
+                self.assertEqual(status["outcomes"], {})
+                self.assertIsNotNone(health["last_cycle"])
+                self.assertEqual(history["history"][0]["recommendation_id"], rec)
+                self.assertEqual(dismissed["dismissed"], [])
+                self.assertEqual(report["areas"]["overall"]["state"], "insufficient_evidence")
+                self.assertEqual(preferences, {"enabled": False})
+        # A new read sees the committed source closure immediately.
+        self.assertEqual(self.s.recommendations("alice"), [])
+
+    def test_readonly_transaction_rejects_accidental_writes(self):
+        with self.s.db(readonly=True) as db:
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("INSERT INTO state VALUES('unexpected','1')")
+        with self.s.db() as db:
+            self.assertIsNone(db.execute("SELECT value FROM state WHERE key='unexpected'").fetchone())
+
+    def test_concurrent_legacy_initialization_preserves_one_rating_token(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        rec = self.s.recommendations("alice")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": rec, "rating": 0})
+        with self.s.db() as db:
+            for trigger in ("rating_version_insert", "rating_version_update", "rating_version_delete"):
+                db.execute("DROP TRIGGER " + trigger)
+            db.execute("DROP TABLE rating_versions")
+        path = Path(self.tmp.name) / "data.sqlite"
+        ready = Barrier(2)
+
+        def initialize():
+            ready.wait(timeout=5)
+            return Store(path).dismissed_ratings("alice")["dismissed"][0]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(initialize), pool.submit(initialize)
+            result = first.result(timeout=30)
+            self.assertEqual(second.result(timeout=30), result)
+        self.assertEqual(result["recommendation_id"], rec)
+        self.assertRegex(result["rating_version"], r"^[0-9a-f]{64}$")
+        self.assertEqual(Store(path).dismissed_ratings("alice")["dismissed"][0], result)
 
     def test_schema_upgrade_rolls_back_ddl_and_backfill_on_failure(self):
         self.s.save_profile("alice", self.p)
