@@ -258,6 +258,67 @@ class RecruitingTests(unittest.TestCase):
         restarted.refresh()
         self.assertEqual(by_job(restarted), after)
 
+    def test_explicit_remote_locations_filter_without_inventing_eligibility(self):
+        p = profile(dict(self.p, locations=[" Germany ", "FRANCE"]))
+        for allowed, expected in ((["Germany"], True), (["France", "Spain"], True),
+                                  (["Canada"], False), (["German"], False)):
+            with self.subTest(allowed=allowed):
+                j = job(dict(self.j, location="Canada", remote_locations=allowed), "demo")
+                self.assertEqual(features(p, j) is not None, expected)
+        normalized = job(dict(self.j, remote_locations=[" Germany ", "GERMANY", "France"]), "demo")
+        self.assertEqual(normalized["remote_locations"], ["france", "germany"])
+        legacy = job(dict(self.j, location="Canada"), "demo")
+        self.assertNotIn("remote_locations", legacy)
+        self.assertIsNotNone(features(p, legacy))
+        self.assertIsNotNone(features(profile(self.p), normalized))
+        self.assertIsNone(features(profile(dict(self.p, mode="onsite")), normalized))
+        any_mode = profile(dict(self.p, mode="any", locations=["Germany"]))
+        self.assertIsNone(features(any_mode, job(dict(self.j, mode="onsite", location="Canada"), "demo")))
+        self.assertIsNotNone(features(any_mode, job(dict(self.j, mode="onsite", location="Germany"), "demo")))
+        for invalid in ([], None, "Germany", [1], [" "], ["x"] * 51):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                job(dict(self.j, remote_locations=invalid), "demo")
+        with self.assertRaises(ValueError):
+            job(dict(self.j, mode="hybrid", remote_locations=["Germany"]), "demo")
+
+    def test_remote_restriction_source_edit_invalidates_and_preserves_history(self):
+        self.s.save_profile("alice", dict(self.p, locations=["Germany"]))
+        self.s.save_profile("bob", dict(self.p, locations=["Canada"]))
+        self.s.save_profile("charlie", self.p)
+        self.s.ingest("demo", [dict(self.j, location="Canada")])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]
+        self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+        restricted = dict(self.j, location="Canada", remote_locations=["Canada"])
+        self.s.ingest("demo", [restricted])
+        for user in ("alice", "bob", "charlie"):
+            self.assertEqual(self.s.recommendations(user), [])
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        self.assertEqual(restarted.recommendations("alice"), [])
+        for user in ("bob", "charlie"):
+            rec = restarted.recommendations(user)[0]
+            self.assertEqual(rec["job"]["remote_locations"], ["canada"])
+        before = restarted.recommendations("bob")
+        restarted.ingest("demo", [dict(restricted, remote_locations=[" CANADA ", "Canada"])])
+        self.assertEqual(restarted.recommendations("bob"), before)
+        with self.assertRaises(ValueError):
+            restarted.ingest("demo", [dict(self.j, remote_locations=["Germany"]),
+                                      dict(self.j, id="invalid", remote_locations=[])])
+        self.assertEqual(restarted.recommendations("bob"), before)
+        restarted.feedback("alice", {"recommendation_id": old["recommendation_id"], "outcome": "interview"})
+        self.assertEqual(restarted.status("alice")["outcomes"], {"interview": 1})
+        restarted.ingest("demo", [dict(restricted, remote_locations=["Germany"])])
+        self.assertEqual(restarted.recommendations("bob"), [])
+        restarted.refresh()
+        self.assertEqual(restarted.recommendations("bob"), [])
+        new = restarted.recommendations("alice")[0]
+        self.assertNotEqual(new["recommendation_id"], old["recommendation_id"])
+        self.assertEqual(new["job"]["remote_locations"], ["germany"])
+        restarted.ingest("demo", [dict(self.j, location="Canada")])
+        restarted.refresh()
+        self.assertEqual(restarted.recommendations("alice")[0]["recommendation_id"], old["recommendation_id"])
+
     def test_match_explanation_distinguishes_role_and_skill_evidence(self):
         self.s.save_profile("alice", self.p)
         self.s.save_profile("bob", dict(self.p, roles=["data analyst"]))

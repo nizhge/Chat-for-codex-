@@ -121,12 +121,20 @@ def job(raw, source):
     mode = raw.get("mode", "any")
     if mode not in MODES:
         raise ValueError("Invalid job mode")
-    return {"id": source + ":" + identifier(raw.get("id")),
-            "source": source, "title": clean(raw.get("title")),
-            "company": clean(raw.get("company")), "url": https_url(raw.get("url")),
-            "skills": terms(raw.get("skills", [])), "mode": mode,
-            "location": clean(raw.get("location", "unknown")).casefold(),
-            "active": flag(raw.get("active", True))}
+    result = {"id": source + ":" + identifier(raw.get("id")),
+              "source": source, "title": clean(raw.get("title")),
+              "company": clean(raw.get("company")), "url": https_url(raw.get("url")),
+              "skills": terms(raw.get("skills", [])), "mode": mode,
+              "location": clean(raw.get("location", "unknown")).casefold(),
+              "active": flag(raw.get("active", True))}
+    # Only explicit source metadata restricts remote geography. Display location
+    # alone may be the company's headquarters, not a work-location rule.
+    if "remote_locations" in raw:
+        allowed = terms(raw["remote_locations"])
+        if mode != "remote" or not allowed:
+            raise ValueError("remote_locations requires remote mode and a nonempty list")
+        result["remote_locations"] = allowed
+    return result
 
 
 def role_phrase_text(value):
@@ -168,8 +176,13 @@ def matched_roles(p, j, *, normalize=True, aliases=True):
 def features(p, j):
     if p["mode"] != "any" and j["mode"] != p["mode"]:
         return None
-    if p["locations"] and j["location"] not in p["locations"] and j["mode"] != "remote":
-        return None
+    if p["locations"]:
+        if j["mode"] == "remote":
+            allowed = j.get("remote_locations")
+            if allowed is not None and not set(p["locations"]).intersection(allowed):
+                return None
+        elif j["location"] not in p["locations"]:
+            return None
     roles = matched_roles(p, j)
     matched = sorted(set(p["skills"]) & set(j["skills"]))
     f = ["role:" + r for r in roles] + ["skill:" + s for s in matched]
