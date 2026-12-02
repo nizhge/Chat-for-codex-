@@ -538,6 +538,15 @@ class Store:
                 raise CurrentRatingConflict()
             db.execute("DELETE FROM ratings WHERE user=? AND job=? AND rev=?",
                        (user, rec["job"], rec["rev"]))
+            # A promoted incumbent may still encode the withdrawn label even
+            # when the remaining evidence cannot pass the learning gate.
+            # Invalidate learned weights and their live shortlist atomically;
+            # the next refresh evaluates remaining evidence from baseline.
+            model = db.execute("SELECT weights FROM models WHERE user=? AND rev=?",
+                               (user, rec["rev"])).fetchone()
+            if model is not None and json.loads(model["weights"]):
+                db.execute("DELETE FROM models WHERE user=? AND rev=?", (user, rec["rev"]))
+                db.execute("DELETE FROM shortlist WHERE user=?", (user,))
         return {"retracted": True}
 
     @staticmethod

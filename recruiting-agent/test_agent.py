@@ -731,6 +731,65 @@ class RecruitingTests(unittest.TestCase):
         noisy = [dict(r, rating=1-r["rating"]) if not holdout(r["job"]) else r for r in rows]
         self.assertEqual(learn(noisy, weights)[0], weights)
 
+    def test_retraction_invalidates_learned_incumbent_and_shortlist(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        # Exactly the minimum train/holdout counts; removing a training
+        # label must make promotion impossible, not retain the old weights.
+        counts = {False: 0, True: 0}
+        items, labels = [], {}
+        for i in range(200):
+            jid = "demo:" + str(i)
+            held = holdout(jid)
+            if counts[held] >= (5 if held else 15):
+                continue
+            rating = counts[held] % 2
+            counts[held] += 1
+            items.append(dict(self.j, id=str(i), skills=["python"] if rating else ["sql"]))
+            labels[jid] = rating
+        self.assertEqual(counts, {False: 15, True: 5})
+        self.s.ingest("demo", items)
+        self.s.refresh()
+        bob = self.s.recommendations("bob")
+        baseline_version = self.s.status("bob")["model_version"]
+        for rec in self.s.recommendations("alice"):
+            jid = rec["job"]["id"]
+            self.s.feedback("alice", {"recommendation_id": rec["recommendation_id"],
+                                      "rating": labels[jid]})
+        self.s.refresh()
+        self.assertTrue(self.s.status("alice")["evaluation"]["promoted"])
+        self.assertNotEqual(self.s.status("alice")["model_version"], baseline_version)
+        self.assertTrue(any(r["match_explanation"]["personalization_adjustment"] != 0
+                            for r in self.s.recommendations("alice")))
+        target = next(jid for jid, rating in labels.items() if not rating and not holdout(jid))
+        with self.s.db() as db:
+            rid = db.execute("SELECT rec FROM ratings WHERE user=? AND job=?",
+                             ("alice", target)).fetchone()[0]
+        dismissed = next(r for r in self.s.dismissed_ratings("alice")["dismissed"]
+                         if r["recommendation_id"] == rid)
+        undo = {k: dismissed[k] for k in ("recommendation_id", "rating_version")}
+        self.s.feedback("alice", {"recommendation_id": rid, "outcome": "interview"})
+        self.assertEqual(self.s.retract_rating("alice", undo), {"retracted": True})
+        self.assertIsNone(self.s.status("alice")["model_version"])
+        self.assertEqual(self.s.recommendations("alice"), [])
+        self.assertEqual(self.s.recommendations("bob"), bob)
+        restarted = Store(self.s.path)
+        restarted.refresh()
+        status = restarted.status("alice")
+        self.assertEqual(status["model_version"], baseline_version)
+        self.assertEqual(status["evaluation"]["train"], 14)
+        self.assertEqual(status["evaluation"]["holdout"], 5)
+        self.assertFalse(status["evaluation"]["promoted"])
+        self.assertEqual(status["outcomes"], {"interview": 1})
+        restored = restarted.recommendations("alice")
+        self.assertIn(target, {r["job"]["id"] for r in restored})
+        self.assertTrue(all(r["match_explanation"]["personalization_adjustment"] == 0
+                            for r in restored))
+        self.assertEqual(restarted.recommendations("bob"), bob)
+        with restarted.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings WHERE user='alice'").fetchone()[0], 19)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM model_history WHERE user='alice'").fetchone()[0], 1)
+
     def test_revision_changes_do_not_reuse_old_ratings(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])
