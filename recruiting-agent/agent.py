@@ -247,6 +247,21 @@ CREATE TABLE IF NOT EXISTS shortlist(user TEXT NOT NULL, position INTEGER NOT NU
 CREATE TABLE IF NOT EXISTS ratings(user TEXT NOT NULL, job TEXT NOT NULL, rev TEXT NOT NULL,
   rec TEXT NOT NULL, rating INTEGER NOT NULL CHECK(rating IN (0,1)), reason TEXT, created REAL NOT NULL,
   PRIMARY KEY(user,job,rev));
+-- A separate revision token prevents an old undo from deleting a later rating.
+CREATE TABLE IF NOT EXISTS rating_versions(user TEXT NOT NULL, job TEXT NOT NULL, rev TEXT NOT NULL,
+  token TEXT NOT NULL, PRIMARY KEY(user,job,rev));
+CREATE TRIGGER IF NOT EXISTS rating_version_insert AFTER INSERT ON ratings BEGIN
+  INSERT INTO rating_versions VALUES(NEW.user,NEW.job,NEW.rev,lower(hex(randomblob(32))))
+  ON CONFLICT(user,job,rev) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS rating_version_update AFTER UPDATE ON ratings BEGIN
+  INSERT INTO rating_versions VALUES(NEW.user,NEW.job,NEW.rev,lower(hex(randomblob(32))))
+  ON CONFLICT(user,job,rev) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS rating_version_delete AFTER DELETE ON ratings BEGIN
+  DELETE FROM rating_versions WHERE user=OLD.user AND job=OLD.job AND rev=OLD.rev;
+END;
+INSERT OR IGNORE INTO rating_versions SELECT user,job,rev,lower(hex(randomblob(32))) FROM ratings;
 CREATE TABLE IF NOT EXISTS outcomes(user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL,
   created REAL NOT NULL, PRIMARY KEY(user,job,stage));
 CREATE TABLE IF NOT EXISTS satisfaction(
@@ -483,6 +498,47 @@ class Store:
                                "WHERE outcome_event_times.event_at<>excluded.event_at",
                                (user, rec["job"], outcome, event_at))
         return {"accepted": True}
+
+    def dismissed_ratings(self, user):
+        """List recent negative ratings for the current profile, not current vacancies."""
+        with self.db() as db:
+            rows = db.execute(
+                "SELECT f.rec,f.reason,v.token,r.snapshot FROM ratings f "
+                "JOIN profiles p ON p.user=f.user AND p.rev=f.rev "
+                "JOIN recommendations r ON r.id=f.rec AND r.user=f.user AND r.rev=f.rev "
+                "JOIN rating_versions v ON v.user=f.user AND v.job=f.job AND v.rev=f.rev "
+                "WHERE f.user=? AND f.rating=0 ORDER BY f.created DESC,f.rec LIMIT 30",
+                (user,)).fetchall()
+            result = []
+            for row in rows:
+                j = json.loads(row["snapshot"])["job"]
+                result.append({"recommendation_id": row["rec"], "rating_version": row["token"],
+                               "title": j["title"], "company": j["company"], "reason": row["reason"]})
+            return {"dismissed": result, "kind": "negative_ratings_not_current_vacancies"}
+
+    def retract_rating(self, user, data):
+        """Remove exactly the displayed negative rating, never fabricate a positive one."""
+        if (not isinstance(data, dict) or set(data) != {"recommendation_id", "rating_version"}
+                or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
+                       for v in data.values())):
+            raise ValueError("Invalid rating retraction")
+        with self.db() as db:
+            rec = db.execute("SELECT job,rev FROM recommendations WHERE id=? AND user=?",
+                             (data["recommendation_id"], user)).fetchone()
+            if rec is None:
+                raise LookupError("Recommendation not found")
+            row = db.execute(
+                "SELECT f.rec,f.rating,v.token FROM ratings f "
+                "JOIN profiles p ON p.user=f.user AND p.rev=f.rev "
+                "JOIN rating_versions v ON v.user=f.user AND v.job=f.job AND v.rev=f.rev "
+                "WHERE f.user=? AND f.job=? AND f.rev=?",
+                (user, rec["job"], rec["rev"])).fetchone()
+            if (row is None or row["rec"] != data["recommendation_id"] or row["rating"] != 0
+                    or not hmac.compare_digest(row["token"], data["rating_version"])):
+                raise CurrentRatingConflict()
+            db.execute("DELETE FROM ratings WHERE user=? AND job=? AND rev=?",
+                       (user, rec["job"], rec["rev"]))
+        return {"retracted": True}
 
     @staticmethod
     def dismissed_jobs(db, user):
@@ -1187,6 +1243,13 @@ def handler(store, admin, users, interval):
                         user, int(raw_limit), query.get("after", [None])[0]))
                 if route == ("POST", "/feedback"):
                     return self.reply(200, store.feedback(user, self.body()))
+                if route == ("GET", "/feedback/dismissed"):
+                    return self.reply(200, store.dismissed_ratings(user))
+                if route == ("POST", "/feedback/retract-rating"):
+                    try:
+                        return self.reply(200, store.retract_rating(user, self.body()))
+                    except CurrentRatingConflict:
+                        return self.reply(409, {"error": "Rating changed; reopen dismissed ratings"})
                 if route == ("POST", "/feedback/current-rating"):
                     return self.reply(200, store.feedback(user, self.body(), current_rating=True))
                 if route == ("POST", "/feedback/outcome-date"):

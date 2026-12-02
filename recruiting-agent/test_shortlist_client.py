@@ -1,6 +1,6 @@
 import unittest
 from urllib.error import HTTPError
-from shortlist_client import run_shortlist, freshness_label, display_url
+from shortlist_client import run_shortlist, freshness_label, display_url, undo_rating
 
 
 class FakeAPI:
@@ -130,3 +130,37 @@ class ShortlistFeedbackTests(unittest.TestCase):
                               ask=lambda _: self.fail("Must not prompt"))
             self.assertEqual(out, [])
             self.assertEqual(api.calls, [("GET", "/recommendations")])
+
+
+class UndoRatingTests(unittest.TestCase):
+    def test_explicit_versioned_retraction_and_no_retry(self):
+        item = {"recommendation_id": "a" * 64, "rating_version": "b" * 64,
+                "title": "Synthetic", "company": "Example"}
+        class API:
+            def __init__(self, response):
+                self.response = response
+                self.calls = []
+            def request(self, method, path, data=None):
+                self.calls.append((method, path, data))
+                if method == "GET":
+                    return {"kind": "negative_ratings_not_current_vacancies", "dismissed": [item]}
+                if isinstance(self.response, BaseException):
+                    raise self.response
+                return self.response
+        for choices, response, expected in (
+                (["1", "n"], {}, None),
+                (["1", "y"], {"retracted": True}, "Rating removed."),
+                (["1", "y"], TimeoutError(), "Retraction unconfirmed."),
+                (["1", "y"], HTTPError("https://example.org", 409, "Conflict", {}, None),
+                 "Rating changed.")):
+            with self.subTest(choices=choices, response=response):
+                api = API(response)
+                out = []
+                answers = iter(choices)
+                undo_rating(api, "en", ask=lambda _: next(answers), show=out.append)
+                self.assertEqual(api.calls[0], ("GET", "/feedback/dismissed", None))
+                self.assertEqual(len(api.calls), 1 if expected is None else 2)
+                if expected is not None:
+                    self.assertEqual(api.calls[1], ("POST", "/feedback/retract-rating",
+                                      {"recommendation_id": "a" * 64, "rating_version": "b" * 64}))
+                    self.assertTrue(any(line.startswith(expected) for line in out))

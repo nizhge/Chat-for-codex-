@@ -138,15 +138,69 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
         rate_one(api, items, lang, ask, show)
 
 
+def undo_rating(api, lang="ru", ask=input, show=print):
+    """Review saved negative ratings and explicitly retract one version."""
+    ru = lang == "ru"
+    result = api.request("GET", "/feedback/dismissed")
+    items = result.get("dismissed")
+    if (result.get("kind") != "negative_ratings_not_current_vacancies"
+            or not isinstance(items, list) or len(items) > 30):
+        raise ValueError("Invalid dismissed ratings")
+    seen = set()
+    for item in items:
+        if (not isinstance(item, dict) or
+                any(not isinstance(item.get(k), str) or not re.fullmatch(r"[0-9a-f]{64}", item[k])
+                    for k in ("recommendation_id", "rating_version"))
+                or item["recommendation_id"] in seen):
+            raise ValueError("Invalid rating identity")
+        seen.add(item["recommendation_id"])
+    show("Последние отрицательные оценки, не список открытых вакансий." if ru else
+         "Recent negative ratings, not a list of open vacancies.")
+    if not items:
+        show("Нет отрицательных оценок." if ru else "No negative ratings.")
+        return
+    for i, item in enumerate(items, 1):
+        show(f"{i}. {safe_text(item.get('title'))} / {safe_text(item.get('company'))}")
+    choice = ask("Номер для отмены, Enter — выход: " if ru else
+                 "Rating number to retract, Enter to exit: ").strip()
+    if choice not in {str(i) for i in range(1, len(items) + 1)}:
+        return
+    item = items[int(choice) - 1]
+    show(f"{safe_text(item.get('title'))} / {safe_text(item.get('company'))}")
+    if ask("Удалить отрицательную оценку? [y/N] " if ru else
+           "Remove this negative rating? [y/N] ").strip().lower() != "y":
+        return
+    data = {k: item[k] for k in ("recommendation_id", "rating_version")}
+    try:
+        if api.request("POST", "/feedback/retract-rating", data).get("retracted") is not True:
+            raise ValueError("Unconfirmed retraction")
+    except (Exception, KeyboardInterrupt) as exc:
+        if isinstance(exc, HTTPError) and exc.code == 409:
+            show("Оценка изменилась. Откройте список заново." if ru else
+                 "Rating changed. Reopen dismissed ratings.")
+        else:
+            show("Отмена не подтверждена. Повторной отправки не было." if ru else
+                 "Retraction unconfirmed. No write was retried.")
+        return
+    show("Оценка удалена. Вакансия может вернуться после обновления, если подходит и актуальна." if ru else
+         "Rating removed. The vacancy may return after refresh if eligible and fresh.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Candidate shortlist (optional relevance feedback)")
     parser.add_argument("--origin", default="http://127.0.0.1:8765")
     parser.add_argument("--lang", choices=("ru", "en"), default="ru")
-    parser.add_argument("--feedback", action="store_true", help="Optionally rate one displayed recommendation")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--feedback", action="store_true", help="Optionally rate one displayed recommendation")
+    mode.add_argument("--undo", action="store_true", help="Review and retract one negative rating")
     args = parser.parse_args()
     try:
         token = os.environ.get("RECRUITING_CANDIDATE_TOKEN") or getpass.getpass("Candidate token: ")
-        run_shortlist(CandidateAPI(args.origin, token), args.lang, feedback=args.feedback)
+        api = CandidateAPI(args.origin, token)
+        if args.undo:
+            undo_rating(api, args.lang)
+        else:
+            run_shortlist(api, args.lang, feedback=args.feedback)
     except (Exception, KeyboardInterrupt) as exc:
         print("Shortlist interrupted:", type(exc).__name__)
         return 1

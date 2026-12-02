@@ -54,6 +54,55 @@ class PromptHTTPTests(unittest.TestCase):
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
 
+    def test_negative_rating_retraction_is_versioned_and_isolated(self):
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+        self.store.ingest("demo", [job])
+        self.store.refresh()
+        rec = self.request("GET", "/recommendations")[1]["recommendations"][0]["recommendation_id"]
+        rating = {"recommendation_id": rec, "rating": 0, "reason": "wrong_role"}
+        self.assertEqual(self.request("POST", "/feedback/current-rating", rating)[0], 200)
+        self.assertEqual(self.request("POST", "/feedback", {"recommendation_id": rec,
+                                                            "outcome": "interview"})[0], 200)
+        path = "/feedback/dismissed"
+        undo = "/feedback/retract-rating"
+        first = self.request("GET", path)[1]["dismissed"][0]
+        data = {k: first[k] for k in ("recommendation_id", "rating_version")}
+        self.assertEqual(self.request("GET", path, user="b")[1]["dismissed"], [])
+        self.assertEqual(self.request("POST", undo, data, user="b")[0], 404)
+        self.assertEqual(self.request("GET", path, user="admin")[0], 404)
+        self.assertEqual(self.request("GET", path, user="missing")[0], 401)
+        self.assertEqual(self.request("POST", undo, dict(data, extra=True))[0], 400)
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.dismissed_ratings("a")["dismissed"][0], first)
+        # Identical legacy retries preserve the token; actual corrections rotate it.
+        self.assertEqual(self.request("POST", "/feedback", rating)[0], 200)
+        self.assertEqual(self.request("GET", path)[1]["dismissed"][0], first)
+        self.assertEqual(self.request("POST", "/feedback", dict(rating, reason="other"))[0], 200)
+        corrected = self.request("GET", path)[1]["dismissed"][0]
+        self.assertNotEqual(corrected["rating_version"], first["rating_version"])
+        self.assertEqual(self.request("POST", undo, data)[0], 409)
+        data = {k: corrected[k] for k in data}
+        self.assertEqual(self.request("POST", undo, data), (200, {"retracted": True}))
+        self.assertEqual(self.request("POST", undo, data)[0], 409)
+        reopened.refresh()
+        self.assertEqual(len(reopened.recommendations("a")), 1)
+        self.assertEqual(len(reopened.recommendations("b")), 1)
+        with reopened.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT stage FROM outcomes").fetchone()[0], "interview")
+        new_rec = reopened.recommendations("a")[0]["recommendation_id"]
+        self.assertEqual(self.request("POST", "/feedback/current-rating",
+                                      dict(rating, recommendation_id=new_rec))[0], 200)
+        second = self.request("GET", path)[1]["dismissed"][0]
+        self.assertNotEqual(second["rating_version"], first["rating_version"])
+        self.assertEqual(self.request("POST", undo, data)[0], 409)
+        self.store.ingest("demo", [dict(job, active=False)])
+        self.assertEqual(self.request("POST", undo, {k: second[k] for k in data})[0], 200)
+        reopened.refresh()
+        self.assertEqual(reopened.recommendations("a"), [])
+        self.assertEqual(reopened.recommendations("b"), [])
+
     def test_candidate_source_freshness_http_contract(self):
         start = 1700000000
         job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
