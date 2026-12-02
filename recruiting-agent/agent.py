@@ -317,7 +317,10 @@ class Store:
         self.release = identifier(release)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
-            db.executescript(SCHEMA)
+            # executescript implicitly commits the transaction opened by db().
+            # Start a new transaction inside the script so DDL and backfill
+            # either commit together or roll back together on startup failure.
+            db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
 
     @contextmanager
     def db(self):

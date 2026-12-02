@@ -1,9 +1,10 @@
 import json
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from agent import Store, learn, holdout, features, profile, job, score, matched_roles
+from agent import SCHEMA, Store, learn, holdout, features, profile, job, score, matched_roles
 
 
 class RecruitingTests(unittest.TestCase):
@@ -16,6 +17,48 @@ class RecruitingTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_schema_upgrade_rolls_back_ddl_and_backfill_on_failure(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        rec = self.s.recommendations("alice")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": rec, "rating": 0})
+        path = Path(self.tmp.name) / "data.sqlite"
+        # Emulate a legacy database with persisted ratings but no version tokens.
+        with self.s.db() as db:
+            for trigger in ("rating_version_insert", "rating_version_update", "rating_version_delete"):
+                db.execute("DROP TRIGGER " + trigger)
+            db.execute("DROP TABLE rating_versions")
+            original_rating = tuple(db.execute("SELECT * FROM ratings").fetchone())
+        # Fail after the real schema's DDL and backfill, not before them.
+        broken = SCHEMA + "\nINSERT INTO nonexistent_migration_table VALUES (1);"
+        with patch("agent.SCHEMA", broken):
+            with self.assertRaises(sqlite3.OperationalError):
+                Store(path)
+        with self.s.db() as db:
+            names = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+            self.assertTrue({"rating_versions", "rating_version_insert",
+                             "rating_version_update", "rating_version_delete"}.isdisjoint(names))
+            self.assertEqual(tuple(db.execute("SELECT * FROM ratings").fetchone()), original_rating)
+        recovered = Store(path)
+        dismissed = recovered.dismissed_ratings("alice")["dismissed"][0]
+        self.assertEqual(dismissed["recommendation_id"], rec)
+        self.assertRegex(dismissed["rating_version"], r"^[0-9a-f]{64}$")
+        self.assertEqual(Store(path).dismissed_ratings("alice")["dismissed"][0], dismissed)
+
+    def test_initial_schema_failure_leaves_no_partial_schema(self):
+        path = Path(self.tmp.name) / "new.sqlite"
+        with patch("agent.SCHEMA", SCHEMA + "\nINSERT INTO nonexistent_migration_table VALUES (1);"):
+            with self.assertRaises(sqlite3.OperationalError):
+                Store(path)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(), [])
+        recovered = Store(path)
+        recovered.save_profile("alice", self.p)
+        recovered.ingest("demo", [self.j])
+        recovered.refresh()
+        self.assertEqual(len(recovered.recommendations("alice")), 1)
 
     def test_end_to_end_restart_isolation_and_dedup(self):
         self.s.save_profile("alice", self.p)
