@@ -1,4 +1,5 @@
 import unittest
+from urllib.error import HTTPError
 from shortlist_client import run_shortlist, freshness_label, display_url
 
 
@@ -85,11 +86,11 @@ class ShortlistFeedbackTests(unittest.TestCase):
 
     def test_rating_bound_to_selected_snapshot(self):
         calls, out = self.run_case(["2", "0", "3", "y"])
-        self.assertEqual(calls, [("GET", "/recommendations"), ("POST", "/feedback",
+        self.assertEqual(calls, [("GET", "/recommendations"), ("POST", "/feedback/current-rating",
                          {"recommendation_id": "b" * 64, "rating": 0, "reason": "wrong_skills"})])
         self.assertIn("Rating saved.", out)
         calls, _ = self.run_case(["1", "1", "y"])
-        self.assertEqual(calls[-1], ("POST", "/feedback",
+        self.assertEqual(calls[-1], ("POST", "/feedback/current-rating",
                                     {"recommendation_id": "a" * 64, "rating": 1}))
         calls, _ = self.run_case(["1", "0", "", "y"])
         self.assertNotIn("reason", calls[-1][2])
@@ -110,6 +111,14 @@ class ShortlistFeedbackTests(unittest.TestCase):
                 self.assertEqual(len(calls), 2)
                 self.assertIn("Save unconfirmed. No write was retried.", out)
                 self.assertNotIn("Rating saved.", out)
+
+    def test_conflict_requires_reopen_without_fallback(self):
+        error = HTTPError('https://example.org', 409, 'Conflict', {}, None)
+        calls, out = self.run_case(['1', '1', 'y'], response=error)
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[-1][1], '/feedback/current-rating')
+        self.assertIn('Recommendation changed. Reopen the shortlist.', out)
+        self.assertNotIn('Rating saved.', out)
 
     def test_invalid_identity_fails_before_render_or_prompt(self):
         good = dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64)

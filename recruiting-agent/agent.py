@@ -290,6 +290,10 @@ class OutcomeDateConflict(Exception):
     """The candidate's previously displayed outcome date is no longer current."""
 
 
+class CurrentRatingConflict(Exception):
+    """The displayed recommendation is no longer eligible for current feedback."""
+
+
 class Store:
     def __init__(self, path, release="development"):
         self.path = str(path)
@@ -396,9 +400,13 @@ class Store:
                           "satisfaction_receipts", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
-    def feedback(self, user, data, *, conditional_date=False):
+    def feedback(self, user, data, *, conditional_date=False, current_rating=False):
         if not isinstance(data, dict):
             raise ValueError("Expected feedback object")
+        if current_rating and (set(data) not in ({"recommendation_id", "rating"},
+                                                {"recommendation_id", "rating", "reason"})
+                               or type(data["rating"]) is not int):
+            raise ValueError("Expected current rating only")
         if conditional_date:
             if set(data) != {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}:
                 raise ValueError("Expected explicit date and prior date")
@@ -434,6 +442,19 @@ class Store:
                     (user, rec_id, now - OUTCOME_ATTRIBUTION_SECONDS)).fetchone()
             if not rec:
                 raise LookupError("Recommendation not found")
+            if current_rating:
+                # Use the same transaction and eligibility rules as the current shortlist.
+                current = db.execute(
+                    "SELECT j.payload FROM shortlist s JOIN jobs j ON j.id=? "
+                    "LEFT JOIN job_source_observations o ON o.id=j.id "
+                    "JOIN profiles p ON p.user=s.user AND p.rev=? "
+                    "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen)>=? "
+                    "AND json_extract(j.payload,'$.active')=1",
+                    (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS)).fetchone()
+                snapshot = json.loads(rec["snapshot"])["job"]
+                if (current is None or json.loads(current["payload"]) != snapshot or
+                        self.dismissed_jobs(db, user).get(rec["job"]) == snapshot):
+                    raise CurrentRatingConflict()
             if conditional_date:
                 current = db.execute(
                     "SELECT e.event_at FROM outcomes o LEFT JOIN outcome_event_times e "
@@ -1166,6 +1187,8 @@ def handler(store, admin, users, interval):
                         user, int(raw_limit), query.get("after", [None])[0]))
                 if route == ("POST", "/feedback"):
                     return self.reply(200, store.feedback(user, self.body()))
+                if route == ("POST", "/feedback/current-rating"):
+                    return self.reply(200, store.feedback(user, self.body(), current_rating=True))
                 if route == ("POST", "/feedback/outcome-date"):
                     return self.reply(200, store.feedback(user, self.body(), conditional_date=True))
                 if route == ("POST", "/satisfaction"):
@@ -1183,6 +1206,8 @@ def handler(store, admin, users, interval):
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})
+            except CurrentRatingConflict:
+                self.reply(409, {"error": "Recommendation changed; reopen shortlist"})
             except OutcomeDateConflict:
                 self.reply(409, {"error": "Outcome date changed; reopen history"})
             except StaleInteraction:

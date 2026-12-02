@@ -583,3 +583,50 @@ class SurveyClientTests(unittest.TestCase):
         run_shortlist(self.a.api, "en", out.append)
         self.assertNotIn("Source link: https://example.org/observed", out)
         self.assertIn("Source link: https://example.org/legacy", out)
+
+    def test_current_rating_end_to_end_stale_snapshot_and_isolation(self):
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/one"}
+        self.store.ingest("demo", [job])
+        self.store.refresh()
+        old = self.a.api.request("GET", "/recommendations")["recommendations"][0]["recommendation_id"]
+        # Update the source while the candidate is deciding.
+        answers = iter(["1", "1", "y"])
+        def choose(prompt):
+            answer = next(answers)
+            if answer == "y":
+                self.store.ingest("demo", [dict(job, company="Updated")])
+            return answer
+        out = []
+        run_shortlist(self.a.api, "en", out.append, feedback=True, ask=choose)
+        self.assertIn("Recommendation changed. Reopen the shortlist.", out)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+        self.store.refresh()
+        new = self.a.api.request("GET", "/recommendations")["recommendations"][0]["recommendation_id"]
+        self.assertNotEqual(old, new)
+        path = "/feedback/current-rating"
+        for api, rid, status in ((self.b.api, new, 404), (self.a.api, old, 409)):
+            with self.assertRaises(HTTPError) as e:
+                api.request("POST", path, {"recommendation_id": rid, "rating": 1})
+            self.assertEqual(e.exception.code, status)
+        answers = iter(["1", "0", "3", "y"])
+        out = []
+        run_shortlist(self.a.api, "en", out.append, feedback=True, ask=lambda _: next(answers))
+        self.assertIn("Rating saved.", out)
+        self.assertEqual(self.a.api.request("GET", "/recommendations")["recommendations"], [])
+        self.assertEqual(len(self.b.api.request("GET", "/recommendations")["recommendations"]), 1)
+        reopened = Store(self.store.path, "release-1")
+        reopened.refresh()
+        self.assertEqual(reopened.recommendations("a"), [])
+        self.assertEqual(len(reopened.recommendations("b")), 1)
+        with self.assertRaises(HTTPError) as e:
+            self.a.api.request("POST", path, {"recommendation_id": new, "rating": 1})
+        self.assertEqual(e.exception.code, 409)
+        with reopened.db() as db:
+            self.assertEqual(tuple(db.execute("SELECT user,rec,rating,reason FROM ratings").fetchone()),
+                             ("a", new, 0, "wrong_skills"))
+        # Historical feedback remains available to legacy clients, without fallback in the CLI.
+        self.a.api.request("POST", "/feedback", {"recommendation_id": new, "rating": 1})
+        reopened.refresh()
+        self.assertEqual(len(reopened.recommendations("a")), 1)

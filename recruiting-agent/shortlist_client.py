@@ -6,6 +6,7 @@ import re
 import unicodedata
 from datetime import datetime, timezone
 from urllib.parse import urlsplit
+from urllib.error import HTTPError
 
 from history_client import safe_text
 from survey_client import CandidateAPI
@@ -85,9 +86,17 @@ def rate_one(api, items, lang, ask, show):
     if ask("Сохранить оценку? [y/N] " if ru else "Save rating? [y/N] ").strip().lower() != "y":
         return
     try:
-        result = api.request("POST", "/feedback", data)
+        result = api.request("POST", "/feedback/current-rating", data)
         if result.get("accepted") is not True:
             raise ValueError("Unconfirmed rating")
+    except HTTPError as exc:
+        if exc.code == 409:
+            show("Рекомендация изменилась. Откройте список заново." if ru else
+                 "Recommendation changed. Reopen the shortlist.")
+        else:
+            show("Сохранение не подтверждено. Повторной отправки не было." if ru else
+                 "Save unconfirmed. No write was retried.")
+        return
     except (Exception, KeyboardInterrupt):
         show("Сохранение не подтверждено. Повторной отправки не было." if ru else
              "Save unconfirmed. No write was retried.")

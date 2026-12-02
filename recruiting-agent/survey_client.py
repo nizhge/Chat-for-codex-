@@ -55,7 +55,7 @@ class CandidateAPI:
             ("PUT", "/satisfaction/preferences"), ("POST", "/satisfaction/prompt"),
             ("POST", "/satisfaction"), ("POST", "/satisfaction/skip"),
             ("POST", "/satisfaction/receipt"), ("POST", "/feedback"),
-            ("POST", "/feedback/outcome-date"),
+            ("POST", "/feedback/outcome-date"), ("POST", "/feedback/current-rating"),
         }:
             raise ValueError("Unsupported client route")
         request = Request(self.origin + path, method=method,
