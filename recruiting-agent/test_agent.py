@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from agent import Store, learn, holdout, features, profile, job, score
+from agent import Store, learn, holdout, features, profile, job, score, matched_roles
 
 
 class RecruitingTests(unittest.TestCase):
@@ -115,6 +115,66 @@ class RecruitingTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attribution").fetchone()[0], 0)
             with self.assertRaises(LookupError):
                 restarted.feedback("alice", {"recommendation_id": rid, "outcome": "interview"})
+
+    def test_role_phrase_hyphen_equivalence_preserves_boundaries_and_filters(self):
+        p = profile(dict(self.p, skills=[]))
+        titles = ("Product Manager", "Product-Manager", "Product‐Manager",
+                  "Product‑Manager", "Product - Manager", "Senior Product-Manager")
+        for title in titles:
+            with self.subTest(title=title):
+                j = job(dict(self.j, title=title, skills=[]), "demo")
+                self.assertEqual(features(p, j), (["role:product manager"], .65, []))
+        for title in ("Product Managers", "Product/Manager", "Bioproduct-Manager",
+                      "Product-Management", "Product—Manager"):
+            with self.subTest(title=title):
+                self.assertIsNone(features(p, job(dict(self.j, title=title, skills=[]), "demo")))
+        hyphenated = profile(dict(self.p, roles=["product-manager"], skills=[]))
+        self.assertEqual(features(hyphenated, job(dict(self.j, skills=[]), "demo"))[0],
+                         ["role:product-manager"])
+        for title in ("C++ Developer", "Node.js Developer"):
+            precise = profile(dict(self.p, roles=[title.split()[0]], skills=[]))
+            self.assertIsNotNone(features(precise, job(dict(self.j, title=title, skills=[]), "demo")))
+            self.assertIsNone(features(precise, job(dict(self.j, title="C Developer", skills=[]), "demo")))
+        self.assertIsNone(features(p, job(dict(self.j, title="Product-Manager", mode="onsite"), "demo")))
+        onsite = profile(dict(self.p, mode="onsite", locations=["Moscow"], skills=[]))
+        self.assertIsNone(features(onsite, job(dict(self.j, title="Product-Manager",
+                                                  mode="onsite", location="Berlin"), "demo")))
+
+    def test_role_phrase_upgrade_preserves_historical_evidence_and_stable_ids(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j,
+                               dict(self.j, id="hyphen-skills", title="Product-Manager", skills=["python"]),
+                               dict(self.j, id="hyphen-only", title="Product‑Manager", skills=[]),
+                               dict(self.j, id="not-role", title="Product/Manager", skills=[])])
+        # Simulate the old matcher on the same persistent store.
+        with patch("agent.matched_roles", side_effect=lambda p, j, **kw: matched_roles(p, j, normalize=False)):
+            self.s.refresh()
+        def by_job(store):
+            return {r["job"]["id"]: r for r in store.recommendations("alice")}
+        before = by_job(self.s)
+        self.assertEqual(set(before), {"demo:one", "demo:hyphen-skills"})
+        old = before["demo:hyphen-skills"]
+        self.assertEqual(old["match_explanation"]["matched_role_phrases"], [])
+        self.assertEqual(old["score"], .58)
+        self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted)
+        self.assertEqual(set(after), {"demo:one", "demo:hyphen-skills", "demo:hyphen-only"})
+        improved = after["demo:hyphen-skills"]
+        self.assertEqual(improved["match_explanation"]["matched_role_phrases"], ["product manager"])
+        self.assertEqual(improved["score"], .98)
+        self.assertNotEqual(improved["recommendation_id"], old["recommendation_id"])
+        self.assertEqual(after["demo:one"], before["demo:one"])
+        with restarted.db() as db:
+            historical = db.execute("SELECT features,base FROM recommendations WHERE id=?",
+                                    (old["recommendation_id"],)).fetchone()
+            self.assertEqual(json.loads(historical["features"]), ["skill:python"])
+            self.assertEqual(round(historical["base"], 2), .58)
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?", ("alice",)).fetchone()[0],
+                             old["recommendation_id"])
+        restarted.refresh()
+        self.assertEqual(by_job(restarted), after)
 
     def test_match_explanation_distinguishes_role_and_skill_evidence(self):
         self.s.save_profile("alice", self.p)

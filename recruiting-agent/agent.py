@@ -129,13 +129,29 @@ def job(raw, source):
             "active": flag(raw.get("active", True))}
 
 
+def role_phrase_text(value):
+    # Only word-internal hyphen variants are equivalent to a space.
+    # Keep slash, plus, dot and other meaningful punctuation intact.
+    return re.sub(r"(?<=\w)\s*[-\u2010\u2011]\s*(?=\w)", " ", value)
+
+
+def matched_roles(p, j, *, normalize=True):
+    title = j["title"].casefold()
+    normalized_title = role_phrase_text(title) if normalize else title
+
+    def contains(phrase, text):
+        return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
+
+    return [r for r in p["roles"] if contains(r, title) or
+            (normalize and contains(role_phrase_text(r), normalized_title))]
+
+
 def features(p, j):
     if p["mode"] != "any" and j["mode"] != p["mode"]:
         return None
     if p["locations"] and j["location"] not in p["locations"] and j["mode"] != "remote":
         return None
-    title = j["title"].casefold()
-    roles = [r for r in p["roles"] if re.search(r"(?<!\w)" + re.escape(r) + r"(?!\w)", title)]
+    roles = matched_roles(p, j)
     matched = sorted(set(p["skills"]) & set(j["skills"]))
     f = ["role:" + r for r in roles] + ["skill:" + s for s in matched]
     if not roles and not matched:
@@ -431,7 +447,13 @@ class Store:
                                           ", ".join(matched) + ". " if matched else "") +
                                           "Could we discuss the role and requirements?"),
                                 "draft_requires_review": True}
-                    rid = digest([user, rev, j, version])
+                    identity = [user, rev, j, version]
+                    # Only changed evidence needs a new ID on upgrade. Preserve
+                    # previous snapshots and their ratings; never overwrite a
+                    # skill-only explanation with newly recognized role evidence.
+                    if [x[5:] for x in f if x.startswith("role:")] != matched_roles(p, j, normalize=False):
+                        identity.append("role-hyphen-equivalence-v1")
+                    rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
                     db.execute("INSERT INTO shortlist VALUES(?,?,?)", (user, pos, rid))

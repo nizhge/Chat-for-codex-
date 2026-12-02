@@ -51,7 +51,7 @@ Candidate:
 - DELETE /profile: delete candidate profile, recommendations, feedback and learned state from the live database. Backup retention must be separately managed.
 - PUT /profile with paused=true (preserve other fields) pauses recommendations.
 
-Modes: any, remote, hybrid, onsite. Locations are normalized exact-match strings; remote vacancies bypass the location restriction. Matching uses candidate-declared role phrases and skills only, not sensitive demographic attributes. User-supplied feedback is structured data, not executable instructions.
+Modes: any, remote, hybrid, onsite. Locations are normalized exact-match strings; remote vacancies bypass the location restriction. Matching uses candidate-declared role phrases and skills only, not sensitive demographic attributes. Role phrases recognize spaces and word-internal ASCII, Unicode and nonbreaking hyphens as equivalent (e.g. Product Manager / Product-Manager); word boundaries and other punctuation remain significant. Existing exact matches, hard filters and skill evidence are preserved. A recommendation whose role evidence changes gets a new ID on refresh; unchanged evidence keeps its existing ID, and historical feedback retains the original evidence. This is a narrow lexical improvement, not semantic matching or a measured increase in interviews. User-supplied feedback is structured data, not executable instructions.
 
 ## Product and deployment gates
 
