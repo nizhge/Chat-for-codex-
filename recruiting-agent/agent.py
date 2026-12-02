@@ -230,6 +230,7 @@ def learn(rows, incumbent):
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profiles(user TEXT PRIMARY KEY, payload TEXT NOT NULL, rev TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS job_source_revisions(id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS models(user TEXT PRIMARY KEY, rev TEXT NOT NULL, weights TEXT NOT NULL,
   version TEXT NOT NULL, evidence TEXT NOT NULL, report TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recommendations(id TEXT PRIMARY KEY, user TEXT NOT NULL, job TEXT NOT NULL,
@@ -315,15 +316,37 @@ class Store:
         source = identifier(source)
         if not isinstance(items, list) or len(items) > MAX_JOBS:
             raise ValueError("Expected bounded jobs array")
-        jobs = [job(item, source) for item in items]
-        if len({j["id"] for j in jobs}) != len(jobs):
+        jobs = []
+        for item in items:
+            j = job(item, source)
+            version = item.get("source_revision")
+            if "source_revision" in item and (type(version) is not int or not 1 <= version <= 2**63-1):
+                raise ValueError("source_revision must be a positive signed 64-bit integer")
+            jobs.append((j, version))
+        if len({j["id"] for j, _ in jobs}) != len(jobs):
             raise ValueError("Duplicate source job ID")
         now = time.time()
+        accepted = 0
         with self.db() as db:
-            db.executemany("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                           "payload=excluded.payload,seen=excluded.seen",
-                           [(j["id"], dump(j), now) for j in jobs])
-        return len(jobs)
+            for j, version in jobs:
+                key, payload = j["id"], dump(j)
+                current = db.execute("SELECT revision FROM job_source_revisions WHERE id=?", (key,)).fetchone()
+                if current:
+                    if version is None:
+                        raise ValueError("source_revision required for previously versioned job")
+                    if version < current["revision"]:
+                        continue
+                    if version == current["revision"]:
+                        old = db.execute("SELECT payload FROM jobs WHERE id=?", (key,)).fetchone()
+                        if old is None or old["payload"] != payload:
+                            raise ValueError("Conflicting payload for source_revision")
+                db.execute("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                           "payload=excluded.payload,seen=max(jobs.seen,excluded.seen)", (key, payload, now))
+                if version is not None:
+                    db.execute("INSERT INTO job_source_revisions VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
+                               "revision=excluded.revision", (key, version))
+                accepted += 1
+        return accepted
 
     def save_profile(self, user, raw):
         p = profile(raw)

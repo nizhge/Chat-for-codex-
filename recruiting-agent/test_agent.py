@@ -515,6 +515,65 @@ class RecruitingTests(unittest.TestCase):
         self.s.refresh()
         self.assertEqual(len(self.s.recommendations("alice")), 1)
 
+    def test_source_revision_blocks_late_reopen_and_stale_freshness(self):
+        start = 1700000000
+        day = 86400
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [dict(self.j, source_revision=1)])
+            self.s.refresh()
+            old = self.s.recommendations("alice")[0]
+            self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+            self.s.ingest("demo", [dict(self.j, source_revision=2, active=False)])
+            self.assertEqual(self.s.recommendations("alice"), [])
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        with patch("agent.time.time", return_value=start + day):
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=1)]), 0)
+            restarted.refresh()
+            self.assertEqual(restarted.recommendations("alice"), [])
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=3)]), 1)
+            restarted.refresh()
+            reopened = restarted.recommendations("alice")[0]
+            self.assertEqual(reopened["recommendation_id"], old["recommendation_id"])
+            self.assertNotIn("source_revision", reopened["job"])
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=4)]), 1)
+            self.assertEqual(restarted.recommendations("alice")[0]["recommendation_id"],
+                             reopened["recommendation_id"])
+        with patch("agent.time.time", return_value=start + 16 * day):
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=3)]), 0)
+            restarted.refresh()
+            self.assertEqual(restarted.recommendations("alice"), [])
+            with restarted.db() as db:
+                self.assertEqual(db.execute("SELECT seen FROM jobs WHERE id='demo:one'").fetchone()[0],
+                                 start + day)
+                self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user='alice'").fetchone()[0],
+                                 old["recommendation_id"])
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=4)]), 1)
+            restarted.refresh()
+            self.assertEqual(len(restarted.recommendations("alice")), 1)
+
+    def test_source_revision_validation_isolation_and_atomic_conflicts(self):
+        self.s.ingest("demo", [self.j])  # Legacy ingestion remains supported until opt-in.
+        self.s.ingest("demo", [dict(self.j, source_revision=2, active=False)])
+        self.s.ingest("other", [self.j])
+        for bad in (None, False, 0, -1, 2**63, 1.5, "2"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.s.ingest("demo", [dict(self.j, id="invalid", source_revision=bad)])
+        for conflict in (self.j, dict(self.j, source_revision=2, active=True)):
+            with self.assertRaises(ValueError):
+                self.s.ingest("demo", [dict(self.j, id="new", source_revision=1), conflict])
+            with self.s.db() as db:
+                self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='demo:new'").fetchone())
+                self.assertIsNone(db.execute("SELECT id FROM job_source_revisions WHERE id='demo:new'").fetchone())
+                self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='demo:invalid'").fetchone())
+        self.assertEqual(self.s.ingest("demo", [dict(self.j, source_revision=2, active=False)]), 1)
+        self.assertEqual(self.s.ingest("demo", [dict(self.j, source_revision=1),
+                                               dict(self.j, id="new")]), 1)
+        self.s.save_profile("alice", self.p)
+        self.s.refresh()
+        self.assertEqual({r["job"]["id"] for r in self.s.recommendations("alice")},
+                         {"other:one", "demo:new"})
+
     def test_learning_gate(self):
         rows = []
         for i in range(200):
