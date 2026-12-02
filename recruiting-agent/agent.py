@@ -850,6 +850,34 @@ class Store:
                           else "targets_met_in_reported_cohort"),
                 "candidates": candidates}
 
+    @staticmethod
+    def reported_application_funnel(db, user):
+        """Lifetime explicit same-job reports; not an impression or mature cohort rate."""
+        stages = ("reply", "interview", "offer", "rejected", "withdrawn")
+        counts = {stage: 0 for stage in stages}
+        unlinked = dict(counts)
+        applied = no_followup = 0
+        for row in db.execute(
+                "SELECT job, GROUP_CONCAT(stage) AS stages FROM outcomes "
+                "WHERE user=? GROUP BY job", (user,)):
+            reported = set(row["stages"].split(","))
+            if "applied" in reported:
+                applied += 1
+                no_followup += not any(stage in reported for stage in stages)
+                target = counts
+            else:
+                target = unlinked
+            for stage in stages:
+                target[stage] += stage in reported
+        return {"basis": "lifetime_candidate_reported_unique_jobs", "verified": False,
+                "applications_reported": applied, "no_followup_reported": no_followup,
+                "among_reported_applications": {
+                    stage: {"reported_jobs": counts[stage],
+                            "reported_share": round(counts[stage] / applied, 4) if applied else None,
+                            "not_reported_jobs": applied - counts[stage]}
+                    for stage in stages},
+                "stage_reports_without_application": unlinked}
+
     def status(self, user):
         with self.db() as db:
             model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
@@ -858,7 +886,8 @@ class Store:
             return {"release": self.release, "model_version": model["version"] if model else None,
                     "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts,
                     "interview_timing": self.interview_timing(db, user),
-                    "offer_timing": self.application_timing(db, user, "offer")}
+                    "offer_timing": self.application_timing(db, user, "offer"),
+                    "reported_application_funnel": self.reported_application_funnel(db, user)}
 
     def health(self):
         with self.db() as db:

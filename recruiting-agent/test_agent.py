@@ -430,6 +430,52 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(restarted.status("alice")["offer_timing"]["offers_reported"], 0)
         self.assertIsNone(restarted.status("alice")["offer_timing"]["median_applied_to_offer_seconds"])
 
+    def test_reported_application_funnel_deduplicates_and_preserves_unknowns(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, id=str(i)) for i in range(6)])
+        self.s.refresh()
+        recs = {r["job"]["id"]: r["recommendation_id"] for r in self.s.recommendations("alice")}
+
+        def report(i, *stages):
+            for stage in stages:
+                self.s.feedback("alice", {"recommendation_id": recs["demo:" + str(i)],
+                                          "outcome": stage})
+
+        report(0, "applied")
+        report(1, "applied", "reply", "interview", "interview")
+        report(2, "offer", "applied")
+        report(3, "rejected", "interview")
+        report(4, "applied", "rejected", "withdrawn")
+        # Job 5 was selected but has no outcome report.
+        bob = next(r for r in self.s.recommendations("bob") if r["job"]["id"] == "demo:3")
+        self.s.feedback("bob", {"recommendation_id": bob["recommendation_id"],
+                                "outcome": "applied"})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        funnel = restarted.status("alice")["reported_application_funnel"]
+        self.assertFalse(funnel["verified"])
+        self.assertEqual(funnel["applications_reported"], 4)
+        self.assertEqual(funnel["no_followup_reported"], 1)
+        stages = funnel["among_reported_applications"]
+        for stage in ("reply", "interview", "offer", "rejected", "withdrawn"):
+            self.assertEqual(stages[stage], {"reported_jobs": 1, "reported_share": .25,
+                                            "not_reported_jobs": 3})
+        self.assertEqual(funnel["stage_reports_without_application"],
+                         {"reply": 0, "interview": 1, "offer": 0, "rejected": 1, "withdrawn": 0})
+        self.assertEqual(restarted.status("bob")["reported_application_funnel"]
+                         ["no_followup_reported"], 1)
+        report(3, "applied")  # Late explicit backfill, not an inferred application.
+        updated = restarted.status("alice")["reported_application_funnel"]
+        self.assertEqual(updated["applications_reported"], 5)
+        self.assertEqual(updated["among_reported_applications"]["interview"]["reported_share"], .4)
+        self.assertEqual(updated["stage_reports_without_application"]["interview"], 0)
+        restarted.delete_profile("alice")
+        empty = restarted.status("alice")["reported_application_funnel"]
+        self.assertEqual(empty["applications_reported"], 0)
+        self.assertIsNone(empty["among_reported_applications"]["offer"]["reported_share"])
+        self.assertEqual(restarted.status("bob")["reported_application_funnel"]
+                         ["applications_reported"], 1)
+
     def test_outcome_date_validation_and_legacy_database(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])

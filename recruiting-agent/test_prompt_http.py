@@ -111,6 +111,32 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("GET", "/status")[1]["offer_timing"]
                          ["median_applied_to_offer_seconds"], 3600)
 
+    def test_reported_application_funnel_status_is_candidate_scoped(self):
+        self.store.ingest("demo", [{"id": str(i), "title": "Product Manager",
+                                    "company": "Synthetic", "url": "https://example.org/" + str(i)}
+                                   for i in range(3)])
+        self.store.refresh()
+        recs = {r["job"]["id"]: r["recommendation_id"] for r in self.store.recommendations("a")}
+        for i, stage in ((0, "applied"), (0, "interview"), (0, "interview"),
+                         (1, "applied"), (2, "offer")):
+            self.assertEqual(self.request("POST", "/feedback",
+                                         {"recommendation_id": recs["demo:" + str(i)],
+                                          "outcome": stage})[0], 200)
+        status, payload = self.request("GET", "/status")
+        self.assertEqual(status, 200)
+        funnel = payload["reported_application_funnel"]
+        self.assertEqual(funnel["applications_reported"], 2)
+        self.assertEqual(funnel["no_followup_reported"], 1)
+        self.assertEqual(funnel["among_reported_applications"]["interview"]["reported_share"], .5)
+        self.assertEqual(funnel["among_reported_applications"]["offer"]["reported_jobs"], 0)
+        self.assertEqual(funnel["stage_reports_without_application"]["offer"], 1)
+        self.assertEqual(payload["outcomes"]["offer"], 1)
+        other = self.request("GET", "/status", user="b")[1]["reported_application_funnel"]
+        self.assertEqual(other["applications_reported"], 0)
+        self.assertIsNone(other["among_reported_applications"]["interview"]["reported_share"])
+        self.assertEqual(self.request("GET", "/status", user="admin")[0], 404)
+        self.assertEqual(self.request("GET", "/status", user="missing")[0], 401)
+
     def test_history_pagination_dedup_and_candidate_scope(self):
         path = "/recommendations/history"
         start = 1700000000
