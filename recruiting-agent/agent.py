@@ -481,12 +481,22 @@ class Store:
                 if current is None or current["event_at"] != expected:
                     raise OutcomeDateConflict()
             if rating is not None:
+                prior = db.execute(
+                    "SELECT f.rating,r.features,r.base FROM ratings f "
+                    "LEFT JOIN recommendations r ON r.id=f.rec AND r.user=f.user "
+                    "WHERE f.user=? AND f.job=? AND f.rev=?",
+                    (user, rec["job"], rec["rev"])).fetchone()
                 db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?) "
                            "ON CONFLICT(user,job,rev) DO UPDATE SET rec=excluded.rec,"
                            "rating=excluded.rating,reason=excluded.reason,created=excluded.created "
                            "WHERE ratings.rating<>excluded.rating OR ratings.reason IS NOT excluded.reason "
                            "OR ratings.rec<>excluded.rec",
                            (user, rec["job"], rec["rev"], rec_id, rating, reason, now))
+                # A corrected label or changed training features replace old evidence.
+                # An identical retry or reason-only edit does not change learning.
+                if prior is not None and (prior["rating"] != rating or
+                        prior["features"] != rec["features"] or prior["base"] != rec["base"]):
+                    self.invalidate_learned_model(db, user, rec["rev"])
             if outcome:
                 db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",
                            (user, rec["job"], outcome, now))
@@ -538,16 +548,17 @@ class Store:
                 raise CurrentRatingConflict()
             db.execute("DELETE FROM ratings WHERE user=? AND job=? AND rev=?",
                        (user, rec["job"], rec["rev"]))
-            # A promoted incumbent may still encode the withdrawn label even
-            # when the remaining evidence cannot pass the learning gate.
-            # Invalidate learned weights and their live shortlist atomically;
-            # the next refresh evaluates remaining evidence from baseline.
-            model = db.execute("SELECT weights FROM models WHERE user=? AND rev=?",
-                               (user, rec["rev"])).fetchone()
-            if model is not None and json.loads(model["weights"]):
-                db.execute("DELETE FROM models WHERE user=? AND rev=?", (user, rec["rev"]))
-                db.execute("DELETE FROM shortlist WHERE user=?", (user,))
+            self.invalidate_learned_model(db, user, rec["rev"])
         return {"retracted": True}
+
+    @staticmethod
+    def invalidate_learned_model(db, user, rev):
+        """Discard incumbent scores derived from replaced or withdrawn evidence."""
+        model = db.execute("SELECT weights FROM models WHERE user=? AND rev=?",
+                           (user, rev)).fetchone()
+        if model is not None and json.loads(model["weights"]):
+            db.execute("DELETE FROM models WHERE user=? AND rev=?", (user, rev))
+            db.execute("DELETE FROM shortlist WHERE user=?", (user,))
 
     @staticmethod
     def dismissed_jobs(db, user):
