@@ -300,8 +300,13 @@ class RecruitingTests(unittest.TestCase):
             rec = restarted.recommendations(user)[0]
             self.assertEqual(rec["job"]["remote_locations"], ["canada"])
         before = restarted.recommendations("bob")
-        restarted.ingest("demo", [dict(restricted, remote_locations=[" CANADA ", "Canada"])])
-        self.assertEqual(restarted.recommendations("bob"), before)
+        with patch("agent.time.time", return_value=before[0]["source_freshness"]["timestamp"] + 1):
+            restarted.ingest("demo", [dict(restricted, remote_locations=[" CANADA ", "Canada"])])
+            repeated = restarted.recommendations("bob")
+        self.assertEqual(repeated[0]["source_freshness"]["timestamp"], before[0]["source_freshness"]["timestamp"] + 1)
+        self.assertEqual([{k: v for k, v in rec.items() if k != "source_freshness"} for rec in repeated],
+                         [{k: v for k, v in rec.items() if k != "source_freshness"} for rec in before])
+        before = repeated
         with self.assertRaises(ValueError):
             restarted.ingest("demo", [dict(self.j, remote_locations=["Germany"]),
                                       dict(self.j, id="invalid", remote_locations=[])])
@@ -652,6 +657,39 @@ class RecruitingTests(unittest.TestCase):
             # Opting a legacy job into a known old observation hides it immediately.
             restarted.ingest("demo", [dict(self.j, id="legacy", source_observed_at=start)])
             self.assertEqual({r["job"]["id"] for r in restarted.recommendations("alice")}, {"demo:one"})
+
+    def test_candidate_source_freshness_is_live_not_snapshot_evidence(self):
+        start = 1700000000
+        explicit = dict(self.j, source_revision=1, source_observed_at=start - 60)
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [explicit, dict(self.j, id="legacy")])
+            self.s.refresh()
+            original = {r["job"]["id"]: r for r in self.s.recommendations("alice")}
+            self.assertEqual(original["demo:one"]["source_freshness"],
+                             {"basis": "source_reported_observation", "timestamp": start - 60,
+                              "independently_verified": False})
+            self.assertEqual(original["demo:legacy"]["source_freshness"],
+                             {"basis": "receipt_only", "timestamp": start,
+                              "independently_verified": False})
+        restarted = Store(self.s.path)
+        with patch("agent.time.time", return_value=start + 100):
+            restarted.ingest("demo", [explicit, dict(self.j, id="legacy")])
+            repeated = {r["job"]["id"]: r for r in restarted.recommendations("alice")}
+            self.assertEqual(repeated["demo:one"], original["demo:one"])
+            self.assertEqual(repeated["demo:legacy"]["source_freshness"]["timestamp"], start + 100)
+            restarted.ingest("demo", [dict(explicit, source_observed_at=start + 90)])
+            updated = next(r for r in restarted.recommendations("alice") if r["job"]["id"] == "demo:one")
+            self.assertEqual(updated["source_freshness"]["timestamp"], start + 90)
+            self.assertEqual({k: v for k, v in updated.items() if k != "source_freshness"},
+                             {k: v for k, v in original["demo:one"].items() if k != "source_freshness"})
+            with restarted.db() as db:
+                stored = json.loads(db.execute("SELECT snapshot FROM recommendations WHERE id=?",
+                                               (updated["recommendation_id"],)).fetchone()[0])
+                self.assertNotIn("source_freshness", stored)
+            self.assertEqual(restarted.recommendations("bob"), [])
+        with patch("agent.time.time", return_value=start + 16 * 86400):
+            self.assertEqual(restarted.recommendations("alice"), [])
 
     def test_source_observation_validation_and_atomicity(self):
         start = 1700000000

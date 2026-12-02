@@ -556,7 +556,8 @@ class Store:
 
     def recommendations(self, user):
         with self.db() as db:
-            rows = db.execute("SELECT r.*,j.payload AS current_job FROM shortlist s "
+            rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
+                              "o.observed_at AS source_observed_at FROM shortlist s "
                               "JOIN recommendations r ON r.id=s.rec "
                               "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
                               "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
@@ -584,9 +585,13 @@ class Store:
                                "baseline_score": baseline,
                                "personalization_adjustment": round(final - baseline, 4),
                                "score_kind": "heuristic_relevance_not_probability"}
+                observed = r["source_observed_at"]
+                freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
+                             "timestamp": observed if observed is not None else r["received_at"],
+                             "independently_verified": False}
                 results.append({"recommendation_id": r["id"], "score": final,
                                 "model_version": r["version"], **snapshot,
-                                "match_explanation": explanation})
+                                "match_explanation": explanation, "source_freshness": freshness})
             return results
 
     def recommendation_history(self, user, limit=50, after=None):

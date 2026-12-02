@@ -54,6 +54,30 @@ class PromptHTTPTests(unittest.TestCase):
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
 
+    def test_candidate_source_freshness_http_contract(self):
+        start = 1700000000
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job", "source_observed_at": start - 60}
+        with patch("agent.time.time", return_value=start):
+            self.assertEqual(self.request("POST", "/jobs", {"source": "demo", "jobs": [job]},
+                                          user="admin"), (200, {"ingested": 1}))
+            self.store.refresh()
+            status, payload = self.request("GET", "/recommendations")
+            self.assertEqual(status, 200)
+            rec = payload["recommendations"][0]
+            self.assertEqual(rec["source_freshness"], {"basis": "source_reported_observation",
+                                                       "timestamp": start - 60,
+                                                       "independently_verified": False})
+            self.assertNotIn("source_observed_at", rec["job"])
+            self.assertNotIn("source_freshness", rec["job"])
+            self.assertEqual(self.request("GET", "/recommendations", user="missing")[0], 401)
+            self.assertEqual(self.request("DELETE", "/profile", user="b")[0], 200)
+            self.assertEqual(self.request("GET", "/recommendations", user="b")[1]["recommendations"], [])
+        with patch("agent.time.time", return_value=start + 16 * 86400):
+            self.assertEqual(self.request("POST", "/jobs", {"source": "demo", "jobs": [job]},
+                                          user="admin"), (200, {"ingested": 1}))
+            self.assertEqual(self.request("GET", "/recommendations")[1]["recommendations"], [])
+
     def test_feed_ingestion_counts_are_admin_only_and_survive_restart(self):
         j = {"id": "synthetic-one", "title": "Product Manager", "company": "Synthetic",
              "url": "https://example.org/private-fixture", "source_revision": 2}
