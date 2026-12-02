@@ -622,6 +622,59 @@ class RecruitingTests(unittest.TestCase):
                          {"received": 1, "ingested": 1, "ignored_stale": 0,
                           "unchanged": 0, "new_or_changed": 1})
 
+    def test_source_observation_replay_cannot_renew_freshness(self):
+        start = 1700000000
+        late = start + 16 * 86400
+        explicit = dict(self.j, source_revision=1, source_observed_at=start)
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [explicit, dict(self.j, id="legacy")])
+            self.s.refresh()
+            original = next(r for r in self.s.recommendations("alice") if r["job"]["id"] == "demo:one")
+            self.assertNotIn("source_observed_at", original["job"])
+        restarted = Store(self.s.path)
+        with patch("agent.time.time", return_value=late):
+            self.assertEqual(restarted.ingest_report("demo", [explicit, dict(self.j, id="legacy")]),
+                             {"received": 2, "ingested": 2, "ignored_stale": 0,
+                              "unchanged": 2, "new_or_changed": 0})
+            # Both read-time filtering and refreshed ranking must use observation, not receipt.
+            self.assertEqual({r["job"]["id"] for r in restarted.recommendations("alice")}, {"demo:legacy"})
+            restarted.refresh()
+            self.assertEqual({r["job"]["id"] for r in restarted.recommendations("alice")}, {"demo:legacy"})
+            with restarted.db() as db:
+                self.assertEqual(db.execute("SELECT seen FROM jobs WHERE id='demo:one'").fetchone()[0], late)
+                self.assertEqual(db.execute("SELECT observed_at FROM job_source_observations WHERE id='demo:one'").fetchone()[0], start)
+            # Same revision and payload, but a genuinely newer source observation.
+            restarted.ingest("demo", [dict(explicit, source_observed_at=late)])
+            restarted.refresh()
+            recovered = next(r for r in restarted.recommendations("alice") if r["job"]["id"] == "demo:one")
+            self.assertEqual(recovered["recommendation_id"], original["recommendation_id"])
+            # Opting a legacy job into a known old observation hides it immediately.
+            restarted.ingest("demo", [dict(self.j, id="legacy", source_observed_at=start)])
+            self.assertEqual({r["job"]["id"] for r in restarted.recommendations("alice")}, {"demo:one"})
+
+    def test_source_observation_validation_and_atomicity(self):
+        start = 1700000000
+        current = dict(self.j, source_revision=2, source_observed_at=start)
+        with patch("agent.time.time", return_value=start):
+            self.s.ingest("demo", [current])
+            for bad in (None, False, 0, -1, 1.5, str(start), start + 1):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    self.s.ingest("demo", [dict(self.j, id="invalid", source_observed_at=bad)])
+        with patch("agent.time.time", return_value=start + 86400):
+            for bad in (dict(self.j, source_revision=3),
+                        dict(self.j, source_revision=3, source_observed_at=start - 1)):
+                with self.assertRaises(ValueError):
+                    self.s.ingest("demo", [dict(self.j, id="rollback", source_observed_at=start), bad])
+            self.assertEqual(self.s.ingest_report("demo", [dict(current, source_revision=1,
+                             source_observed_at=start - 1, active=False)])["ignored_stale"], 1)
+            self.s.ingest("other", [self.j])
+        with self.s.db() as db:
+            self.assertEqual({r[0] for r in db.execute("SELECT id FROM jobs")}, {"demo:one", "other:one"})
+            self.assertEqual([tuple(r) for r in db.execute("SELECT id, observed_at FROM job_source_observations")],
+                             [("demo:one", start)])
+            self.assertEqual(db.execute("SELECT revision FROM job_source_revisions WHERE id='demo:one'").fetchone()[0], 2)
+
     def test_learning_gate(self):
         rows = []
         for i in range(200):

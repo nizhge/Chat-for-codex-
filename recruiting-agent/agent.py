@@ -231,6 +231,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS profiles(user TEXT PRIMARY KEY, payload TEXT NOT NULL, rev TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS job_source_revisions(id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS job_source_observations(id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS models(user TEXT PRIMARY KEY, rev TEXT NOT NULL, weights TEXT NOT NULL,
   version TEXT NOT NULL, evidence TEXT NOT NULL, report TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recommendations(id TEXT PRIMARY KEY, user TEXT NOT NULL, job TEXT NOT NULL,
@@ -321,20 +322,23 @@ class Store:
         source = identifier(source)
         if not isinstance(items, list) or len(items) > MAX_JOBS:
             raise ValueError("Expected bounded jobs array")
+        now = time.time()
         jobs = []
         for item in items:
             j = job(item, source)
             version = item.get("source_revision")
             if "source_revision" in item and (type(version) is not int or not 1 <= version <= 2**63-1):
                 raise ValueError("source_revision must be a positive signed 64-bit integer")
-            jobs.append((j, version))
-        if len({j["id"] for j, _ in jobs}) != len(jobs):
+            observed = item.get("source_observed_at")
+            if "source_observed_at" in item and (type(observed) is not int or not 1 <= observed <= now):
+                raise ValueError("source_observed_at must be positive Unix seconds no later than receipt")
+            jobs.append((j, version, observed))
+        if len({j["id"] for j, _, _ in jobs}) != len(jobs):
             raise ValueError("Duplicate source job ID")
-        now = time.time()
         accepted = 0
         unchanged = 0
         with self.db() as db:
-            for j, version in jobs:
+            for j, version, observed in jobs:
                 key, payload = j["id"], dump(j)
                 current = db.execute("SELECT revision FROM job_source_revisions WHERE id=?", (key,)).fetchone()
                 if current:
@@ -342,6 +346,9 @@ class Store:
                         raise ValueError("source_revision required for previously versioned job")
                     if version < current["revision"]:
                         continue
+                prior_observation = db.execute("SELECT observed_at FROM job_source_observations WHERE id=?", (key,)).fetchone()
+                if prior_observation and (observed is None or observed < prior_observation["observed_at"]):
+                    raise ValueError("source_observed_at required and must not decrease for timestamped job")
                 old = db.execute("SELECT payload FROM jobs WHERE id=?", (key,)).fetchone()
                 same_payload = old is not None and old["payload"] == payload
                 if current and version == current["revision"] and not same_payload:
@@ -352,6 +359,9 @@ class Store:
                 if version is not None:
                     db.execute("INSERT INTO job_source_revisions VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
                                "revision=excluded.revision", (key, version))
+                if observed is not None:
+                    db.execute("INSERT INTO job_source_observations VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
+                               "observed_at=excluded.observed_at", (key, observed))
                 accepted += 1
         return {"received": len(jobs), "ingested": accepted,
                 "ignored_stale": len(jobs) - accepted, "unchanged": unchanged,
@@ -467,7 +477,8 @@ class Store:
         now = time.time()
         with self.db() as db:
             jobs = [json.loads(r["payload"]) for r in db.execute(
-                "SELECT payload FROM jobs WHERE seen>=?", (now - FRESH_SECONDS,))]
+                "SELECT j.payload FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
+                "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))]
             jobs = [j for j in jobs if j["active"]]
             for row in db.execute("SELECT * FROM profiles").fetchall():
                 user, rev, p = row["user"], row["rev"], json.loads(row["payload"])
@@ -547,7 +558,8 @@ class Store:
         with self.db() as db:
             rows = db.execute("SELECT r.*,j.payload AS current_job FROM shortlist s "
                               "JOIN recommendations r ON r.id=s.rec "
-                              "JOIN jobs j ON j.id=r.job WHERE s.user=? AND r.user=? AND j.seen>=? "
+                              "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
+                              "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
                               "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
                               (user, user, time.time()-FRESH_SECONDS))
             dismissed = self.dismissed_jobs(db, user)
