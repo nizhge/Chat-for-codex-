@@ -62,9 +62,11 @@ class PromptHTTPTests(unittest.TestCase):
         feeds = {"demo": "https://example.org/feed"}
         stale = dict(j, source_revision=1)
         cases = [
-            ([], {"received": 0, "ingested": 0, "ignored_stale": 0}),
-            ([stale], {"received": 1, "ingested": 0, "ignored_stale": 1}),
-            ([stale, dict(j, id="new")], {"received": 2, "ingested": 1, "ignored_stale": 1}),
+            ([], {"received": 0, "ingested": 0, "ignored_stale": 0, "unchanged": 0, "new_or_changed": 0}),
+            ([stale], {"received": 1, "ingested": 0, "ignored_stale": 1, "unchanged": 0, "new_or_changed": 0}),
+            ([stale, dict(j, id="new")], {"received": 2, "ingested": 1, "ignored_stale": 1, "unchanged": 0, "new_or_changed": 1}),
+            ([j, dict(j, id="new")], {"received": 2, "ingested": 2, "ignored_stale": 0,
+                                       "unchanged": 2, "new_or_changed": 0}),
             ([dict(j, id="rollback"), dict(j, active=False)], {"error": "ValueError"}),
         ]
         for batch, expected in cases:

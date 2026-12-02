@@ -332,6 +332,7 @@ class Store:
             raise ValueError("Duplicate source job ID")
         now = time.time()
         accepted = 0
+        unchanged = 0
         with self.db() as db:
             for j, version in jobs:
                 key, payload = j["id"], dump(j)
@@ -341,10 +342,11 @@ class Store:
                         raise ValueError("source_revision required for previously versioned job")
                     if version < current["revision"]:
                         continue
-                    if version == current["revision"]:
-                        old = db.execute("SELECT payload FROM jobs WHERE id=?", (key,)).fetchone()
-                        if old is None or old["payload"] != payload:
-                            raise ValueError("Conflicting payload for source_revision")
+                old = db.execute("SELECT payload FROM jobs WHERE id=?", (key,)).fetchone()
+                same_payload = old is not None and old["payload"] == payload
+                if current and version == current["revision"] and not same_payload:
+                    raise ValueError("Conflicting payload for source_revision")
+                unchanged += int(same_payload)
                 db.execute("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
                            "payload=excluded.payload,seen=max(jobs.seen,excluded.seen)", (key, payload, now))
                 if version is not None:
@@ -352,7 +354,8 @@ class Store:
                                "revision=excluded.revision", (key, version))
                 accepted += 1
         return {"received": len(jobs), "ingested": accepted,
-                "ignored_stale": len(jobs) - accepted}
+                "ignored_stale": len(jobs) - accepted, "unchanged": unchanged,
+                "new_or_changed": accepted - unchanged}
 
     def save_profile(self, user, raw):
         p = profile(raw)
