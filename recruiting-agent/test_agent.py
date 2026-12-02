@@ -176,6 +176,88 @@ class RecruitingTests(unittest.TestCase):
         restarted.refresh()
         self.assertEqual(by_job(restarted), after)
 
+    def test_role_aliases_are_bidirectional_bounded_and_conservative(self):
+        positive = (
+            ("machine learning engineer", "Senior ML Engineer"),
+            ("ml engineer", "Machine-Learning Engineer"),
+            ("quality assurance engineer", "QA Engineer"),
+            ("qa engineer", "Senior Quality Assurance Engineer"),
+            ("business intelligence analyst", "BI Analyst"),
+            ("bi analyst", "Business Intelligence Analyst"),
+        )
+        negative = (
+            ("machine learning engineer", "ML Engineering Manager"),
+            ("machine learning engineer", "HTML Engineer"),
+            ("quality assurance engineer", "QA Engineering"),
+            ("quality assurance engineer", "QA"),
+            ("business intelligence analyst", "BI Analystics"),
+            ("business intelligence analyst", "BI"),
+            ("product manager", "PM"),
+            ("business analyst", "BA"),
+            ("senior ml engineer", "Machine Learning Engineer"),
+            ("machine learning engineer", "AI Engineer"),
+            ("bi analyst", "Business/Intelligence Analyst"),
+        )
+        for role, title in positive:
+            with self.subTest(role=role, title=title):
+                p = profile(dict(self.p, roles=[role], skills=[]))
+                j = job(dict(self.j, title=title, skills=[]), "demo")
+                self.assertEqual(matched_roles(p, j, aliases=False), [])
+                self.assertEqual(features(p, j), (["role:" + role], .65, []))
+                self.assertIsNone(features(p, dict(j, mode="onsite")))
+        for role, title in negative:
+            with self.subTest(role=role, title=title):
+                p = profile(dict(self.p, roles=[role], skills=[]))
+                j = job(dict(self.j, title=title, skills=[]), "demo")
+                self.assertIsNone(features(p, j))
+        p = profile(dict(self.p, roles=["ml engineer"], skills=[],
+                         mode="onsite", locations=["Moscow"]))
+        j = job(dict(self.j, title="Machine Learning Engineer", skills=[],
+                     mode="onsite", location="Berlin"), "demo")
+        self.assertIsNone(features(p, j))
+
+    def test_role_alias_upgrade_preserves_historical_and_hyphen_only_ids(self):
+        self.s.save_profile("alice", dict(self.p, roles=["machine learning engineer", "product manager"]))
+        self.s.ingest("demo", [self.j,
+                               dict(self.j, id="alias-skills", title="ML Engineer", skills=["python"]),
+                               dict(self.j, id="alias-only", title="ML Engineer", skills=[]),
+                               dict(self.j, id="hyphen-only", title="Product-Manager", skills=[]),
+                               dict(self.j, id="mixed", title="Product-Manager / ML Engineer", skills=[]),
+                               dict(self.j, id="negative", title="ML Engineering Manager", skills=[])])
+        with patch("agent.matched_roles", side_effect=lambda p, j, **kw:
+                   matched_roles(p, j, normalize=kw.get("normalize", True), aliases=False)):
+            self.s.refresh()
+        def by_job(store):
+            return {r["job"]["id"]: r for r in store.recommendations("alice")}
+        before = by_job(self.s)
+        self.assertEqual(set(before), {"demo:one", "demo:alias-skills", "demo:hyphen-only", "demo:mixed"})
+        old = before["demo:alias-skills"]
+        self.assertEqual(old["score"], .58)
+        self.assertEqual(old["match_explanation"]["matched_role_phrases"], [])
+        self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted)
+        self.assertEqual(set(after), set(before) | {"demo:alias-only"})
+        improved = after["demo:alias-skills"]
+        self.assertEqual(improved["score"], .98)
+        self.assertEqual(improved["match_explanation"]["matched_role_phrases"], ["machine learning engineer"])
+        self.assertNotEqual(improved["recommendation_id"], old["recommendation_id"])
+        for jid in ("demo:one", "demo:hyphen-only"):
+            self.assertEqual(after[jid], before[jid])
+        self.assertNotEqual(after["demo:mixed"]["recommendation_id"], before["demo:mixed"]["recommendation_id"])
+        self.assertEqual(after["demo:mixed"]["match_explanation"]["matched_role_phrases"],
+                         ["machine learning engineer", "product manager"])
+        with restarted.db() as db:
+            historical = db.execute("SELECT features,base FROM recommendations WHERE id=?",
+                                    (old["recommendation_id"],)).fetchone()
+            self.assertEqual(json.loads(historical["features"]), ["skill:python"])
+            self.assertEqual(round(historical["base"], 2), .58)
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?", ("alice",)).fetchone()[0],
+                             old["recommendation_id"])
+        restarted.refresh()
+        self.assertEqual(by_job(restarted), after)
+
     def test_match_explanation_distinguishes_role_and_skill_evidence(self):
         self.s.save_profile("alice", self.p)
         self.s.save_profile("bob", dict(self.p, roles=["data analyst"]))

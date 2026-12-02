@@ -135,15 +135,34 @@ def role_phrase_text(value):
     return re.sub(r"(?<=\w)\s*[-\u2010\u2011]\s*(?=\w)", " ", value)
 
 
-def matched_roles(p, j, *, normalize=True):
+# Explicit role phrases only: no bare or ambiguous acronym expansion (PM, BA, BI).
+# Keep the candidate's declared phrase as the feature and explanation.
+ROLE_ALIAS_GROUPS = (
+    ("machine learning engineer", "ml engineer"),
+    ("quality assurance engineer", "qa engineer"),
+    ("business intelligence analyst", "bi analyst"),
+)
+ROLE_ALIASES = {role: tuple(other for other in group if other != role)
+                for group in ROLE_ALIAS_GROUPS for role in group}
+
+
+def matched_roles(p, j, *, normalize=True, aliases=True):
     title = j["title"].casefold()
     normalized_title = role_phrase_text(title) if normalize else title
 
     def contains(phrase, text):
         return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
 
-    return [r for r in p["roles"] if contains(r, title) or
-            (normalize and contains(role_phrase_text(r), normalized_title))]
+    def matches(role):
+        if contains(role, title):
+            return True
+        if not normalize:
+            return False
+        phrase = role_phrase_text(role)
+        return contains(phrase, normalized_title) or (aliases and any(
+            contains(other, normalized_title) for other in ROLE_ALIASES.get(phrase, ())))
+
+    return [r for r in p["roles"] if matches(r)]
 
 
 def features(p, j):
@@ -451,8 +470,11 @@ class Store:
                     # Only changed evidence needs a new ID on upgrade. Preserve
                     # previous snapshots and their ratings; never overwrite a
                     # skill-only explanation with newly recognized role evidence.
-                    if [x[5:] for x in f if x.startswith("role:")] != matched_roles(p, j, normalize=False):
+                    hyphen_roles = matched_roles(p, j, aliases=False)
+                    if hyphen_roles != matched_roles(p, j, normalize=False):
                         identity.append("role-hyphen-equivalence-v1")
+                    if [x[5:] for x in f if x.startswith("role:")] != hyphen_roles:
+                        identity.append("role-alias-equivalence-v1")
                     rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
