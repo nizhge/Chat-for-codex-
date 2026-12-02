@@ -68,7 +68,8 @@ def rate_one(api, items, lang, ask, show):
                 "1 relevant, 0 not relevant, Enter to cancel: ").strip()
     if value not in ("0", "1"):
         return
-    data = {"recommendation_id": item["recommendation_id"], "rating": int(value)}
+    data = {"recommendation_id": item["recommendation_id"], "rating": int(value),
+            "expected_rating_version": item["rating_version"]}
     if value == "0":
         for i, (_, label_ru, label_en) in enumerate(REASONS, 1):
             show(f"{i}. {label_ru if ru else label_en}")
@@ -122,6 +123,10 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
                     or rec_id in ids):
                 raise ValueError("Invalid or duplicate recommendation ID")
             ids.add(rec_id)
+            version = rec.get("rating_version")
+            if ("rating_version" not in rec or (version is not None and
+                    (not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version)))):
+                raise ValueError("Missing or invalid rating version")
         job = rec["job"]
         lines.append(f"{i}. {safe_text(job.get('title'))} / {safe_text(job.get('company'))}")
         lines.append(freshness_label(rec, lang))

@@ -61,7 +61,8 @@ class PromptHTTPTests(unittest.TestCase):
         self.store.refresh()
         rec = self.request("GET", "/recommendations")[1]["recommendations"][0]["recommendation_id"]
         rating = {"recommendation_id": rec, "rating": 0, "reason": "wrong_role"}
-        self.assertEqual(self.request("POST", "/feedback/current-rating", rating)[0], 200)
+        current_rating = dict(rating, expected_rating_version=None)
+        self.assertEqual(self.request("POST", "/feedback/current-rating", current_rating)[0], 200)
         self.assertEqual(self.request("POST", "/feedback", {"recommendation_id": rec,
                                                             "outcome": "interview"})[0], 200)
         path = "/feedback/dismissed"
@@ -91,9 +92,10 @@ class PromptHTTPTests(unittest.TestCase):
         with reopened.db() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT stage FROM outcomes").fetchone()[0], "interview")
-        new_rec = reopened.recommendations("a")[0]["recommendation_id"]
+        new_item = reopened.recommendations("a")[0]
         self.assertEqual(self.request("POST", "/feedback/current-rating",
-                                      dict(rating, recommendation_id=new_rec))[0], 200)
+                                      dict(rating, recommendation_id=new_item["recommendation_id"],
+                                           expected_rating_version=new_item["rating_version"]))[0], 200)
         second = self.request("GET", path)[1]["dismissed"][0]
         self.assertNotEqual(second["rating_version"], first["rating_version"])
         self.assertEqual(self.request("POST", undo, data)[0], 409)
@@ -102,6 +104,49 @@ class PromptHTTPTests(unittest.TestCase):
         reopened.refresh()
         self.assertEqual(reopened.recommendations("a"), [])
         self.assertEqual(reopened.recommendations("b"), [])
+
+    def test_current_rating_compare_and_swap_survives_undo_and_restart(self):
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                    "company": "Synthetic", "url": "https://example.org/job"}])
+        self.store.refresh()
+        def item(user="a"):
+            return self.request("GET", "/recommendations", user=user)[1]["recommendations"][0]
+        route = "/feedback/current-rating"
+        first, other = item(), item("b")
+        self.assertIsNone(first["rating_version"])
+        data = {"recommendation_id": first["recommendation_id"], "rating": 1,
+                "expected_rating_version": None}
+        self.assertEqual(self.request("POST", route, {"recommendation_id": data["recommendation_id"],
+                                                       "rating": 1})[0], 400)
+        # Two independently displayed copies of a still-visible job race.
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(self.request, "POST", route, dict(data, reason="other"))
+            b = pool.submit(self.request, "POST", route, dict(data, reason="wrong_skills"))
+            self.assertEqual(sorted([a.result(timeout=10)[0], b.result(timeout=10)[0]]), [200, 409])
+        positive = item()
+        self.assertRegex(positive["rating_version"], r"^[0-9a-f]{64}$")
+        self.assertEqual(self.request("POST", route, dict(data, rating=0))[0], 409)
+        self.assertEqual(self.request("POST", route, dict(data, rating=0,
+                         expected_rating_version=positive["rating_version"]))[0], 200)
+        dismissed = self.request("GET", "/feedback/dismissed")[1]["dismissed"][0]
+        undo = {k: dismissed[k] for k in ("recommendation_id", "rating_version")}
+        self.assertEqual(self.request("POST", "/feedback/retract-rating", undo)[0], 200)
+        reopened = Store(self.store.path, "release-1")
+        reopened.refresh()
+        restored = item()
+        self.assertEqual(restored["recommendation_id"], first["recommendation_id"])
+        self.assertRegex(restored["rating_version"], r"^[0-9a-f]{64}$")
+        self.assertNotEqual(restored["rating_version"], positive["rating_version"])
+        self.assertNotEqual(restored["rating_version"], dismissed["rating_version"])
+        self.assertEqual(self.request("POST", route, data)[0], 409)
+        self.assertEqual(self.request("POST", route, dict(data,
+                         expected_rating_version=restored["rating_version"]), user="b")[0], 404)
+        self.assertEqual(item("b"), other)
+        self.assertEqual(self.request("POST", route, dict(data,
+                         expected_rating_version=restored["rating_version"]))[0], 200)
+        self.assertEqual(self.request("DELETE", "/profile")[0], 200)
+        with reopened.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM rating_versions WHERE user='a'").fetchone()[0], 0)
 
     def test_candidate_source_freshness_http_contract(self):
         start = 1700000000

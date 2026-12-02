@@ -76,8 +76,10 @@ class ShortlistFeedbackTests(unittest.TestCase):
 
     def run_case(self, choices, *, response=None, items=None):
         if items is None:
-            items = [dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64),
-                     dict(rec("receipt_only", 1700000001), recommendation_id="b" * 64)]
+            items = [dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64,
+                          rating_version=None),
+                     dict(rec("receipt_only", 1700000001), recommendation_id="b" * 64,
+                          rating_version="c" * 64)]
         api = self.API(items, response)
         out = []
         answers = iter(choices)
@@ -87,11 +89,12 @@ class ShortlistFeedbackTests(unittest.TestCase):
     def test_rating_bound_to_selected_snapshot(self):
         calls, out = self.run_case(["2", "0", "3", "y"])
         self.assertEqual(calls, [("GET", "/recommendations"), ("POST", "/feedback/current-rating",
-                         {"recommendation_id": "b" * 64, "rating": 0, "reason": "wrong_skills"})])
+                         {"recommendation_id": "b" * 64, "rating": 0, "reason": "wrong_skills",
+                          "expected_rating_version": "c" * 64})])
         self.assertIn("Rating saved.", out)
         calls, _ = self.run_case(["1", "1", "y"])
         self.assertEqual(calls[-1], ("POST", "/feedback/current-rating",
-                                    {"recommendation_id": "a" * 64, "rating": 1}))
+                                    {"recommendation_id": "a" * 64, "rating": 1, "expected_rating_version": None}))
         calls, _ = self.run_case(["1", "0", "", "y"])
         self.assertNotIn("reason", calls[-1][2])
 
@@ -121,8 +124,11 @@ class ShortlistFeedbackTests(unittest.TestCase):
         self.assertNotIn('Rating saved.', out)
 
     def test_invalid_identity_fails_before_render_or_prompt(self):
-        good = dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64)
-        for bad in (rec("receipt_only", 1700000000), dict(good, recommendation_id="bad"), good):
+        good = dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64,
+                    rating_version=None)
+        missing = dict(rec("receipt_only", 1700000001), recommendation_id="b" * 64)
+        for bad in (rec("receipt_only", 1700000000), dict(good, recommendation_id="bad"), good,
+                    missing, dict(missing, rating_version="bad"), dict(missing, rating_version=True)):
             api = self.API([good, bad])
             out = []
             with self.assertRaises(ValueError):

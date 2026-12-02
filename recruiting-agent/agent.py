@@ -429,10 +429,14 @@ class Store:
     def feedback(self, user, data, *, conditional_date=False, current_rating=False):
         if not isinstance(data, dict):
             raise ValueError("Expected feedback object")
-        if current_rating and (set(data) not in ({"recommendation_id", "rating"},
-                                                {"recommendation_id", "rating", "reason"})
-                               or type(data["rating"]) is not int):
-            raise ValueError("Expected current rating only")
+        if current_rating:
+            required = {"recommendation_id", "rating", "expected_rating_version"}
+            if set(data) not in (required, required | {"reason"}) or type(data["rating"]) is not int:
+                raise ValueError("Expected current rating and version")
+            expected_rating = data["expected_rating_version"]
+            if expected_rating is not None and (not isinstance(expected_rating, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", expected_rating)):
+                raise ValueError("Invalid rating version")
         if conditional_date:
             if set(data) != {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}:
                 raise ValueError("Expected explicit date and prior date")
@@ -480,6 +484,11 @@ class Store:
                 snapshot = json.loads(rec["snapshot"])["job"]
                 if (current is None or json.loads(current["payload"]) != snapshot or
                         self.dismissed_jobs(db, user).get(rec["job"]) == snapshot):
+                    raise CurrentRatingConflict()
+                version = db.execute(
+                    "SELECT token FROM rating_versions WHERE user=? AND job=? AND rev=?",
+                    (user, rec["job"], rec["rev"])).fetchone()
+                if (version["token"] if version else None) != expected_rating:
                     raise CurrentRatingConflict()
             if conditional_date:
                 current = db.execute(
@@ -559,6 +568,10 @@ class Store:
                 raise CurrentRatingConflict()
             db.execute("DELETE FROM ratings WHERE user=? AND job=? AND rev=?",
                        (user, rec["job"], rec["rev"]))
+            # Retain a fresh opaque revision for the absent rating. Otherwise
+            # a pre-rating callback could become valid again after undo (ABA).
+            db.execute("INSERT INTO rating_versions VALUES(?,?,?,?)",
+                       (user, rec["job"], rec["rev"], secrets.token_hex(32)))
             self.invalidate_learned_model(db, user, rec["rev"])
         return {"retracted": True}
 
@@ -669,9 +682,10 @@ class Store:
     def recommendations(self, user):
         with self.db(readonly=True) as db:
             rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
-                              "o.observed_at AS source_observed_at FROM shortlist s "
+                              "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
                               "JOIN recommendations r ON r.id=s.rec "
                               "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
+                              "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
                               "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
                               "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
                               (user, user, time.time()-FRESH_SECONDS))
@@ -703,6 +717,7 @@ class Store:
                              "independently_verified": False}
                 results.append({"recommendation_id": r["id"], "score": final,
                                 "model_version": r["version"], **snapshot,
+                                "rating_version": r["rating_version"],
                                 "match_explanation": explanation, "source_freshness": freshness})
             return results
 
