@@ -41,6 +41,70 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(self.s.recommendations("alice"), [])
         self.assertEqual(len(self.s.recommendations("bob")), 1)
 
+    def test_deleted_profile_recreation_rejects_old_recommendation_callbacks(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]["recommendation_id"]
+        other = self.s.recommendations("bob")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 1, "outcome": "interview"})
+        self.s.save_profile("alice", self.p)
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        reopened.refresh()
+        self.assertEqual(reopened.recommendations("alice")[0]["recommendation_id"], old)
+        reopened.delete_profile("alice")
+        with reopened.db() as db:
+            tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                if any(r["name"] == "user" for r in db.execute("PRAGMA table_info(" + table + ")")):
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table + " WHERE user=?",
+                                                ("alice",)).fetchone()[0], 0, table)
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        reopened.save_profile("alice", self.p)
+        reopened.refresh()
+        new = reopened.recommendations("alice")[0]["recommendation_id"]
+        self.assertNotEqual(new, old)
+        for data in ({"rating": 0}, {"outcome": "offer"}):
+            with self.assertRaises(LookupError):
+                reopened.feedback("alice", dict(data, recommendation_id=old))
+        self.assertEqual(reopened.status("alice")["outcomes"], {})
+        self.assertEqual(reopened.recommendations("bob")[0]["recommendation_id"], other)
+        reopened.feedback("alice", {"recommendation_id": new, "outcome": "applied"})
+        self.assertEqual(reopened.status("alice")["outcomes"], {"applied": 1})
+
+    def test_legacy_profile_keeps_ids_until_deletion_and_backfills_rating_tokens(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        # Emulate the pre-generation schema before recommendations were created.
+        with self.s.db() as db:
+            db.execute("DELETE FROM profile_generations")
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 0})
+        with self.s.db() as db:
+            for trigger in ("rating_version_insert", "rating_version_update", "rating_version_delete"):
+                db.execute("DROP TRIGGER " + trigger)
+            db.execute("DROP TABLE rating_versions")
+            db.execute("DROP TABLE profile_generations")
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        reopened.save_profile("alice", self.p)
+        rating = reopened.dismissed_ratings("alice")["dismissed"][0]
+        self.assertEqual(rating["recommendation_id"], old)
+        self.assertRegex(rating["rating_version"], r"^[0-9a-f]{64}$")
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        self.assertEqual(reopened.dismissed_ratings("alice")["dismissed"][0], rating)
+        reopened.retract_rating("alice", {"recommendation_id": old,
+                                         "rating_version": rating["rating_version"]})
+        reopened.refresh()
+        self.assertEqual(reopened.recommendations("alice")[0]["recommendation_id"], old)
+        reopened.delete_profile("alice")
+        reopened.save_profile("alice", self.p)
+        reopened.refresh()
+        self.assertNotEqual(reopened.recommendations("alice")[0]["recommendation_id"], old)
+        with self.assertRaises(LookupError):
+            reopened.feedback("alice", {"recommendation_id": old, "outcome": "offer"})
+
     def test_delayed_outcomes_survive_snapshot_expiry_without_retaining_snapshot(self):
         day = 86400
         start = 1700000000

@@ -229,6 +229,8 @@ def learn(rows, incumbent):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profiles(user TEXT PRIMARY KEY, payload TEXT NOT NULL, rev TEXT NOT NULL);
+-- Legacy profiles intentionally have no generation until deleted and recreated.
+CREATE TABLE IF NOT EXISTS profile_generations(user TEXT PRIMARY KEY, token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS job_source_revisions(id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS job_source_observations(id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL);
@@ -396,6 +398,9 @@ class Store:
             # Check inside the same transaction as refresh and profile changes.
             if current and current["payload"] == payload and current["rev"] == rev:
                 return p
+            if current is None:
+                db.execute("INSERT INTO profile_generations VALUES(?,?)",
+                           (user, secrets.token_hex(32)))
             db.execute("INSERT INTO profiles VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET "
                        "payload=excluded.payload,rev=excluded.rev", (user, payload, rev))
             db.execute("DELETE FROM shortlist WHERE user=?", (user,))
@@ -409,10 +414,10 @@ class Store:
         with self.db() as db:
             db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
             db.execute("DELETE FROM outcome_attribution WHERE user=?", (user,))
-            for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
+            for table in ("shortlist", "ratings", "rating_versions", "outcomes", "recommendations", "models",
                           "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
                           "satisfaction_prompts", "satisfaction_prompt_requests", "satisfaction_interactions",
-                          "satisfaction_receipts", "profiles"):
+                          "satisfaction_receipts", "profile_generations", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
     def feedback(self, user, data, *, conditional_date=False, current_rating=False):
@@ -601,6 +606,8 @@ class Store:
                         db.execute("INSERT INTO model_history VALUES(?,?,?,?,?,?)",
                                    (user, rev, version, dump(weights), dump(report), now))
                 version = digest(weights)
+                generation = db.execute("SELECT token FROM profile_generations WHERE user=?",
+                                        (user,)).fetchone()
                 ranked = []
                 dismissed = self.dismissed_jobs(db, user)
                 for j in jobs:
@@ -620,6 +627,8 @@ class Store:
                                           "Could we discuss the role and requirements?"),
                                 "draft_requires_review": True}
                     identity = [user, rev, j, version]
+                    if generation is not None:
+                        identity.extend(("profile-generation-v1", generation["token"]))
                     # Only changed evidence needs a new ID on upgrade. Preserve
                     # previous snapshots and their ratings; never overwrite a
                     # skill-only explanation with newly recognized role evidence.
