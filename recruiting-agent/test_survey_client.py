@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 from agent import Store, handler
 from survey_client import CandidateAPI, SurveySession, run_interaction
 from history_client import run_history, page, event_timestamp, safe_text
+from shortlist_client import run_shortlist
 
 
 class SurveyClientTests(unittest.TestCase):
@@ -556,3 +557,29 @@ class SurveyClientTests(unittest.TestCase):
             self.a.api.request("GET", "/admin/satisfaction")
         with self.assertRaises(ValueError):
             CandidateAPI(self.origin, "abc\ninjected")
+
+    def test_shortlist_client_reads_actual_candidate_http_contract(self):
+        import time
+        observed = int(time.time()) - 60
+        self.store.save_profile("b", {"roles": ["unrelated role"]})
+        explicit = {"id": "observed", "title": "Product Manager", "company": "Synthetic",
+                    "url": "https://example.org/observed", "source_observed_at": observed}
+        legacy = {"id": "legacy", "title": "Product Manager", "company": "Synthetic",
+                  "url": "https://example.org/legacy"}
+        self.store.ingest("demo", [explicit, legacy])
+        self.store.refresh()
+        out = []
+        run_shortlist(self.a.api, "en", out.append)
+        self.assertTrue(any(line.startswith("Source-reported observation: ") for line in out))
+        self.assertTrue(any(line.startswith("Receipt only: ") for line in out))
+        self.assertIn("Source link: https://example.org/observed", out)
+        self.assertIn("Source link: https://example.org/legacy", out)
+        other = []
+        run_shortlist(self.b.api, "en", other.append)
+        self.assertIn("No current recommendations.", other)
+        self.assertFalse(any("Source link:" in line for line in other))
+        self.store.ingest("demo", [dict(explicit, active=False)])
+        out = []
+        run_shortlist(self.a.api, "en", out.append)
+        self.assertNotIn("Source link: https://example.org/observed", out)
+        self.assertIn("Source link: https://example.org/legacy", out)
