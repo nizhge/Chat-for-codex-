@@ -94,6 +94,39 @@ def skill_detail_labels(rec, lang):
     return labels
 
 
+def work_labels(job, lang):
+    """Describe source metadata; never infer eligibility from a location label."""
+    ru = lang == "ru"
+    mode = job.get("mode", "any")
+    modes = {"remote": ("удалённо", "remote"), "hybrid": ("гибрид", "hybrid"),
+             "onsite": ("на месте", "onsite"), "any": ("не указан", "not specified")}
+    if not isinstance(mode, str) or mode not in modes:
+        raise ValueError("Invalid work mode")
+    location = job.get("location", "unknown")
+    if not isinstance(location, str) or not location.strip() or len(location) > 600:
+        raise ValueError("Invalid source location")
+    lines = [("Формат по данным источника: " if ru else "Source work mode: ") +
+             modes[mode][0 if ru else 1]]
+    if location != "unknown":
+        lines.append(("Локация по данным источника: " if ru else "Source location label: ") +
+                     safe_text(location))
+    if "remote_locations" in job:
+        allowed = job["remote_locations"]
+        if (mode != "remote" or not isinstance(allowed, list) or not 1 <= len(allowed) <= 50 or
+                any(not isinstance(s, str) or not s.strip() or len(s) > 300 for s in allowed) or
+                len(set(allowed)) != len(allowed)):
+            raise ValueError("Invalid remote location evidence")
+        detail = ", ".join(safe_text(s) for s in allowed[:5])
+        if len(allowed) > 5:
+            detail += f" (+{len(allowed)-5})"
+        lines.append(("Удалённая работа: разрешённые локации по данным источника: " if ru else
+                      "Remote locations listed by source: ") + detail)
+    elif mode == "remote":
+        lines.append("Географические ограничения удалённой работы неизвестны." if ru else
+                     "Remote geographic restrictions unknown; not worldwide eligibility.")
+    return lines
+
+
 def display_url(value):
     # Never rewrite or open a source URL; omit malformed or unsafe terminal text.
     if (not isinstance(value, str) or not 0 < len(value) <= 2000 or
@@ -191,6 +224,7 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
                 raise ValueError("Missing or invalid rating version")
         job = rec["job"]
         lines.append(f"{i}. {safe_text(job.get('title'))} / {safe_text(job.get('company'))}")
+        lines.extend(work_labels(job, lang))
         lines.append(freshness_label(rec, lang))
         lines.extend(match_labels(rec, lang))
         lines.extend(skill_detail_labels(rec, lang))

@@ -149,6 +149,54 @@ class ShortlistRenderTests(unittest.TestCase):
                 self.assertEqual(out, [])
                 self.assertEqual(api.calls, [("GET", "/recommendations")])
 
+    def test_work_metadata_distinguishes_source_location_and_remote_restrictions(self):
+        restricted = rec("receipt_only", 1700000000)
+        restricted["job"].update(mode="remote", location="berlin",
+                                 remote_locations=["germany", "france", "a", "b", "c", "d"])
+        unknown = rec("receipt_only", 1700000000)
+        unknown["job"].update(mode="remote", location="london\x1b")
+        hybrid = rec("receipt_only", 1700000000)
+        hybrid["job"].update(mode="hybrid", location="paris")
+        legacy = rec("receipt_only", 1700000000)
+        api = FakeAPI([restricted, unknown, hybrid, legacy])
+        out = []
+        run_shortlist(api, "en", out.append)
+        self.assertIn("Source work mode: remote", out)
+        self.assertIn("Source location label: berlin", out)
+        self.assertIn("Remote locations listed by source: germany, france, a, b, c (+1)", out)
+        self.assertIn("Source location label: london ", out)
+        self.assertEqual(out.count("Remote geographic restrictions unknown; not worldwide eligibility."), 1)
+        self.assertIn("Source work mode: hybrid", out)
+        self.assertIn("Source location label: paris", out)
+        self.assertIn("Source work mode: not specified", out)
+        self.assertEqual(api.calls, [("GET", "/recommendations")])
+        self.assertTrue(all("\x1b" not in line for line in out))
+        out.clear()
+        run_shortlist(api, "ru", out.append)
+        self.assertIn("Формат по данным источника: удалённо", out)
+        self.assertIn("Географические ограничения удалённой работы неизвестны.", out)
+        self.assertIn("Удалённая работа: разрешённые локации по данным источника: germany, france, a, b, c (+1)", out)
+
+    def test_bad_work_metadata_does_not_render_or_prompt(self):
+        good = dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64,
+                    rating_version=None)
+        for fields in ({"mode": {}}, {"location": None},
+                       {"mode": "hybrid", "remote_locations": ["de"]},
+                       {"mode": "remote", "remote_locations": []},
+                       {"mode": "remote", "remote_locations": ["de", "de"]},
+                       {"mode": "remote", "remote_locations": [{}]},
+                       {"mode": "remote", "remote_locations": None}):
+            with self.subTest(fields=fields):
+                item = dict(good, recommendation_id="b" * 64,
+                            job=dict(good["job"], **fields))
+                out = []
+                api = FakeAPI([good, item])
+                with self.assertRaises(ValueError):
+                    run_shortlist(api, "en", out.append, feedback=True,
+                                  ask=lambda _: self.fail("Must not prompt"))
+                self.assertEqual(out, [])
+                self.assertEqual(api.calls, [("GET", "/recommendations")])
+
     def test_source_links_are_not_rewritten(self):
         for value in ("javascript:alert(1)", "https://user@example.org/job", "https://example.org/\njob",
                       "https://example.org/\u202ejob", "https://[bad", "http://example.org/job"):
