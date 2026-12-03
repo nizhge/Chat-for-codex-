@@ -4,6 +4,7 @@ import hmac
 import json
 import os
 import re
+import secrets
 import sqlite3
 import threading
 import time
@@ -11,15 +12,49 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from statistics import median
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
 MAX_BODY = 1_048_576
 MAX_JOBS = 2000
 FRESH_SECONDS = 14 * 86400
+SNAPSHOT_RETENTION_SECONDS = 90 * 86400
+OUTCOME_ATTRIBUTION_SECONDS = 365 * 86400
+APPLICATION_OBSERVATION_SECONDS = 30 * 86400
 OUTCOMES = {"applied", "reply", "interview", "offer", "rejected", "withdrawn"}
 REASONS = {"wrong_role", "wrong_location", "wrong_skills", "closed", "other"}
 MODES = {"any", "remote", "hybrid", "onsite"}
+SATISFACTION_AREAS = ("overall", "matching", "usability", "application_drafts", "reliability")
+SATISFACTION_MIN_RESPONDENTS = 10
+SATISFACTION_TARGET = 0.80
+# Fixed codes only. No arbitrary user text or instructions enter the engineering queue.
+SATISFACTION_REASONS = {
+    "overall": ("not_enough_value", "missing_feature", "difficult_to_use", "other"),
+    "matching": ("wrong_role", "wrong_location", "wrong_skills", "outdated_vacancies", "other"),
+    "usability": ("confusing_navigation", "too_many_steps", "unclear_next_step", "other"),
+    "application_drafts": ("generic_text", "inaccurate_content", "difficult_to_edit", "other"),
+    "reliability": ("slow_response", "error", "lost_progress", "other"),
+}
+PROMPT_COOLDOWN = 7 * 86400
+PROMPT_RECOVERY_SECONDS = 600
+PROMPT_CONTEXTS = {"recommendations_viewed": "matching", "product_used": "overall",
+                   "draft_reviewed": "application_drafts"}
+PROMPT_QUESTIONS = {"matching": "How relevant were these recommendations?",
+                    "overall": "How satisfied are you with the product?",
+                    "application_drafts": "How useful was the application draft?"}
+# Fixed hypotheses, not user-authored text or proven root causes.
+IMPROVEMENT_HYPOTHESES = {
+    "matching": ("Investigate recommendation relevance",
+                 "Reproduce a specific mismatch with synthetic candidate/job fixtures; compare ranking and hard filters before and after."),
+    "usability": ("Investigate candidate workflow friction",
+                  "Identify a concrete blocked or confusing interaction; demonstrate the fix with a client or HTTP regression test."),
+    "application_drafts": ("Investigate usefulness of application drafts",
+                           "Reproduce a specific draft deficiency; test that the draft is grounded in declared skills and remains editable."),
+    "reliability": ("Investigate service reliability",
+                    "Reproduce a specific failure; test recovery, persistence and isolation without exposing candidate data."),
+    "overall": ("Investigate overall candidate satisfaction",
+                "Identify a concrete, independently reproducible product defect or gap before changing code; add a regression test."),
+}
 ID = re.compile(r"^[a-zA-Z0-9_.-]{1,100}$")
 
 
@@ -86,21 +121,69 @@ def job(raw, source):
     mode = raw.get("mode", "any")
     if mode not in MODES:
         raise ValueError("Invalid job mode")
-    return {"id": source + ":" + identifier(raw.get("id")),
-            "source": source, "title": clean(raw.get("title")),
-            "company": clean(raw.get("company")), "url": https_url(raw.get("url")),
-            "skills": terms(raw.get("skills", [])), "mode": mode,
-            "location": clean(raw.get("location", "unknown")).casefold(),
-            "active": flag(raw.get("active", True))}
+    result = {"id": source + ":" + identifier(raw.get("id")),
+              "source": source, "title": clean(raw.get("title")),
+              "company": clean(raw.get("company")), "url": https_url(raw.get("url")),
+              "skills": terms(raw.get("skills", [])), "mode": mode,
+              "location": clean(raw.get("location", "unknown")).casefold(),
+              "active": flag(raw.get("active", True))}
+    # Only explicit source metadata restricts remote geography. Display location
+    # alone may be the company's headquarters, not a work-location rule.
+    if "remote_locations" in raw:
+        allowed = terms(raw["remote_locations"])
+        if mode != "remote" or not allowed:
+            raise ValueError("remote_locations requires remote mode and a nonempty list")
+        result["remote_locations"] = allowed
+    return result
+
+
+def role_phrase_text(value):
+    # Only word-internal hyphen variants are equivalent to a space.
+    # Keep slash, plus, dot and other meaningful punctuation intact.
+    return re.sub(r"(?<=\w)\s*[-\u2010\u2011]\s*(?=\w)", " ", value)
+
+
+# Explicit role phrases only: no bare or ambiguous acronym expansion (PM, BA, BI).
+# Keep the candidate's declared phrase as the feature and explanation.
+ROLE_ALIAS_GROUPS = (
+    ("machine learning engineer", "ml engineer"),
+    ("quality assurance engineer", "qa engineer"),
+    ("business intelligence analyst", "bi analyst"),
+)
+ROLE_ALIASES = {role: tuple(other for other in group if other != role)
+                for group in ROLE_ALIAS_GROUPS for role in group}
+
+
+def matched_roles(p, j, *, normalize=True, aliases=True):
+    title = j["title"].casefold()
+    normalized_title = role_phrase_text(title) if normalize else title
+
+    def contains(phrase, text):
+        return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
+
+    def matches(role):
+        if contains(role, title):
+            return True
+        if not normalize:
+            return False
+        phrase = role_phrase_text(role)
+        return contains(phrase, normalized_title) or (aliases and any(
+            contains(other, normalized_title) for other in ROLE_ALIASES.get(phrase, ())))
+
+    return [r for r in p["roles"] if matches(r)]
 
 
 def features(p, j):
     if p["mode"] != "any" and j["mode"] != p["mode"]:
         return None
-    if p["locations"] and j["location"] not in p["locations"] and j["mode"] != "remote":
-        return None
-    title = j["title"].casefold()
-    roles = [r for r in p["roles"] if re.search(r"(?<!\w)" + re.escape(r) + r"(?!\w)", title)]
+    if p["locations"]:
+        if j["mode"] == "remote":
+            allowed = j.get("remote_locations")
+            if allowed is not None and not set(p["locations"]).intersection(allowed):
+                return None
+        elif j["location"] not in p["locations"]:
+            return None
+    roles = matched_roles(p, j)
     matched = sorted(set(p["skills"]) & set(j["skills"]))
     f = ["role:" + r for r in roles] + ["skill:" + s for s in matched]
     if not roles and not matched:
@@ -146,20 +229,67 @@ def learn(rows, incumbent):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profiles(user TEXT PRIMARY KEY, payload TEXT NOT NULL, rev TEXT NOT NULL);
+-- Legacy profiles intentionally have no generation until deleted and recreated.
+CREATE TABLE IF NOT EXISTS profile_generations(user TEXT PRIMARY KEY, token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS job_source_revisions(id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS job_source_observations(id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS models(user TEXT PRIMARY KEY, rev TEXT NOT NULL, weights TEXT NOT NULL,
   version TEXT NOT NULL, evidence TEXT NOT NULL, report TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS recommendations(id TEXT PRIMARY KEY, user TEXT NOT NULL, job TEXT NOT NULL,
   rev TEXT NOT NULL, features TEXT NOT NULL, base REAL NOT NULL, score REAL NOT NULL,
   version TEXT NOT NULL, snapshot TEXT NOT NULL, created REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS rec_user ON recommendations(user);
+CREATE TABLE IF NOT EXISTS outcome_attribution(
+  id TEXT PRIMARY KEY, user TEXT NOT NULL, job TEXT NOT NULL, selected REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS outcome_attribution_user ON outcome_attribution(user);
+CREATE INDEX IF NOT EXISTS outcome_attribution_selected ON outcome_attribution(selected);
 CREATE TABLE IF NOT EXISTS shortlist(user TEXT NOT NULL, position INTEGER NOT NULL, rec TEXT NOT NULL,
   PRIMARY KEY(user,position));
 CREATE TABLE IF NOT EXISTS ratings(user TEXT NOT NULL, job TEXT NOT NULL, rev TEXT NOT NULL,
   rec TEXT NOT NULL, rating INTEGER NOT NULL CHECK(rating IN (0,1)), reason TEXT, created REAL NOT NULL,
   PRIMARY KEY(user,job,rev));
+-- A separate revision token prevents an old undo from deleting a later rating.
+CREATE TABLE IF NOT EXISTS rating_versions(user TEXT NOT NULL, job TEXT NOT NULL, rev TEXT NOT NULL,
+  token TEXT NOT NULL, PRIMARY KEY(user,job,rev));
+CREATE TRIGGER IF NOT EXISTS rating_version_insert AFTER INSERT ON ratings BEGIN
+  INSERT INTO rating_versions VALUES(NEW.user,NEW.job,NEW.rev,lower(hex(randomblob(32))))
+  ON CONFLICT(user,job,rev) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS rating_version_update AFTER UPDATE ON ratings BEGIN
+  INSERT INTO rating_versions VALUES(NEW.user,NEW.job,NEW.rev,lower(hex(randomblob(32))))
+  ON CONFLICT(user,job,rev) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS rating_version_delete AFTER DELETE ON ratings BEGIN
+  DELETE FROM rating_versions WHERE user=OLD.user AND job=OLD.job AND rev=OLD.rev;
+END;
+INSERT OR IGNORE INTO rating_versions SELECT user,job,rev,lower(hex(randomblob(32))) FROM ratings;
 CREATE TABLE IF NOT EXISTS outcomes(user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL,
   created REAL NOT NULL, PRIMARY KEY(user,job,stage));
+CREATE TABLE IF NOT EXISTS satisfaction(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
+  rating INTEGER NOT NULL CHECK(rating BETWEEN 1 AND 5), created REAL NOT NULL,
+  PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_reasons(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL, reason TEXT NOT NULL,
+  PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_preferences(
+  user TEXT PRIMARY KEY, enabled INTEGER NOT NULL CHECK(enabled IN (0,1)));
+CREATE TABLE IF NOT EXISTS satisfaction_prompts(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL, issued REAL NOT NULL,
+  PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_prompt_requests(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL, request_id TEXT NOT NULL,
+  PRIMARY KEY(user,release,area), UNIQUE(user,release,request_id));
+CREATE TABLE IF NOT EXISTS satisfaction_interactions(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
+  token TEXT NOT NULL, phase TEXT NOT NULL CHECK(phase IN ('rating','reason')),
+  PRIMARY KEY(user,release,area));
+CREATE TABLE IF NOT EXISTS satisfaction_receipts(
+  user TEXT NOT NULL, release TEXT NOT NULL, area TEXT NOT NULL,
+  phase TEXT NOT NULL CHECK(phase IN ('rating','reason')),
+  token_hash TEXT NOT NULL, next_hash TEXT, created REAL NOT NULL,
+  PRIMARY KEY(user,release,area,phase));
 CREATE TABLE IF NOT EXISTS state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, version TEXT NOT NULL,
   weights TEXT NOT NULL, report TEXT NOT NULL, created REAL NOT NULL);
@@ -169,20 +299,39 @@ CREATE TABLE IF NOT EXISTS outcome_event_times(
 """
 
 
+class StaleInteraction(Exception):
+    """An optional survey callback no longer refers to the active interaction."""
+
+
+class OutcomeDateConflict(Exception):
+    """The candidate's previously displayed outcome date is no longer current."""
+
+
+class CurrentRatingConflict(Exception):
+    """The displayed recommendation is no longer eligible for current feedback."""
+
+
 class Store:
-    def __init__(self, path):
+    def __init__(self, path, release="development"):
         self.path = str(path)
+        self.release = identifier(release)
         Path(path).parent.mkdir(parents=True, exist_ok=True)
         with self.db() as db:
-            db.executescript(SCHEMA)
+            # executescript implicitly commits the transaction opened by db().
+            # Start a new transaction inside the script so DDL and backfill
+            # either commit together or roll back together on startup failure.
+            db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
 
     @contextmanager
-    def db(self):
+    def db(self, *, readonly=False):
         db = sqlite3.connect(self.path, timeout=20)
         db.row_factory = sqlite3.Row
         try:
             db.execute("PRAGMA busy_timeout=20000")
-            db.execute("BEGIN IMMEDIATE")
+            # Read-only routes need a consistent snapshot, not a reserved write lock.
+            if readonly:
+                db.execute("PRAGMA query_only=ON")
+            db.execute("BEGIN" if readonly else "BEGIN IMMEDIATE")
             yield db
             db.commit()
         except BaseException:
@@ -192,18 +341,58 @@ class Store:
             db.close()
 
     def ingest(self, source, items):
+        # Preserve the integer return contract for manual ingestion and callers.
+        return self.ingest_report(source, items)["ingested"]
+
+    def ingest_report(self, source, items):
+        """Return counts only after the entire validated batch commits."""
         source = identifier(source)
         if not isinstance(items, list) or len(items) > MAX_JOBS:
             raise ValueError("Expected bounded jobs array")
-        jobs = [job(item, source) for item in items]
-        if len({j["id"] for j in jobs}) != len(jobs):
-            raise ValueError("Duplicate source job ID")
         now = time.time()
+        jobs = []
+        for item in items:
+            j = job(item, source)
+            version = item.get("source_revision")
+            if "source_revision" in item and (type(version) is not int or not 1 <= version <= 2**63-1):
+                raise ValueError("source_revision must be a positive signed 64-bit integer")
+            observed = item.get("source_observed_at")
+            if "source_observed_at" in item and (type(observed) is not int or not 1 <= observed <= now):
+                raise ValueError("source_observed_at must be positive Unix seconds no later than receipt")
+            jobs.append((j, version, observed))
+        if len({j["id"] for j, _, _ in jobs}) != len(jobs):
+            raise ValueError("Duplicate source job ID")
+        accepted = 0
+        unchanged = 0
         with self.db() as db:
-            db.executemany("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
-                           "payload=excluded.payload,seen=excluded.seen",
-                           [(j["id"], dump(j), now) for j in jobs])
-        return len(jobs)
+            for j, version, observed in jobs:
+                key, payload = j["id"], dump(j)
+                current = db.execute("SELECT revision FROM job_source_revisions WHERE id=?", (key,)).fetchone()
+                if current:
+                    if version is None:
+                        raise ValueError("source_revision required for previously versioned job")
+                    if version < current["revision"]:
+                        continue
+                prior_observation = db.execute("SELECT observed_at FROM job_source_observations WHERE id=?", (key,)).fetchone()
+                if prior_observation and (observed is None or observed < prior_observation["observed_at"]):
+                    raise ValueError("source_observed_at required and must not decrease for timestamped job")
+                old = db.execute("SELECT payload FROM jobs WHERE id=?", (key,)).fetchone()
+                same_payload = old is not None and old["payload"] == payload
+                if current and version == current["revision"] and not same_payload:
+                    raise ValueError("Conflicting payload for source_revision")
+                unchanged += int(same_payload)
+                db.execute("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                           "payload=excluded.payload,seen=max(jobs.seen,excluded.seen)", (key, payload, now))
+                if version is not None:
+                    db.execute("INSERT INTO job_source_revisions VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
+                               "revision=excluded.revision", (key, version))
+                if observed is not None:
+                    db.execute("INSERT INTO job_source_observations VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
+                               "observed_at=excluded.observed_at", (key, observed))
+                accepted += 1
+        return {"received": len(jobs), "ingested": accepted,
+                "ignored_stale": len(jobs) - accepted, "unchanged": unchanged,
+                "new_or_changed": accepted - unchanged}
 
     def save_profile(self, user, raw):
         p = profile(raw)
@@ -215,22 +404,46 @@ class Store:
             # Check inside the same transaction as refresh and profile changes.
             if current and current["payload"] == payload and current["rev"] == rev:
                 return p
+            if current is None:
+                db.execute("INSERT INTO profile_generations VALUES(?,?)",
+                           (user, secrets.token_hex(32)))
             db.execute("INSERT INTO profiles VALUES(?,?,?) ON CONFLICT(user) DO UPDATE SET "
                        "payload=excluded.payload,rev=excluded.rev", (user, payload, rev))
             db.execute("DELETE FROM shortlist WHERE user=?", (user,))
             db.execute("DELETE FROM models WHERE user=? AND rev<>?", (user, rev))
+            if p["paused"]:
+                db.execute("DELETE FROM satisfaction_interactions WHERE user=?", (user,))
+                db.execute("DELETE FROM satisfaction_receipts WHERE user=?", (user,))
         return p
 
     def delete_profile(self, user):
         with self.db() as db:
             db.execute("DELETE FROM outcome_event_times WHERE user=?", (user,))
-            for table in ("shortlist", "ratings", "outcomes", "recommendations", "models",
-                          "model_history", "profiles"):
+            db.execute("DELETE FROM outcome_attribution WHERE user=?", (user,))
+            for table in ("shortlist", "ratings", "rating_versions", "outcomes", "recommendations", "models",
+                          "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
+                          "satisfaction_prompts", "satisfaction_prompt_requests", "satisfaction_interactions",
+                          "satisfaction_receipts", "profile_generations", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
-    def feedback(self, user, data):
+    def feedback(self, user, data, *, conditional_date=False, current_rating=False):
         if not isinstance(data, dict):
             raise ValueError("Expected feedback object")
+        if current_rating:
+            required = {"recommendation_id", "rating", "expected_rating_version"}
+            if set(data) not in (required, required | {"reason"}) or type(data["rating"]) is not int:
+                raise ValueError("Expected current rating and version")
+            expected_rating = data["expected_rating_version"]
+            if expected_rating is not None and (not isinstance(expected_rating, str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", expected_rating)):
+                raise ValueError("Invalid rating version")
+        if conditional_date:
+            if set(data) != {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}:
+                raise ValueError("Expected explicit date and prior date")
+            expected = data["expected_outcome_at"]
+            if expected is not None and (type(expected) is not int
+                                         or not 0 < expected <= int(time.time())):
+                raise ValueError("Invalid prior date")
         rating, reason, outcome = data.get("rating"), data.get("reason"), data.get("outcome")
         if rating is not None and (type(rating) is not int or rating not in (0, 1)):
             raise ValueError("Rating must be 0 or 1")
@@ -250,16 +463,60 @@ class Store:
         with self.db() as db:
             rec = db.execute("SELECT * FROM recommendations WHERE user=? AND id=?",
                              (user, rec_id)).fetchone()
+            now = time.time()
+            if not rec and rating is None and outcome is not None:
+                # A compact attribution is sufficient for a delayed funnel event,
+                # but never for learning from an expired recommendation snapshot.
+                rec = db.execute(
+                    "SELECT job FROM outcome_attribution WHERE user=? AND id=? AND selected>=?",
+                    (user, rec_id, now - OUTCOME_ATTRIBUTION_SECONDS)).fetchone()
             if not rec:
                 raise LookupError("Recommendation not found")
-            now = time.time()
+            if current_rating:
+                # Use the same transaction and eligibility rules as the current shortlist.
+                current = db.execute(
+                    "SELECT j.payload FROM shortlist s JOIN jobs j ON j.id=? "
+                    "LEFT JOIN job_source_observations o ON o.id=j.id "
+                    "JOIN profiles p ON p.user=s.user AND p.rev=? "
+                    "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen)>=? "
+                    "AND json_extract(j.payload,'$.active')=1",
+                    (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS)).fetchone()
+                snapshot = json.loads(rec["snapshot"])["job"]
+                if (current is None or json.loads(current["payload"]) != snapshot or
+                        self.dismissed_jobs(db, user).get(rec["job"]) == snapshot):
+                    raise CurrentRatingConflict()
+                version = db.execute(
+                    "SELECT token FROM rating_versions WHERE user=? AND job=? AND rev=?",
+                    (user, rec["job"], rec["rev"])).fetchone()
+                if (version["token"] if version else None) != expected_rating:
+                    raise CurrentRatingConflict()
+            if conditional_date:
+                current = db.execute(
+                    "SELECT e.event_at FROM outcomes o LEFT JOIN outcome_event_times e "
+                    "ON e.user=o.user AND e.job=o.job AND e.stage=o.stage "
+                    "WHERE o.user=? AND o.job=? AND o.stage=?",
+                    (user, rec["job"], outcome)).fetchone()
+                # The comparison and write share the BEGIN IMMEDIATE transaction.
+                # A missing stage is not equivalent to an existing undated stage.
+                if current is None or current["event_at"] != expected:
+                    raise OutcomeDateConflict()
             if rating is not None:
+                prior = db.execute(
+                    "SELECT f.rating,r.features,r.base FROM ratings f "
+                    "LEFT JOIN recommendations r ON r.id=f.rec AND r.user=f.user "
+                    "WHERE f.user=? AND f.job=? AND f.rev=?",
+                    (user, rec["job"], rec["rev"])).fetchone()
                 db.execute("INSERT INTO ratings VALUES(?,?,?,?,?,?,?) "
                            "ON CONFLICT(user,job,rev) DO UPDATE SET rec=excluded.rec,"
                            "rating=excluded.rating,reason=excluded.reason,created=excluded.created "
                            "WHERE ratings.rating<>excluded.rating OR ratings.reason IS NOT excluded.reason "
                            "OR ratings.rec<>excluded.rec",
                            (user, rec["job"], rec["rev"], rec_id, rating, reason, now))
+                # A corrected label or changed training features replace old evidence.
+                # An identical retry or reason-only edit does not change learning.
+                if prior is not None and (prior["rating"] != rating or
+                        prior["features"] != rec["features"] or prior["base"] != rec["base"]):
+                    self.invalidate_learned_model(db, user, rec["rev"])
             if outcome:
                 db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",
                            (user, rec["job"], outcome, now))
@@ -271,6 +528,61 @@ class Store:
                                "WHERE outcome_event_times.event_at<>excluded.event_at",
                                (user, rec["job"], outcome, event_at))
         return {"accepted": True}
+
+    def dismissed_ratings(self, user):
+        """List recent negative ratings for the current profile, not current vacancies."""
+        with self.db(readonly=True) as db:
+            rows = db.execute(
+                "SELECT f.rec,f.reason,v.token,r.snapshot FROM ratings f "
+                "JOIN profiles p ON p.user=f.user AND p.rev=f.rev "
+                "JOIN recommendations r ON r.id=f.rec AND r.user=f.user AND r.rev=f.rev "
+                "JOIN rating_versions v ON v.user=f.user AND v.job=f.job AND v.rev=f.rev "
+                "WHERE f.user=? AND f.rating=0 ORDER BY f.created DESC,f.rec LIMIT 30",
+                (user,)).fetchall()
+            result = []
+            for row in rows:
+                j = json.loads(row["snapshot"])["job"]
+                result.append({"recommendation_id": row["rec"], "rating_version": row["token"],
+                               "title": j["title"], "company": j["company"], "reason": row["reason"]})
+            return {"dismissed": result, "kind": "negative_ratings_not_current_vacancies"}
+
+    def retract_rating(self, user, data):
+        """Remove exactly the displayed negative rating, never fabricate a positive one."""
+        if (not isinstance(data, dict) or set(data) != {"recommendation_id", "rating_version"}
+                or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
+                       for v in data.values())):
+            raise ValueError("Invalid rating retraction")
+        with self.db() as db:
+            rec = db.execute("SELECT job,rev FROM recommendations WHERE id=? AND user=?",
+                             (data["recommendation_id"], user)).fetchone()
+            if rec is None:
+                raise LookupError("Recommendation not found")
+            row = db.execute(
+                "SELECT f.rec,f.rating,v.token FROM ratings f "
+                "JOIN profiles p ON p.user=f.user AND p.rev=f.rev "
+                "JOIN rating_versions v ON v.user=f.user AND v.job=f.job AND v.rev=f.rev "
+                "WHERE f.user=? AND f.job=? AND f.rev=?",
+                (user, rec["job"], rec["rev"])).fetchone()
+            if (row is None or row["rec"] != data["recommendation_id"] or row["rating"] != 0
+                    or not hmac.compare_digest(row["token"], data["rating_version"])):
+                raise CurrentRatingConflict()
+            db.execute("DELETE FROM ratings WHERE user=? AND job=? AND rev=?",
+                       (user, rec["job"], rec["rev"]))
+            # Retain a fresh opaque revision for the absent rating. Otherwise
+            # a pre-rating callback could become valid again after undo (ABA).
+            db.execute("INSERT INTO rating_versions VALUES(?,?,?,?)",
+                       (user, rec["job"], rec["rev"], secrets.token_hex(32)))
+            self.invalidate_learned_model(db, user, rec["rev"])
+        return {"retracted": True}
+
+    @staticmethod
+    def invalidate_learned_model(db, user, rev):
+        """Discard incumbent scores derived from replaced or withdrawn evidence."""
+        model = db.execute("SELECT weights FROM models WHERE user=? AND rev=?",
+                           (user, rev)).fetchone()
+        if model is not None and json.loads(model["weights"]):
+            db.execute("DELETE FROM models WHERE user=? AND rev=?", (user, rev))
+            db.execute("DELETE FROM shortlist WHERE user=?", (user,))
 
     @staticmethod
     def dismissed_jobs(db, user):
@@ -286,7 +598,8 @@ class Store:
         now = time.time()
         with self.db() as db:
             jobs = [json.loads(r["payload"]) for r in db.execute(
-                "SELECT payload FROM jobs WHERE seen>=?", (now - FRESH_SECONDS,))]
+                "SELECT j.payload FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
+                "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))]
             jobs = [j for j in jobs if j["active"]]
             for row in db.execute("SELECT * FROM profiles").fetchall():
                 user, rev, p = row["user"], row["rev"], json.loads(row["payload"])
@@ -312,6 +625,8 @@ class Store:
                         db.execute("INSERT INTO model_history VALUES(?,?,?,?,?,?)",
                                    (user, rev, version, dump(weights), dump(report), now))
                 version = digest(weights)
+                generation = db.execute("SELECT token FROM profile_generations WHERE user=?",
+                                        (user,)).fetchone()
                 ranked = []
                 dismissed = self.dismissed_jobs(db, user)
                 for j in jobs:
@@ -330,21 +645,48 @@ class Store:
                                           ", ".join(matched) + ". " if matched else "") +
                                           "Could we discuss the role and requirements?"),
                                 "draft_requires_review": True}
-                    rid = digest([user, rev, j, version])
+                    identity = [user, rev, j, version]
+                    if generation is not None:
+                        identity.extend(("profile-generation-v1", generation["token"]))
+                    # Only changed evidence needs a new ID on upgrade. Preserve
+                    # previous snapshots and their ratings; never overwrite a
+                    # skill-only explanation with newly recognized role evidence.
+                    hyphen_roles = matched_roles(p, j, aliases=False)
+                    if hyphen_roles != matched_roles(p, j, normalize=False):
+                        identity.append("role-hyphen-equivalence-v1")
+                    if [x[5:] for x in f if x.startswith("role:")] != hyphen_roles:
+                        identity.append("role-alias-equivalence-v1")
+                    rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
                     db.execute("INSERT INTO shortlist VALUES(?,?,?)", (user, pos, rid))
-            # Retain rated snapshots and current recommendations; expire older unused snapshots.
+                    db.execute("INSERT INTO outcome_attribution VALUES(?,?,?,?) "
+                               "ON CONFLICT(id) DO UPDATE SET selected=excluded.selected",
+                               (rid, user, jid, now))
+            # Before expiring full snapshots, preserve only the minimal outcome key.
+            # For pre-upgrade rows the creation time is the conservative fallback:
+            # do not invent a later selection or a candidate impression.
+            cutoff = now - SNAPSHOT_RETENTION_SECONDS
+            attribution_cutoff = now - OUTCOME_ATTRIBUTION_SECONDS
+            db.execute("INSERT OR IGNORE INTO outcome_attribution "
+                       "SELECT id,user,job,created FROM recommendations "
+                       "WHERE created<? AND created>=? AND id NOT IN "
+                       "(SELECT rec FROM ratings UNION SELECT rec FROM shortlist)",
+                       (cutoff, attribution_cutoff))
             db.execute("DELETE FROM recommendations WHERE created<? AND id NOT IN "
-                       "(SELECT rec FROM ratings UNION SELECT rec FROM shortlist)", (now - 90 * 86400,))
+                       "(SELECT rec FROM ratings UNION SELECT rec FROM shortlist)", (cutoff,))
+            db.execute("DELETE FROM outcome_attribution WHERE selected<?", (attribution_cutoff,))
             db.execute("INSERT INTO state VALUES('last_cycle',?) ON CONFLICT(key) DO UPDATE "
                        "SET value=excluded.value", (str(now),))
 
     def recommendations(self, user):
-        with self.db() as db:
-            rows = db.execute("SELECT r.*,j.payload AS current_job FROM shortlist s "
+        with self.db(readonly=True) as db:
+            rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
+                              "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
                               "JOIN recommendations r ON r.id=s.rec "
-                              "JOIN jobs j ON j.id=r.job WHERE s.user=? AND r.user=? AND j.seen>=? "
+                              "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
+                              "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
+                              "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
                               "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
                               (user, user, time.time()-FRESH_SECONDS))
             dismissed = self.dismissed_jobs(db, user)
@@ -356,26 +698,109 @@ class Store:
                 if (snapshot["job"] != json.loads(r["current_job"]) or
                         dismissed.get(r["job"]) == snapshot["job"]):
                     continue
-                results.append({"recommendation_id": r["id"], "score": round(r["score"], 4),
-                                "model_version": r["version"], **snapshot})
+                # Explain the evidence actually used for this stored recommendation.
+                # Do not recompute it against a newer profile or model.
+                matched_roles = [f[5:] for f in json.loads(r["features"]) if f.startswith("role:")]
+                listed = len(snapshot["job"]["skills"])
+                matched = len(snapshot["matched_skills"])
+                baseline = round(r["base"], 4)
+                final = round(r["score"], 4)
+                explanation = {"matched_role_phrases": matched_roles,
+                               "matched_skill_count": matched, "listed_skill_count": listed,
+                               "listed_skill_coverage": round(matched / listed, 4) if listed else None,
+                               "baseline_score": baseline,
+                               "personalization_adjustment": round(final - baseline, 4),
+                               "score_kind": "heuristic_relevance_not_probability"}
+                observed = r["source_observed_at"]
+                freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
+                             "timestamp": observed if observed is not None else r["received_at"],
+                             "independently_verified": False}
+                results.append({"recommendation_id": r["id"], "score": final,
+                                "model_version": r["version"], **snapshot,
+                                "rating_version": r["rating_version"],
+                                "match_explanation": explanation, "source_freshness": freshness})
             return results
 
+    def recommendation_history(self, user, limit=50, after=None):
+        """Bounded, candidate-scoped job history; not an active shortlist."""
+        if type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("Invalid history limit")
+        if after is not None and (not isinstance(after, str) or
+                                  not re.fullmatch(r"[0-9a-f]{64}", after)):
+            raise ValueError("Invalid history cursor")
+        cutoff = time.time() - OUTCOME_ATTRIBUTION_SECONDS
+        # Legacy snapshots without an attribution key have only a creation
+        # timestamp. Never substitute a later date for historical selection.
+        cte = """
+            WITH eligible AS (
+                SELECT id,job,selected,'last_selection' AS basis
+                FROM outcome_attribution WHERE user=? AND selected>=?
+                UNION ALL
+                SELECT r.id,r.job,r.created,'snapshot_creation' AS basis
+                FROM recommendations r WHERE r.user=? AND r.created>=?
+                  AND NOT EXISTS (SELECT 1 FROM outcome_attribution a WHERE a.id=r.id)
+            ), ranked AS (
+                SELECT *, ROW_NUMBER() OVER (
+                    PARTITION BY job ORDER BY selected DESC,id DESC) AS n
+                FROM eligible
+            )
+        """
+        args = (user, cutoff, user, cutoff)
+        with self.db(readonly=True) as db:
+            if after is not None and not db.execute(
+                    cte + "SELECT 1 FROM ranked WHERE n=1 AND id=?", (*args, after)).fetchone():
+                raise LookupError("History cursor not found")
+            rows = db.execute(cte + """
+                SELECT h.*,r.snapshot,j.payload
+                FROM ranked h
+                LEFT JOIN recommendations r ON r.id=h.id AND r.user=?
+                LEFT JOIN jobs j ON j.id=h.job
+                WHERE h.n=1 AND (? IS NULL OR (h.selected,h.id) <
+                    (SELECT selected,id FROM ranked WHERE n=1 AND id=?))
+                ORDER BY h.selected DESC,h.id DESC LIMIT ?
+            """, (*args, user, after, after, limit + 1)).fetchall()
+            items = []
+            for row in rows[:limit]:
+                if row["snapshot"] is not None:
+                    meta = json.loads(row["snapshot"])["job"]
+                    metadata_basis = "recommendation_snapshot"
+                elif row["payload"] is not None:
+                    meta = json.loads(row["payload"])
+                    metadata_basis = "latest_source_record_not_historical"
+                else:
+                    meta, metadata_basis = {}, "unavailable"
+                events = {r["stage"]: r["event_at"] for r in db.execute(
+                    "SELECT o.stage,e.event_at FROM outcomes o "
+                    "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "
+                    "AND e.stage=o.stage WHERE o.user=? AND o.job=? ORDER BY o.stage",
+                    (user, row["job"]))}
+                items.append({"recommendation_id": row["id"], "source_job_id": row["job"],
+                              "title": meta.get("title"), "company": meta.get("company"),
+                              "metadata_basis": metadata_basis, "selected_at": row["selected"],
+                              "selection_time_basis": row["basis"],
+                              "reported_outcomes": list(events),
+                              "outcome_event_times": events})
+            return {"history": items, "kind": "historical_selections_not_current_vacancies",
+                    "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None}
+
     @staticmethod
-    def interview_timing(db, user):
+    def application_timing(db, user, stage):
         """Paired, candidate-reported event times only; never infer dates from receipt."""
+        if stage not in ("interview", "offer"):
+            raise ValueError("Unsupported timing stage")
         rows = db.execute(
-            "SELECT a.event_at AS applied_at,i.event_at AS interview_at "
+            "SELECT a.event_at AS applied_at,e.event_at AS end_at "
             "FROM outcomes o "
             "LEFT JOIN outcome_event_times a ON a.user=o.user AND a.job=o.job "
             "AND a.stage='applied' "
-            "LEFT JOIN outcome_event_times i ON i.user=o.user AND i.job=o.job "
-            "AND i.stage='interview' "
-            "WHERE o.user=? AND o.stage='interview'", (user,))
+            "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "
+            "AND e.stage=o.stage "
+            "WHERE o.user=? AND o.stage=?", (user, stage))
         durations = []
         missing = reversed_order = total = 0
         for row in rows:
             total += 1
-            start, end = row["applied_at"], row["interview_at"]
+            start, end = row["applied_at"], row["end_at"]
             if start is None or end is None:
                 missing += 1
             elif end < start:
@@ -383,21 +808,375 @@ class Store:
             else:
                 durations.append(end - start)
         return {"basis": "candidate_reported_event_time", "verified": False,
-                "interviews_reported": total, "paired_interviews": len(durations),
+                f"{stage}s_reported": total, f"paired_{stage}s": len(durations),
                 "missing_event_times": missing, "out_of_order": reversed_order,
-                "median_applied_to_interview_seconds": median(durations) if durations else None}
+                f"median_applied_to_{stage}_seconds": median(durations) if durations else None}
+
+    @staticmethod
+    def interview_timing(db, user):
+        return Store.application_timing(db, user, "interview")
+
+    def satisfaction_preferences(self, user, data=None):
+        """Opt-in for optional in-product prompts, independent of voluntary ratings."""
+        if data is not None and (not isinstance(data, dict) or set(data) != {"enabled"}
+                                 or type(data["enabled"]) is not bool):
+            raise ValueError("Expected boolean enabled")
+        with self.db(readonly=data is None) as db:
+            if not db.execute("SELECT 1 FROM profiles WHERE user=?", (user,)).fetchone():
+                raise LookupError("Profile not found")
+            if data is not None:
+                db.execute("INSERT INTO satisfaction_preferences VALUES(?,?) "
+                           "ON CONFLICT(user) DO UPDATE SET enabled=excluded.enabled",
+                           (user, int(data["enabled"])))
+                if not data["enabled"]:
+                    db.execute("DELETE FROM satisfaction_interactions WHERE user=?", (user,))
+                    db.execute("DELETE FROM satisfaction_receipts WHERE user=?", (user,))
+            row = db.execute("SELECT enabled FROM satisfaction_preferences WHERE user=?",
+                             (user,)).fetchone()
+            return {"enabled": bool(row and row["enabled"])}
+
+    def satisfaction_prompt(self, user, data):
+        """Reserve once; recover the same pending question for an explicit request ID."""
+        if (not isinstance(data, dict) or "context" not in data
+                or set(data) - {"context", "request_id"}
+                or not isinstance(data["context"], str) or data["context"] not in PROMPT_CONTEXTS):
+            raise ValueError("Expected known prompt context")
+        request_id = data.get("request_id")
+        if "request_id" in data and (not isinstance(request_id, str)
+                                     or not re.fullmatch(r"[0-9a-f]{48}", request_id)):
+            raise ValueError("Invalid prompt request ID")
+        area = PROMPT_CONTEXTS[data["context"]]
+        with self.db() as db:
+            p = db.execute("SELECT payload FROM profiles WHERE user=?", (user,)).fetchone()
+            if not p:
+                raise LookupError("Profile not found")
+            pref = db.execute("SELECT enabled FROM satisfaction_preferences WHERE user=?",
+                              (user,)).fetchone()
+            if not pref or not pref["enabled"] or json.loads(p["payload"])["paused"]:
+                return {"prompt": None}
+            now = time.time()
+            if request_id is not None:
+                retry = db.execute(
+                    "SELECT q.area,p.issued,i.token,i.phase FROM satisfaction_prompt_requests q "
+                    "JOIN satisfaction_prompts p USING(user,release,area) "
+                    "LEFT JOIN satisfaction_interactions i USING(user,release,area) "
+                    "WHERE q.user=? AND q.release=? AND q.request_id=?",
+                    (user, self.release, request_id)).fetchone()
+                if retry:
+                    if (retry["area"] == area and retry["phase"] == "rating"
+                            and 0 <= now - retry["issued"] < PROMPT_RECOVERY_SECONDS):
+                        return self.prompt_response(area, retry["token"])
+                    return {"prompt": None}
+            last = db.execute("SELECT MAX(issued) FROM satisfaction_prompts WHERE user=?",
+                              (user,)).fetchone()[0]
+            if last is not None and now - last < PROMPT_COOLDOWN:
+                return {"prompt": None}
+            if db.execute("SELECT 1 FROM satisfaction WHERE user=? AND release=? AND area=? "
+                          "UNION ALL SELECT 1 FROM satisfaction_prompts "
+                          "WHERE user=? AND release=? AND area=?",
+                          (user, self.release, area, user, self.release, area)).fetchone():
+                return {"prompt": None}
+            db.execute("INSERT INTO satisfaction_prompts VALUES(?,?,?,?)",
+                       (user, self.release, area, now))
+            token = secrets.token_hex(24)
+            db.execute("INSERT INTO satisfaction_interactions VALUES(?,?,?,?,?)",
+                       (user, self.release, area, token, "rating"))
+            if request_id is not None:
+                db.execute("INSERT INTO satisfaction_prompt_requests VALUES(?,?,?,?)",
+                           (user, self.release, area, request_id))
+            return self.prompt_response(area, token)
+
+    def prompt_response(self, area, token):
+        return {"prompt": {"release": self.release, "area": area, "interaction_token": token,
+                           "question_key": "satisfaction." + area,
+                           "question": PROMPT_QUESTIONS[area],
+                           "rating_min": 1, "rating_max": 5, "skippable": True}}
+
+    def skip_satisfaction(self, user, data):
+        """Dismiss only the identified callback; preserve reservation and answer."""
+        if (not isinstance(data, dict) or set(data) != {"release", "area", "interaction_token"}
+                or not isinstance(data["release"], str)
+                or not isinstance(data["area"], str) or data["area"] not in SATISFACTION_AREAS
+                or not isinstance(data["interaction_token"], str)
+                or not re.fullmatch(r"[0-9a-f]{48}", data["interaction_token"])):
+            raise ValueError("Invalid skip request")
+        if data["release"] != self.release:
+            return {"skipped": False}
+        with self.db() as db:
+            deleted = db.execute(
+                "DELETE FROM satisfaction_interactions WHERE user=? AND release=? AND area=? AND token=?",
+                (user, self.release, data["area"], data["interaction_token"])).rowcount
+        return {"skipped": bool(deleted)}
+
+    def satisfaction(self, user, data):
+        """Explicit rating with an optional structured reason for a non-positive response."""
+        required = {"release", "area", "rating"}
+        if (not isinstance(data, dict) or not required <= set(data)
+                or set(data) - required - {"reason", "interaction_token"}):
+            raise ValueError("Expected release, area, rating and optional reason")
+        if data["release"] != self.release:
+            raise ValueError("Feedback release does not match the current service")
+        area, rating = data["area"], data["rating"]
+        if area not in SATISFACTION_AREAS or type(rating) is not int or not 1 <= rating <= 5:
+            raise ValueError("Invalid satisfaction area or rating")
+        reason = data.get("reason")
+        if reason is not None and (rating >= 4 or not isinstance(reason, str)
+                                   or reason not in SATISFACTION_REASONS[area]):
+            raise ValueError("Invalid satisfaction reason")
+        key = (user, self.release, area)
+        guarded = "interaction_token" in data
+        token = data.get("interaction_token")
+        if guarded and (not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{48}", token)):
+            raise ValueError("Invalid interaction token")
+        next_token = None
+        with self.db() as db:
+            p = db.execute("SELECT payload FROM profiles WHERE user=?", (user,)).fetchone()
+            if not p:
+                raise LookupError("Profile not found")
+            previous = db.execute("SELECT rating FROM satisfaction WHERE user=? AND release=? AND area=?",
+                                  key).fetchone()
+            if guarded:
+                pref = db.execute("SELECT enabled FROM satisfaction_preferences WHERE user=?", (user,)).fetchone()
+                active = db.execute("SELECT token,phase FROM satisfaction_interactions "
+                                    "WHERE user=? AND release=? AND area=?", key).fetchone()
+                phase = "reason" if "reason" in data else "rating"
+                if (not pref or not pref["enabled"] or json.loads(p["payload"])["paused"]
+                        or not active or active["token"] != token or active["phase"] != phase
+                        or (phase == "rating" and previous)
+                        or (phase == "reason" and (reason is None or not previous
+                                                   or previous["rating"] != rating))):
+                    raise StaleInteraction()
+            if not guarded:
+                db.execute("DELETE FROM satisfaction_receipts WHERE user=? AND release=? AND area=?", key)
+            # Any accepted direct answer or guarded callback invalidates older callbacks.
+            db.execute("DELETE FROM satisfaction_interactions WHERE user=? AND release=? AND area=?", key)
+            db.execute("INSERT INTO satisfaction VALUES(?,?,?,?,?) "
+                       "ON CONFLICT(user,release,area) DO UPDATE SET "
+                       "rating=excluded.rating,created=excluded.created "
+                       "WHERE satisfaction.rating<>excluded.rating",
+                       (*key, rating, time.time()))
+            # A same-rating network retry without a reason preserves the prior answer.
+            # Explicit null or a changed rating invalidates an old explanation.
+            if (rating >= 4 or ("reason" in data and reason is None)
+                    or (previous and previous["rating"] != rating)):
+                db.execute("DELETE FROM satisfaction_reasons WHERE user=? AND release=? AND area=?", key)
+            if reason is not None:
+                db.execute("INSERT INTO satisfaction_reasons VALUES(?,?,?,?) "
+                           "ON CONFLICT(user,release,area) DO UPDATE SET reason=excluded.reason",
+                           (*key, reason))
+            saved = db.execute("SELECT 1 FROM satisfaction_reasons WHERE user=? AND release=? AND area=?",
+                               key).fetchone()
+            if guarded and "reason" not in data and rating <= 3 and not saved:
+                next_token = secrets.token_hex(24)
+                db.execute("INSERT INTO satisfaction_interactions VALUES(?,?,?,?,?)",
+                           (*key, next_token, "reason"))
+            if guarded:
+                db.execute("INSERT INTO satisfaction_receipts VALUES(?,?,?,?,?,?,?) "
+                           "ON CONFLICT(user,release,area,phase) DO UPDATE SET "
+                           "token_hash=excluded.token_hash,next_hash=excluded.next_hash,created=excluded.created",
+                           (*key, phase, digest(token), digest(next_token) if next_token else None, time.time()))
+        result = {"accepted": True, "release": self.release}
+        if rating <= 3 and not saved:
+            # Render only in the current voluntary rating interaction; no message is sent.
+            result["follow_up"] = {"release": self.release, "area": area, "rating": rating,
+                                   "question_key": "satisfaction.reason." + area,
+                                   "question": "What could we improve?",
+                                   "reason_codes": list(SATISFACTION_REASONS[area]),
+                                   "skippable": True}
+            if next_token is not None:
+                result["follow_up"]["interaction_token"] = next_token
+        return result
+
+    def satisfaction_receipt(self, user, data):
+        """Confirm an original guarded operation without replaying its write."""
+        if (not isinstance(data, dict) or set(data) != {"release", "area", "interaction_token"}
+                or not isinstance(data["release"], str)
+                or not isinstance(data["area"], str) or data["area"] not in SATISFACTION_AREAS
+                or not isinstance(data["interaction_token"], str)
+                or not re.fullmatch(r"[0-9a-f]{48}", data["interaction_token"])):
+            raise ValueError("Invalid receipt request")
+        if data["release"] != self.release:
+            return {"accepted": False}
+        area = data["area"]
+        key = (user, self.release, area)
+        with self.db(readonly=True) as db:
+            row = db.execute("SELECT next_hash,created FROM satisfaction_receipts "
+                             "WHERE user=? AND release=? AND area=? AND token_hash=?",
+                             (*key, digest(data["interaction_token"]))).fetchone()
+            if not row or not 0 <= time.time() - row["created"] < PROMPT_RECOVERY_SECONDS:
+                return {"accepted": False}
+            result = {"accepted": True, "release": self.release}
+            if row["next_hash"]:
+                active = db.execute("SELECT token,phase FROM satisfaction_interactions "
+                                    "WHERE user=? AND release=? AND area=?", key).fetchone()
+                if active and active["phase"] == "reason" and digest(active["token"]) == row["next_hash"]:
+                    rating = db.execute("SELECT rating FROM satisfaction WHERE user=? AND release=? AND area=?",
+                                        key).fetchone()
+                    if rating:
+                        result["follow_up"] = {"release": self.release, "area": area, "rating": rating["rating"],
+                                               "question_key": "satisfaction.reason." + area,
+                                               "question": "What could we improve?",
+                                               "reason_codes": list(SATISFACTION_REASONS[area]),
+                                               "skippable": True, "interaction_token": active["token"]}
+            return result
+
+    def satisfaction_report(self):
+        """Private release-level aggregates. Missing/undersized cohorts are not success."""
+        with self.db(readonly=True) as db:
+            rows = db.execute("SELECT area,COUNT(*) n,SUM(rating>=4) positive,"
+                              "SUM(rating<=2) negative FROM satisfaction "
+                              "WHERE release=? GROUP BY area", (self.release,)).fetchall()
+            reason_rows = db.execute(
+                "SELECT r.area,r.reason,COUNT(*) n FROM satisfaction_reasons r "
+                "JOIN satisfaction s ON s.user=r.user AND s.release=r.release AND s.area=r.area "
+                "WHERE r.release=? AND s.rating<=3 GROUP BY r.area,r.reason HAVING COUNT(*)>=?",
+                (self.release, SATISFACTION_MIN_RESPONDENTS)).fetchall()
+        reasons = {}
+        for r in reason_rows:
+            if r["reason"] in SATISFACTION_REASONS.get(r["area"], ()):
+                reasons.setdefault(r["area"], []).append({"code": r["reason"], "respondents": r["n"]})
+        grouped = {r["area"]: r for r in rows}
+        areas = {}
+        for area in SATISFACTION_AREAS:
+            r = grouped.get(area)
+            if not r or r["n"] < SATISFACTION_MIN_RESPONDENTS:
+                areas[area] = {"state": "insufficient_evidence"}
+                continue
+            ratio = r["positive"] / r["n"]
+            areas[area] = {"state": "target_met" if ratio >= SATISFACTION_TARGET else "needs_improvement",
+                           "respondents": r["n"], "positive_share": round(ratio, 4),
+                           "negative_share": round(r["negative"] / r["n"], 4)}
+            if area in reasons:
+                areas[area]["reported_reasons"] = sorted(reasons[area],
+                                                        key=lambda r: (-r["respondents"], r["code"]))
+        return {"release": self.release, "target_positive_share": SATISFACTION_TARGET,
+                "min_respondents": SATISFACTION_MIN_RESPONDENTS, "areas": areas}
+
+    def improvement_candidates(self):
+        """Private, read-only triage; never create an issue or disclose individual answers."""
+        report = self.satisfaction_report()
+        candidates = []
+        for area, result in report["areas"].items():
+            if result["state"] != "needs_improvement":
+                continue
+            title, test = IMPROVEMENT_HYPOTHESES[area]
+            candidates.append({
+                # Stable across releases so a maintainer can reuse an open task.
+                "dedup_key": "recruiting-satisfaction:" + area,
+                "area": area,
+                "private_evidence": dict(result),
+                # Constant templates deliberately exclude release IDs and aggregate values.
+                "issue_draft": {
+                    "title": title,
+                    "body": ("Hypothesis requiring maintainer validation, not a diagnosed defect. "
+                             + test + " Do not expose candidate data or send applications. "
+                             "After reviewed release, collect new opt-in ratings for this area; "
+                             "CI alone does not establish satisfaction."),
+                },
+            })
+        candidates.sort(key=lambda c: (c["private_evidence"]["positive_share"],
+                                       -c["private_evidence"]["respondents"], c["area"]))
+        return {"release": report["release"], "target_positive_share": report["target_positive_share"],
+                "min_respondents": report["min_respondents"],
+                "state": ("review_required" if candidates else
+                          "insufficient_evidence" if any(
+                              r["state"] == "insufficient_evidence" for r in report["areas"].values())
+                          else "targets_met_in_reported_cohort"),
+                "candidates": candidates}
+
+    @staticmethod
+    def reported_application_funnel(db, user):
+        """Lifetime explicit same-job reports; not an impression or mature cohort rate."""
+        stages = ("reply", "interview", "offer", "rejected", "withdrawn")
+        counts = {stage: 0 for stage in stages}
+        unlinked = dict(counts)
+        applied = no_followup = 0
+        for row in db.execute(
+                "SELECT job, GROUP_CONCAT(stage) AS stages FROM outcomes "
+                "WHERE user=? GROUP BY job", (user,)):
+            reported = set(row["stages"].split(","))
+            if "applied" in reported:
+                applied += 1
+                no_followup += not any(stage in reported for stage in stages)
+                target = counts
+            else:
+                target = unlinked
+            for stage in stages:
+                target[stage] += stage in reported
+        return {"basis": "lifetime_candidate_reported_unique_jobs", "verified": False,
+                "applications_reported": applied, "no_followup_reported": no_followup,
+                "among_reported_applications": {
+                    stage: {"reported_jobs": counts[stage],
+                            "reported_share": round(counts[stage] / applied, 4) if applied else None,
+                            "not_reported_jobs": applied - counts[stage]}
+                    for stage in stages},
+                "stage_reports_without_application": unlinked}
+
+    @staticmethod
+    def reported_application_cohort(db, user, as_of):
+        """Fixed 30-day event window on explicitly dated, mature applications."""
+        stages = ("interview", "offer")
+        categories = ("within_window", "after_window", "missing_event_time",
+                      "invalid_event_time", "not_reported")
+        counts = {stage: dict.fromkeys(categories, 0) for stage in stages}
+        mature = recent = undated = invalid = 0
+        rows = db.execute(
+            "SELECT o.job, a.event_at AS applied_at, "
+            "i.stage AS interview_report, ie.event_at AS interview_at, "
+            "f.stage AS offer_report, fe.event_at AS offer_at "
+            "FROM outcomes o "
+            "LEFT JOIN outcome_event_times a ON a.user=o.user AND a.job=o.job AND a.stage='applied' "
+            "LEFT JOIN outcomes i ON i.user=o.user AND i.job=o.job AND i.stage='interview' "
+            "LEFT JOIN outcome_event_times ie ON ie.user=i.user AND ie.job=i.job AND ie.stage=i.stage "
+            "LEFT JOIN outcomes f ON f.user=o.user AND f.job=o.job AND f.stage='offer' "
+            "LEFT JOIN outcome_event_times fe ON fe.user=f.user AND fe.job=f.job AND fe.stage=f.stage "
+            "WHERE o.user=? AND o.stage='applied'", (user,))
+        for row in rows:
+            start = row["applied_at"]
+            if start is None:
+                undated += 1
+            elif not 0 < start <= as_of:
+                invalid += 1
+            elif as_of - start < APPLICATION_OBSERVATION_SECONDS:
+                recent += 1
+            else:
+                mature += 1
+                for stage in stages:
+                    end = row[stage + "_at"]
+                    if row[stage + "_report"] is None:
+                        category = "not_reported"
+                    elif end is None:
+                        category = "missing_event_time"
+                    elif not start <= end <= as_of:
+                        category = "invalid_event_time"
+                    elif end - start <= APPLICATION_OBSERVATION_SECONDS:
+                        category = "within_window"
+                    else:
+                        category = "after_window"
+                    counts[stage][category] += 1
+        return {"basis": "candidate_reported_application_event_window", "verified": False,
+                "as_of": as_of, "window_seconds": APPLICATION_OBSERVATION_SECONDS,
+                "mature_applications": mature, "recent_applications": recent,
+                "undated_applications": undated, "invalid_application_times": invalid,
+                "among_mature_applications": {
+                    stage: {**counts[stage], "reported_within_window_share":
+                            round(counts[stage]["within_window"] / mature, 4) if mature else None}
+                    for stage in stages}}
 
     def status(self, user):
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
             counts = {r["stage"]: r["n"] for r in db.execute(
                 "SELECT stage,COUNT(*) n FROM outcomes WHERE user=? GROUP BY stage", (user,))}
-            return {"model_version": model["version"] if model else None,
+            return {"release": self.release, "model_version": model["version"] if model else None,
                     "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts,
-                    "interview_timing": self.interview_timing(db, user)}
+                    "interview_timing": self.interview_timing(db, user),
+                    "offer_timing": self.application_timing(db, user, "offer"),
+                    "reported_application_funnel": self.reported_application_funnel(db, user),
+                    "reported_application_cohort": self.reported_application_cohort(db, user, int(time.time()))}
 
     def health(self):
-        with self.db() as db:
+        with self.db(readonly=True) as db:
             row = db.execute("SELECT value FROM state WHERE key='last_cycle'").fetchone()
             feeds = db.execute("SELECT value FROM state WHERE key='feeds'").fetchone()
         return {"last_cycle": float(row[0]) if row else None,
@@ -418,7 +1197,7 @@ def poll(store, feeds):
                 raw = response.read(MAX_BODY + 1)
             if len(raw) > MAX_BODY:
                 raise ValueError("Feed too large")
-            results[source] = {"ingested": store.ingest(source, json.loads(raw))}
+            results[source] = store.ingest_report(source, json.loads(raw))
         except Exception as exc:
             # Never log feed contents, URLs, or user data.
             results[source] = {"error": type(exc).__name__}
@@ -485,6 +1264,10 @@ def handler(store, admin, users, interval):
                         return self.reply(200, {"ingested": store.ingest(data.get("source"), data.get("jobs"))})
                     if (self.command, self.path) == ("GET", "/admin/status"):
                         return self.reply(200, store.health())
+                    if (self.command, self.path) == ("GET", "/admin/satisfaction"):
+                        return self.reply(200, store.satisfaction_report())
+                    if (self.command, self.path) == ("GET", "/admin/improvement-candidates"):
+                        return self.reply(200, store.improvement_candidates())
                     return self.reply(404, {"error": "Not found"})
                 user = next((u for u, t in users.items() if hmac.compare_digest(token, t)), None)
                 if user is None:
@@ -497,11 +1280,51 @@ def handler(store, admin, users, interval):
                     return self.reply(200, {"deleted": True})
                 if route == ("GET", "/recommendations"):
                     return self.reply(200, {"recommendations": store.recommendations(user)})
+                if self.command == "GET" and (self.path == "/recommendations/history" or
+                                               self.path.startswith("/recommendations/history?")):
+                    query = parse_qs(urlsplit(self.path).query, keep_blank_values=True,
+                                     strict_parsing=True, max_num_fields=2)
+                    if set(query) - {"limit", "after"} or any(len(v) != 1 for v in query.values()):
+                        raise ValueError("Invalid history query")
+                    raw_limit = query.get("limit", ["50"])[0]
+                    if not re.fullmatch(r"[0-9]{1,3}", raw_limit):
+                        raise ValueError("Invalid history limit")
+                    return self.reply(200, store.recommendation_history(
+                        user, int(raw_limit), query.get("after", [None])[0]))
                 if route == ("POST", "/feedback"):
                     return self.reply(200, store.feedback(user, self.body()))
+                if route == ("GET", "/feedback/dismissed"):
+                    return self.reply(200, store.dismissed_ratings(user))
+                if route == ("POST", "/feedback/retract-rating"):
+                    try:
+                        return self.reply(200, store.retract_rating(user, self.body()))
+                    except CurrentRatingConflict:
+                        return self.reply(409, {"error": "Rating changed; reopen dismissed ratings"})
+                if route == ("POST", "/feedback/current-rating"):
+                    return self.reply(200, store.feedback(user, self.body(), current_rating=True))
+                if route == ("POST", "/feedback/outcome-date"):
+                    return self.reply(200, store.feedback(user, self.body(), conditional_date=True))
+                if route == ("POST", "/satisfaction"):
+                    return self.reply(200, store.satisfaction(user, self.body()))
+                if route == ("GET", "/satisfaction/preferences"):
+                    return self.reply(200, store.satisfaction_preferences(user))
+                if route == ("PUT", "/satisfaction/preferences"):
+                    return self.reply(200, store.satisfaction_preferences(user, self.body()))
+                if route == ("POST", "/satisfaction/prompt"):
+                    return self.reply(200, store.satisfaction_prompt(user, self.body()))
+                if route == ("POST", "/satisfaction/skip"):
+                    return self.reply(200, store.skip_satisfaction(user, self.body()))
+                if route == ("POST", "/satisfaction/receipt"):
+                    return self.reply(200, store.satisfaction_receipt(user, self.body()))
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})
+            except CurrentRatingConflict:
+                self.reply(409, {"error": "Recommendation changed; reopen shortlist"})
+            except OutcomeDateConflict:
+                self.reply(409, {"error": "Outcome date changed; reopen history"})
+            except StaleInteraction:
+                self.reply(409, {"error": "Survey interaction no longer active"})
             except LookupError:
                 self.reply(404, {"error": "Not found"})
             except (ValueError, TypeError, KeyError, OverflowError):
@@ -517,7 +1340,8 @@ def handler(store, admin, users, interval):
 def main():
     admin, users, feeds = configuration()
     interval = max(60, min(3600, int(os.environ.get("RECRUITING_INTERVAL", "300"))))
-    store = Store(os.environ.get("RECRUITING_DB", "./data/recruiting.sqlite3"))
+    store = Store(os.environ.get("RECRUITING_DB", "./data/recruiting.sqlite3"),
+                  os.environ.get("RECRUITING_RELEASE", "development"))
     stop = threading.Event()
     def worker():
         while not stop.is_set():

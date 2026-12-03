@@ -1,8 +1,12 @@
 import json
+import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 import unittest
+from unittest.mock import patch
 from pathlib import Path
-from agent import Store, learn, holdout, features, profile, job, score
+from agent import SCHEMA, Store, learn, holdout, features, profile, job, score, matched_roles
 
 
 class RecruitingTests(unittest.TestCase):
@@ -15,6 +19,109 @@ class RecruitingTests(unittest.TestCase):
 
     def tearDown(self):
         self.tmp.cleanup()
+
+    def test_read_routes_do_not_reserve_writer_lock(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        rec = self.s.recommendations("alice")[0]["recommendation_id"]
+
+        def read_snapshot():
+            return (self.s.recommendations("alice"), self.s.status("alice"),
+                    self.s.health(), self.s.recommendation_history("alice"),
+                    self.s.dismissed_ratings("alice"), self.s.satisfaction_report(),
+                    self.s.satisfaction_preferences("alice"))
+
+        # In rollback-journal mode a reserved writer permits a reader of the
+        # previous committed state, but not a second BEGIN IMMEDIATE.
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            with self.s.db() as writer:
+                writer.execute("UPDATE jobs SET payload=json_set(payload,'$.active',json('false'))")
+                future = pool.submit(read_snapshot)
+                recommendations, status, health, history, dismissed, report, preferences = future.result(timeout=5)
+                self.assertEqual(recommendations[0]["recommendation_id"], rec)
+                self.assertEqual(status["outcomes"], {})
+                self.assertIsNotNone(health["last_cycle"])
+                self.assertEqual(history["history"][0]["recommendation_id"], rec)
+                self.assertEqual(dismissed["dismissed"], [])
+                self.assertEqual(report["areas"]["overall"]["state"], "insufficient_evidence")
+                self.assertEqual(preferences, {"enabled": False})
+        # A new read sees the committed source closure immediately.
+        self.assertEqual(self.s.recommendations("alice"), [])
+
+    def test_readonly_transaction_rejects_accidental_writes(self):
+        with self.s.db(readonly=True) as db:
+            with self.assertRaises(sqlite3.OperationalError):
+                db.execute("INSERT INTO state VALUES('unexpected','1')")
+        with self.s.db() as db:
+            self.assertIsNone(db.execute("SELECT value FROM state WHERE key='unexpected'").fetchone())
+
+    def test_concurrent_legacy_initialization_preserves_one_rating_token(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        rec = self.s.recommendations("alice")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": rec, "rating": 0})
+        with self.s.db() as db:
+            for trigger in ("rating_version_insert", "rating_version_update", "rating_version_delete"):
+                db.execute("DROP TRIGGER " + trigger)
+            db.execute("DROP TABLE rating_versions")
+        path = Path(self.tmp.name) / "data.sqlite"
+        ready = Barrier(2)
+
+        def initialize():
+            ready.wait(timeout=5)
+            return Store(path).dismissed_ratings("alice")["dismissed"][0]
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first, second = pool.submit(initialize), pool.submit(initialize)
+            result = first.result(timeout=30)
+            self.assertEqual(second.result(timeout=30), result)
+        self.assertEqual(result["recommendation_id"], rec)
+        self.assertRegex(result["rating_version"], r"^[0-9a-f]{64}$")
+        self.assertEqual(Store(path).dismissed_ratings("alice")["dismissed"][0], result)
+
+    def test_schema_upgrade_rolls_back_ddl_and_backfill_on_failure(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        rec = self.s.recommendations("alice")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": rec, "rating": 0})
+        path = Path(self.tmp.name) / "data.sqlite"
+        # Emulate a legacy database with persisted ratings but no version tokens.
+        with self.s.db() as db:
+            for trigger in ("rating_version_insert", "rating_version_update", "rating_version_delete"):
+                db.execute("DROP TRIGGER " + trigger)
+            db.execute("DROP TABLE rating_versions")
+            original_rating = tuple(db.execute("SELECT * FROM ratings").fetchone())
+        # Fail after the real schema's DDL and backfill, not before them.
+        broken = SCHEMA + "\nINSERT INTO nonexistent_migration_table VALUES (1);"
+        with patch("agent.SCHEMA", broken):
+            with self.assertRaises(sqlite3.OperationalError):
+                Store(path)
+        with self.s.db() as db:
+            names = {row[0] for row in db.execute("SELECT name FROM sqlite_master")}
+            self.assertTrue({"rating_versions", "rating_version_insert",
+                             "rating_version_update", "rating_version_delete"}.isdisjoint(names))
+            self.assertEqual(tuple(db.execute("SELECT * FROM ratings").fetchone()), original_rating)
+        recovered = Store(path)
+        dismissed = recovered.dismissed_ratings("alice")["dismissed"][0]
+        self.assertEqual(dismissed["recommendation_id"], rec)
+        self.assertRegex(dismissed["rating_version"], r"^[0-9a-f]{64}$")
+        self.assertEqual(Store(path).dismissed_ratings("alice")["dismissed"][0], dismissed)
+
+    def test_initial_schema_failure_leaves_no_partial_schema(self):
+        path = Path(self.tmp.name) / "new.sqlite"
+        with patch("agent.SCHEMA", SCHEMA + "\nINSERT INTO nonexistent_migration_table VALUES (1);"):
+            with self.assertRaises(sqlite3.OperationalError):
+                Store(path)
+        with sqlite3.connect(path) as db:
+            self.assertEqual(db.execute("SELECT name FROM sqlite_master").fetchall(), [])
+        recovered = Store(path)
+        recovered.save_profile("alice", self.p)
+        recovered.ingest("demo", [self.j])
+        recovered.refresh()
+        self.assertEqual(len(recovered.recommendations("alice")), 1)
 
     def test_end_to_end_restart_isolation_and_dedup(self):
         self.s.save_profile("alice", self.p)
@@ -39,6 +146,410 @@ class RecruitingTests(unittest.TestCase):
         self.s.delete_profile("alice")
         self.assertEqual(self.s.recommendations("alice"), [])
         self.assertEqual(len(self.s.recommendations("bob")), 1)
+
+    def test_deleted_profile_recreation_rejects_old_recommendation_callbacks(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]["recommendation_id"]
+        other = self.s.recommendations("bob")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 1, "outcome": "interview"})
+        self.s.save_profile("alice", self.p)
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        reopened.refresh()
+        self.assertEqual(reopened.recommendations("alice")[0]["recommendation_id"], old)
+        reopened.delete_profile("alice")
+        with reopened.db() as db:
+            tables = [r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+            for table in tables:
+                if any(r["name"] == "user" for r in db.execute("PRAGMA table_info(" + table + ")")):
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table + " WHERE user=?",
+                                                ("alice",)).fetchone()[0], 0, table)
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        reopened.save_profile("alice", self.p)
+        reopened.refresh()
+        new = reopened.recommendations("alice")[0]["recommendation_id"]
+        self.assertNotEqual(new, old)
+        for data in ({"rating": 0}, {"outcome": "offer"}):
+            with self.assertRaises(LookupError):
+                reopened.feedback("alice", dict(data, recommendation_id=old))
+        self.assertEqual(reopened.status("alice")["outcomes"], {})
+        self.assertEqual(reopened.recommendations("bob")[0]["recommendation_id"], other)
+        reopened.feedback("alice", {"recommendation_id": new, "outcome": "applied"})
+        self.assertEqual(reopened.status("alice")["outcomes"], {"applied": 1})
+
+    def test_legacy_profile_keeps_ids_until_deletion_and_backfills_rating_tokens(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        # Emulate the pre-generation schema before recommendations were created.
+        with self.s.db() as db:
+            db.execute("DELETE FROM profile_generations")
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 0})
+        with self.s.db() as db:
+            for trigger in ("rating_version_insert", "rating_version_update", "rating_version_delete"):
+                db.execute("DROP TRIGGER " + trigger)
+            db.execute("DROP TABLE rating_versions")
+            db.execute("DROP TABLE profile_generations")
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        reopened.save_profile("alice", self.p)
+        rating = reopened.dismissed_ratings("alice")["dismissed"][0]
+        self.assertEqual(rating["recommendation_id"], old)
+        self.assertRegex(rating["rating_version"], r"^[0-9a-f]{64}$")
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        self.assertEqual(reopened.dismissed_ratings("alice")["dismissed"][0], rating)
+        reopened.retract_rating("alice", {"recommendation_id": old,
+                                         "rating_version": rating["rating_version"]})
+        reopened.refresh()
+        self.assertEqual(reopened.recommendations("alice")[0]["recommendation_id"], old)
+        reopened.delete_profile("alice")
+        reopened.save_profile("alice", self.p)
+        reopened.refresh()
+        self.assertNotEqual(reopened.recommendations("alice")[0]["recommendation_id"], old)
+        with self.assertRaises(LookupError):
+            reopened.feedback("alice", {"recommendation_id": old, "outcome": "offer"})
+
+    def test_delayed_outcomes_survive_snapshot_expiry_without_retaining_snapshot(self):
+        day = 86400
+        start = 1700000000
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.save_profile("bob", self.p)
+            self.s.ingest("demo", [self.j])
+            self.s.refresh()
+            rid = self.s.recommendations("alice")[0]["recommendation_id"]
+            other = self.s.recommendations("bob")[0]["recommendation_id"]
+            self.s.feedback("alice", {"recommendation_id": rid, "outcome": "applied",
+                                      "outcome_at": start})
+        # The unchanged recommendation remains selected on day 80. Its full
+        # snapshot keeps the original creation time, attribution is renewed.
+        with patch("agent.time.time", return_value=start + 80 * day):
+            self.s.ingest("demo", [self.j])
+            self.s.refresh()
+            self.assertEqual(self.s.recommendations("alice")[0]["recommendation_id"], rid)
+        with patch("agent.time.time", return_value=start + 100 * day):
+            self.s.refresh()
+            with self.s.db() as db:
+                self.assertIsNone(db.execute("SELECT id FROM recommendations WHERE id=?", (rid,)).fetchone())
+                self.assertEqual(db.execute("SELECT selected FROM outcome_attribution WHERE id=?",
+                                            (rid,)).fetchone()[0], start + 80 * day)
+        # 400 days after creation but only 320 since last selection.
+        with patch("agent.time.time", return_value=start + 400 * day):
+            restarted = Store(Path(self.tmp.name) / "data.sqlite")
+            for _ in range(2):
+                restarted.feedback("alice", {"recommendation_id": rid, "outcome": "interview",
+                                             "outcome_at": start + 300 * day})
+            with self.assertRaises(LookupError):
+                restarted.feedback("bob", {"recommendation_id": rid, "outcome": "offer"})
+            with self.assertRaises(LookupError):
+                restarted.feedback("alice", {"recommendation_id": rid, "rating": 1, "outcome": "offer"})
+            self.assertEqual(restarted.status("alice")["outcomes"], {"applied": 1, "interview": 1})
+            self.assertEqual(restarted.status("bob")["outcomes"], {})
+            restarted.delete_profile("bob")
+            with restarted.db() as db:
+                self.assertIsNone(db.execute("SELECT id FROM outcome_attribution WHERE id=?", (other,)).fetchone())
+                self.assertIsNotNone(db.execute("SELECT id FROM outcome_attribution WHERE id=?", (rid,)).fetchone())
+        # Expiry is enforced even before a refresh cleans the old key.
+        with patch("agent.time.time", return_value=start + 446 * day):
+            with self.assertRaises(LookupError):
+                restarted.feedback("alice", {"recommendation_id": rid, "outcome": "offer"})
+            restarted.refresh()
+            with restarted.db() as db:
+                self.assertIsNone(db.execute("SELECT id FROM outcome_attribution WHERE id=?", (rid,)).fetchone())
+            self.assertEqual(restarted.status("alice")["outcomes"], {"applied": 1, "interview": 1})
+
+    def test_legacy_snapshot_gets_conservative_outcome_attribution_on_prune(self):
+        start = 1700000000
+        day = 86400
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [self.j])
+            self.s.refresh()
+            rid = self.s.recommendations("alice")[0]["recommendation_id"]
+            # Simulate upgrading a database without the new additive table.
+            with self.s.db() as db:
+                db.execute("DROP TABLE outcome_attribution")
+        with patch("agent.time.time", return_value=start + 100 * day):
+            restarted = Store(Path(self.tmp.name) / "data.sqlite")
+            restarted.refresh()
+            with restarted.db() as db:
+                self.assertEqual(db.execute("SELECT selected FROM outcome_attribution WHERE id=?",
+                                            (rid,)).fetchone()[0], start)
+                self.assertIsNone(db.execute("SELECT id FROM recommendations WHERE id=?", (rid,)).fetchone())
+            restarted.feedback("alice", {"recommendation_id": rid, "outcome": "offer"})
+            self.assertEqual(restarted.status("alice")["outcomes"], {"offer": 1})
+            restarted.delete_profile("alice")
+            with restarted.db() as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attribution").fetchone()[0], 0)
+            with self.assertRaises(LookupError):
+                restarted.feedback("alice", {"recommendation_id": rid, "outcome": "interview"})
+
+    def test_role_phrase_hyphen_equivalence_preserves_boundaries_and_filters(self):
+        p = profile(dict(self.p, skills=[]))
+        titles = ("Product Manager", "Product-Manager", "Product‐Manager",
+                  "Product‑Manager", "Product - Manager", "Senior Product-Manager")
+        for title in titles:
+            with self.subTest(title=title):
+                j = job(dict(self.j, title=title, skills=[]), "demo")
+                self.assertEqual(features(p, j), (["role:product manager"], .65, []))
+        for title in ("Product Managers", "Product/Manager", "Bioproduct-Manager",
+                      "Product-Management", "Product—Manager"):
+            with self.subTest(title=title):
+                self.assertIsNone(features(p, job(dict(self.j, title=title, skills=[]), "demo")))
+        hyphenated = profile(dict(self.p, roles=["product-manager"], skills=[]))
+        self.assertEqual(features(hyphenated, job(dict(self.j, skills=[]), "demo"))[0],
+                         ["role:product-manager"])
+        for title in ("C++ Developer", "Node.js Developer"):
+            precise = profile(dict(self.p, roles=[title.split()[0]], skills=[]))
+            self.assertIsNotNone(features(precise, job(dict(self.j, title=title, skills=[]), "demo")))
+            self.assertIsNone(features(precise, job(dict(self.j, title="C Developer", skills=[]), "demo")))
+        self.assertIsNone(features(p, job(dict(self.j, title="Product-Manager", mode="onsite"), "demo")))
+        onsite = profile(dict(self.p, mode="onsite", locations=["Moscow"], skills=[]))
+        self.assertIsNone(features(onsite, job(dict(self.j, title="Product-Manager",
+                                                  mode="onsite", location="Berlin"), "demo")))
+
+    def test_role_phrase_upgrade_preserves_historical_evidence_and_stable_ids(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j,
+                               dict(self.j, id="hyphen-skills", title="Product-Manager", skills=["python"]),
+                               dict(self.j, id="hyphen-only", title="Product‑Manager", skills=[]),
+                               dict(self.j, id="not-role", title="Product/Manager", skills=[])])
+        # Simulate the old matcher on the same persistent store.
+        with patch("agent.matched_roles", side_effect=lambda p, j, **kw: matched_roles(p, j, normalize=False)):
+            self.s.refresh()
+        def by_job(store):
+            return {r["job"]["id"]: r for r in store.recommendations("alice")}
+        before = by_job(self.s)
+        self.assertEqual(set(before), {"demo:one", "demo:hyphen-skills"})
+        old = before["demo:hyphen-skills"]
+        self.assertEqual(old["match_explanation"]["matched_role_phrases"], [])
+        self.assertEqual(old["score"], .58)
+        self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted)
+        self.assertEqual(set(after), {"demo:one", "demo:hyphen-skills", "demo:hyphen-only"})
+        improved = after["demo:hyphen-skills"]
+        self.assertEqual(improved["match_explanation"]["matched_role_phrases"], ["product manager"])
+        self.assertEqual(improved["score"], .98)
+        self.assertNotEqual(improved["recommendation_id"], old["recommendation_id"])
+        self.assertEqual(after["demo:one"], before["demo:one"])
+        with restarted.db() as db:
+            historical = db.execute("SELECT features,base FROM recommendations WHERE id=?",
+                                    (old["recommendation_id"],)).fetchone()
+            self.assertEqual(json.loads(historical["features"]), ["skill:python"])
+            self.assertEqual(round(historical["base"], 2), .58)
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?", ("alice",)).fetchone()[0],
+                             old["recommendation_id"])
+        restarted.refresh()
+        self.assertEqual(by_job(restarted), after)
+
+    def test_role_aliases_are_bidirectional_bounded_and_conservative(self):
+        positive = (
+            ("machine learning engineer", "Senior ML Engineer"),
+            ("ml engineer", "Machine-Learning Engineer"),
+            ("quality assurance engineer", "QA Engineer"),
+            ("qa engineer", "Senior Quality Assurance Engineer"),
+            ("business intelligence analyst", "BI Analyst"),
+            ("bi analyst", "Business Intelligence Analyst"),
+        )
+        negative = (
+            ("machine learning engineer", "ML Engineering Manager"),
+            ("machine learning engineer", "HTML Engineer"),
+            ("quality assurance engineer", "QA Engineering"),
+            ("quality assurance engineer", "QA"),
+            ("business intelligence analyst", "BI Analystics"),
+            ("business intelligence analyst", "BI"),
+            ("product manager", "PM"),
+            ("business analyst", "BA"),
+            ("senior ml engineer", "Machine Learning Engineer"),
+            ("machine learning engineer", "AI Engineer"),
+            ("bi analyst", "Business/Intelligence Analyst"),
+        )
+        for role, title in positive:
+            with self.subTest(role=role, title=title):
+                p = profile(dict(self.p, roles=[role], skills=[]))
+                j = job(dict(self.j, title=title, skills=[]), "demo")
+                self.assertEqual(matched_roles(p, j, aliases=False), [])
+                self.assertEqual(features(p, j), (["role:" + role], .65, []))
+                self.assertIsNone(features(p, dict(j, mode="onsite")))
+        for role, title in negative:
+            with self.subTest(role=role, title=title):
+                p = profile(dict(self.p, roles=[role], skills=[]))
+                j = job(dict(self.j, title=title, skills=[]), "demo")
+                self.assertIsNone(features(p, j))
+        p = profile(dict(self.p, roles=["ml engineer"], skills=[],
+                         mode="onsite", locations=["Moscow"]))
+        j = job(dict(self.j, title="Machine Learning Engineer", skills=[],
+                     mode="onsite", location="Berlin"), "demo")
+        self.assertIsNone(features(p, j))
+
+    def test_role_alias_upgrade_preserves_historical_and_hyphen_only_ids(self):
+        self.s.save_profile("alice", dict(self.p, roles=["machine learning engineer", "product manager"]))
+        self.s.ingest("demo", [self.j,
+                               dict(self.j, id="alias-skills", title="ML Engineer", skills=["python"]),
+                               dict(self.j, id="alias-only", title="ML Engineer", skills=[]),
+                               dict(self.j, id="hyphen-only", title="Product-Manager", skills=[]),
+                               dict(self.j, id="mixed", title="Product-Manager / ML Engineer", skills=[]),
+                               dict(self.j, id="negative", title="ML Engineering Manager", skills=[])])
+        with patch("agent.matched_roles", side_effect=lambda p, j, **kw:
+                   matched_roles(p, j, normalize=kw.get("normalize", True), aliases=False)):
+            self.s.refresh()
+        def by_job(store):
+            return {r["job"]["id"]: r for r in store.recommendations("alice")}
+        before = by_job(self.s)
+        self.assertEqual(set(before), {"demo:one", "demo:alias-skills", "demo:hyphen-only", "demo:mixed"})
+        old = before["demo:alias-skills"]
+        self.assertEqual(old["score"], .58)
+        self.assertEqual(old["match_explanation"]["matched_role_phrases"], [])
+        self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted)
+        self.assertEqual(set(after), set(before) | {"demo:alias-only"})
+        improved = after["demo:alias-skills"]
+        self.assertEqual(improved["score"], .98)
+        self.assertEqual(improved["match_explanation"]["matched_role_phrases"], ["machine learning engineer"])
+        self.assertNotEqual(improved["recommendation_id"], old["recommendation_id"])
+        for jid in ("demo:one", "demo:hyphen-only"):
+            self.assertEqual(after[jid], before[jid])
+        self.assertNotEqual(after["demo:mixed"]["recommendation_id"], before["demo:mixed"]["recommendation_id"])
+        self.assertEqual(after["demo:mixed"]["match_explanation"]["matched_role_phrases"],
+                         ["machine learning engineer", "product manager"])
+        with restarted.db() as db:
+            historical = db.execute("SELECT features,base FROM recommendations WHERE id=?",
+                                    (old["recommendation_id"],)).fetchone()
+            self.assertEqual(json.loads(historical["features"]), ["skill:python"])
+            self.assertEqual(round(historical["base"], 2), .58)
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?", ("alice",)).fetchone()[0],
+                             old["recommendation_id"])
+        restarted.refresh()
+        self.assertEqual(by_job(restarted), after)
+
+    def test_explicit_remote_locations_filter_without_inventing_eligibility(self):
+        p = profile(dict(self.p, locations=[" Germany ", "FRANCE"]))
+        for allowed, expected in ((["Germany"], True), (["France", "Spain"], True),
+                                  (["Canada"], False), (["German"], False)):
+            with self.subTest(allowed=allowed):
+                j = job(dict(self.j, location="Canada", remote_locations=allowed), "demo")
+                self.assertEqual(features(p, j) is not None, expected)
+        normalized = job(dict(self.j, remote_locations=[" Germany ", "GERMANY", "France"]), "demo")
+        self.assertEqual(normalized["remote_locations"], ["france", "germany"])
+        legacy = job(dict(self.j, location="Canada"), "demo")
+        self.assertNotIn("remote_locations", legacy)
+        self.assertIsNotNone(features(p, legacy))
+        self.assertIsNotNone(features(profile(self.p), normalized))
+        self.assertIsNone(features(profile(dict(self.p, mode="onsite")), normalized))
+        any_mode = profile(dict(self.p, mode="any", locations=["Germany"]))
+        self.assertIsNone(features(any_mode, job(dict(self.j, mode="onsite", location="Canada"), "demo")))
+        self.assertIsNotNone(features(any_mode, job(dict(self.j, mode="onsite", location="Germany"), "demo")))
+        for invalid in ([], None, "Germany", [1], [" "], ["x"] * 51):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                job(dict(self.j, remote_locations=invalid), "demo")
+        with self.assertRaises(ValueError):
+            job(dict(self.j, mode="hybrid", remote_locations=["Germany"]), "demo")
+
+    def test_remote_restriction_source_edit_invalidates_and_preserves_history(self):
+        self.s.save_profile("alice", dict(self.p, locations=["Germany"]))
+        self.s.save_profile("bob", dict(self.p, locations=["Canada"]))
+        self.s.save_profile("charlie", self.p)
+        self.s.ingest("demo", [dict(self.j, location="Canada")])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]
+        self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+        restricted = dict(self.j, location="Canada", remote_locations=["Canada"])
+        self.s.ingest("demo", [restricted])
+        for user in ("alice", "bob", "charlie"):
+            self.assertEqual(self.s.recommendations(user), [])
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        self.assertEqual(restarted.recommendations("alice"), [])
+        for user in ("bob", "charlie"):
+            rec = restarted.recommendations(user)[0]
+            self.assertEqual(rec["job"]["remote_locations"], ["canada"])
+        before = restarted.recommendations("bob")
+        with patch("agent.time.time", return_value=before[0]["source_freshness"]["timestamp"] + 1):
+            restarted.ingest("demo", [dict(restricted, remote_locations=[" CANADA ", "Canada"])])
+            repeated = restarted.recommendations("bob")
+        self.assertEqual(repeated[0]["source_freshness"]["timestamp"], before[0]["source_freshness"]["timestamp"] + 1)
+        self.assertEqual([{k: v for k, v in rec.items() if k != "source_freshness"} for rec in repeated],
+                         [{k: v for k, v in rec.items() if k != "source_freshness"} for rec in before])
+        before = repeated
+        with self.assertRaises(ValueError):
+            restarted.ingest("demo", [dict(self.j, remote_locations=["Germany"]),
+                                      dict(self.j, id="invalid", remote_locations=[])])
+        self.assertEqual(restarted.recommendations("bob"), before)
+        restarted.feedback("alice", {"recommendation_id": old["recommendation_id"], "outcome": "interview"})
+        self.assertEqual(restarted.status("alice")["outcomes"], {"interview": 1})
+        restarted.ingest("demo", [dict(restricted, remote_locations=["Germany"])])
+        self.assertEqual(restarted.recommendations("bob"), [])
+        restarted.refresh()
+        self.assertEqual(restarted.recommendations("bob"), [])
+        new = restarted.recommendations("alice")[0]
+        self.assertNotEqual(new["recommendation_id"], old["recommendation_id"])
+        self.assertEqual(new["job"]["remote_locations"], ["germany"])
+        restarted.ingest("demo", [dict(self.j, location="Canada")])
+        restarted.refresh()
+        self.assertEqual(restarted.recommendations("alice")[0]["recommendation_id"], old["recommendation_id"])
+
+    def test_match_explanation_distinguishes_role_and_skill_evidence(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", dict(self.p, roles=["data analyst"]))
+        self.s.ingest("demo", [self.j,
+                               dict(self.j, id="role-only", skills=[]),
+                               dict(self.j, id="skill-only", title="Data Analyst", skills=["python"])])
+        self.s.refresh()
+        def by_job(store, user):
+            return {r["job"]["id"]: r for r in store.recommendations(user)}
+        before = by_job(self.s, "alice")
+        both = before["demo:one"]["match_explanation"]
+        self.assertEqual(both, {"matched_role_phrases": ["product manager"],
+                                "matched_skill_count": 1, "listed_skill_count": 2,
+                                "listed_skill_coverage": .5, "baseline_score": .815,
+                                "personalization_adjustment": 0.0,
+                                "score_kind": "heuristic_relevance_not_probability"})
+        role = before["demo:role-only"]["match_explanation"]
+        self.assertEqual(role["matched_role_phrases"], ["product manager"])
+        self.assertEqual(role["listed_skill_count"], 0)
+        self.assertIsNone(role["listed_skill_coverage"])
+        skill = before["demo:skill-only"]["match_explanation"]
+        self.assertEqual(skill["matched_role_phrases"], [])
+        self.assertEqual(skill["listed_skill_coverage"], 1.0)
+        self.assertEqual(skill["baseline_score"], .58)
+        self.assertEqual(by_job(self.s, "bob")["demo:skill-only"]["match_explanation"]
+                         ["matched_role_phrases"], ["data analyst"])
+        # Existing persisted snapshots never need a schema migration.
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        self.assertEqual(by_job(restarted, "alice"), before)
+        self.s.ingest("demo", [dict(self.j, skills=["sql"])])
+        self.assertNotIn("demo:one", by_job(self.s, "alice"))
+        self.s.refresh()
+        revised = by_job(self.s, "alice")["demo:one"]["match_explanation"]
+        self.assertEqual(revised["listed_skill_coverage"], 0.0)
+        self.assertEqual(revised["matched_role_phrases"], ["product manager"])
+
+    def test_match_explanation_reports_stored_clipped_personalization(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, skills=["python"])])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]
+        # Synthetic incumbent, not measured learning evidence. Refresh uses this
+        # unchanged-evidence model to exercise score clipping and attribution.
+        with self.s.db() as db:
+            db.execute("UPDATE models SET weights=? WHERE user=?", (json.dumps({"bias": .25}), "alice"))
+        self.assertEqual(self.s.recommendations("alice")[0], old)
+        self.s.refresh()
+        rec = self.s.recommendations("alice")[0]
+        explanation = rec["match_explanation"]
+        self.assertEqual(rec["score"], .99)
+        self.assertEqual(explanation["baseline_score"], .98)
+        self.assertEqual(explanation["personalization_adjustment"], .01)
+        self.assertEqual(self.s.recommendations("bob")[0]["match_explanation"]
+                         ["personalization_adjustment"], 0.0)
+        self.assertNotEqual(old["recommendation_id"], rec["recommendation_id"])
 
     def test_filters_pause_and_closure(self):
         self.s.save_profile("alice", self.p)
@@ -179,6 +690,199 @@ class RecruitingTests(unittest.TestCase):
         self.s.refresh()
         self.assertEqual(len(self.s.recommendations("alice")), 1)
 
+    def test_source_revision_blocks_late_reopen_and_stale_freshness(self):
+        start = 1700000000
+        day = 86400
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [dict(self.j, source_revision=1)])
+            self.s.refresh()
+            old = self.s.recommendations("alice")[0]
+            self.s.feedback("alice", {"recommendation_id": old["recommendation_id"], "rating": 1})
+            self.s.ingest("demo", [dict(self.j, source_revision=2, active=False)])
+            self.assertEqual(self.s.recommendations("alice"), [])
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        with patch("agent.time.time", return_value=start + day):
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=1)]), 0)
+            restarted.refresh()
+            self.assertEqual(restarted.recommendations("alice"), [])
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=3)]), 1)
+            restarted.refresh()
+            reopened = restarted.recommendations("alice")[0]
+            self.assertEqual(reopened["recommendation_id"], old["recommendation_id"])
+            self.assertNotIn("source_revision", reopened["job"])
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=4)]), 1)
+            self.assertEqual(restarted.recommendations("alice")[0]["recommendation_id"],
+                             reopened["recommendation_id"])
+        with patch("agent.time.time", return_value=start + 16 * day):
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=3)]), 0)
+            restarted.refresh()
+            self.assertEqual(restarted.recommendations("alice"), [])
+            with restarted.db() as db:
+                self.assertEqual(db.execute("SELECT seen FROM jobs WHERE id='demo:one'").fetchone()[0],
+                                 start + day)
+                self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user='alice'").fetchone()[0],
+                                 old["recommendation_id"])
+            self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=4)]), 1)
+            restarted.refresh()
+            self.assertEqual(len(restarted.recommendations("alice")), 1)
+
+    def test_source_revision_validation_isolation_and_atomic_conflicts(self):
+        self.s.ingest("demo", [self.j])  # Legacy ingestion remains supported until opt-in.
+        self.s.ingest("demo", [dict(self.j, source_revision=2, active=False)])
+        self.s.ingest("other", [self.j])
+        for bad in (None, False, 0, -1, 2**63, 1.5, "2"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.s.ingest("demo", [dict(self.j, id="invalid", source_revision=bad)])
+        for conflict in (self.j, dict(self.j, source_revision=2, active=True)):
+            with self.assertRaises(ValueError):
+                self.s.ingest("demo", [dict(self.j, id="new", source_revision=1), conflict])
+            with self.s.db() as db:
+                self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='demo:new'").fetchone())
+                self.assertIsNone(db.execute("SELECT id FROM job_source_revisions WHERE id='demo:new'").fetchone())
+                self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='demo:invalid'").fetchone())
+        self.assertEqual(self.s.ingest("demo", [dict(self.j, source_revision=2, active=False)]), 1)
+        self.assertEqual(self.s.ingest("demo", [dict(self.j, source_revision=1),
+                                               dict(self.j, id="new")]), 1)
+        self.s.save_profile("alice", self.p)
+        self.s.refresh()
+        self.assertEqual({r["job"]["id"] for r in self.s.recommendations("alice")},
+                         {"other:one", "demo:new"})
+
+    def test_ingest_report_distinguishes_empty_stale_and_mixed_batches(self):
+        self.assertEqual(self.s.ingest_report("demo", []),
+                         {"received": 0, "ingested": 0, "ignored_stale": 0, "unchanged": 0, "new_or_changed": 0})
+        self.assertEqual(self.s.ingest("demo", [dict(self.j, source_revision=2)]), 1)
+        stale = dict(self.j, source_revision=1, active=False)
+        self.assertEqual(self.s.ingest_report("demo", [stale]),
+                         {"received": 1, "ingested": 0, "ignored_stale": 1, "unchanged": 0, "new_or_changed": 0})
+        self.assertEqual(self.s.ingest_report("demo", [
+            stale, dict(self.j, id="new"), dict(self.j, id="versioned", source_revision=3)]),
+            {"received": 3, "ingested": 2, "ignored_stale": 1, "unchanged": 0, "new_or_changed": 2})
+        self.assertEqual(self.s.ingest_report("demo", [dict(self.j, source_revision=2)]),
+                         {"received": 1, "ingested": 1, "ignored_stale": 0, "unchanged": 1, "new_or_changed": 0})
+        with self.assertRaises(ValueError):
+            self.s.ingest_report("demo", [
+                dict(self.j, id="rollback"), dict(self.j, source_revision=2, active=False)])
+        with self.s.db() as db:
+            self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='demo:rollback'").fetchone())
+        self.assertEqual(self.s.ingest("demo", [stale]), 0)
+
+    def test_ingest_report_repeat_normalization_revision_and_restart(self):
+        with patch("agent.time.time", return_value=100):
+            self.assertEqual(self.s.ingest("demo", [dict(self.j, source_revision=2)]), 1)
+            self.s.ingest("demo", [dict(self.j, id="legacy")])
+        restarted = Store(self.s.path)
+        normalized = dict(self.j, source_revision=3, skills=["SQL", "Python"],
+                          title=" Product  Manager ")
+        with patch("agent.time.time", return_value=200):
+            report = restarted.ingest_report("demo", [
+                normalized, dict(self.j, id="legacy"), dict(self.j, id="new"),
+            ])
+        self.assertEqual(report, {"received": 3, "ingested": 3, "ignored_stale": 0,
+                                  "unchanged": 2, "new_or_changed": 1})
+        with restarted.db() as db:
+            self.assertEqual(db.execute("SELECT seen FROM jobs WHERE id='demo:one'").fetchone()["seen"], 200)
+        report = restarted.ingest_report("demo", [
+            dict(self.j, source_revision=2, active=False),
+            dict(self.j, id="legacy", active=False),
+            dict(self.j, id="new"),
+        ])
+        self.assertEqual(report, {"received": 3, "ingested": 2, "ignored_stale": 1,
+                                  "unchanged": 1, "new_or_changed": 1})
+        self.assertEqual(restarted.ingest_report("demo", [dict(self.j, source_revision=4, active=False)]),
+                         {"received": 1, "ingested": 1, "ignored_stale": 0,
+                          "unchanged": 0, "new_or_changed": 1})
+        self.assertEqual(restarted.ingest_report("demo", [dict(self.j, source_revision=5)]),
+                         {"received": 1, "ingested": 1, "ignored_stale": 0,
+                          "unchanged": 0, "new_or_changed": 1})
+
+    def test_source_observation_replay_cannot_renew_freshness(self):
+        start = 1700000000
+        late = start + 16 * 86400
+        explicit = dict(self.j, source_revision=1, source_observed_at=start)
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [explicit, dict(self.j, id="legacy")])
+            self.s.refresh()
+            original = next(r for r in self.s.recommendations("alice") if r["job"]["id"] == "demo:one")
+            self.assertNotIn("source_observed_at", original["job"])
+        restarted = Store(self.s.path)
+        with patch("agent.time.time", return_value=late):
+            self.assertEqual(restarted.ingest_report("demo", [explicit, dict(self.j, id="legacy")]),
+                             {"received": 2, "ingested": 2, "ignored_stale": 0,
+                              "unchanged": 2, "new_or_changed": 0})
+            # Both read-time filtering and refreshed ranking must use observation, not receipt.
+            self.assertEqual({r["job"]["id"] for r in restarted.recommendations("alice")}, {"demo:legacy"})
+            restarted.refresh()
+            self.assertEqual({r["job"]["id"] for r in restarted.recommendations("alice")}, {"demo:legacy"})
+            with restarted.db() as db:
+                self.assertEqual(db.execute("SELECT seen FROM jobs WHERE id='demo:one'").fetchone()[0], late)
+                self.assertEqual(db.execute("SELECT observed_at FROM job_source_observations WHERE id='demo:one'").fetchone()[0], start)
+            # Same revision and payload, but a genuinely newer source observation.
+            restarted.ingest("demo", [dict(explicit, source_observed_at=late)])
+            restarted.refresh()
+            recovered = next(r for r in restarted.recommendations("alice") if r["job"]["id"] == "demo:one")
+            self.assertEqual(recovered["recommendation_id"], original["recommendation_id"])
+            # Opting a legacy job into a known old observation hides it immediately.
+            restarted.ingest("demo", [dict(self.j, id="legacy", source_observed_at=start)])
+            self.assertEqual({r["job"]["id"] for r in restarted.recommendations("alice")}, {"demo:one"})
+
+    def test_candidate_source_freshness_is_live_not_snapshot_evidence(self):
+        start = 1700000000
+        explicit = dict(self.j, source_revision=1, source_observed_at=start - 60)
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [explicit, dict(self.j, id="legacy")])
+            self.s.refresh()
+            original = {r["job"]["id"]: r for r in self.s.recommendations("alice")}
+            self.assertEqual(original["demo:one"]["source_freshness"],
+                             {"basis": "source_reported_observation", "timestamp": start - 60,
+                              "independently_verified": False})
+            self.assertEqual(original["demo:legacy"]["source_freshness"],
+                             {"basis": "receipt_only", "timestamp": start,
+                              "independently_verified": False})
+        restarted = Store(self.s.path)
+        with patch("agent.time.time", return_value=start + 100):
+            restarted.ingest("demo", [explicit, dict(self.j, id="legacy")])
+            repeated = {r["job"]["id"]: r for r in restarted.recommendations("alice")}
+            self.assertEqual(repeated["demo:one"], original["demo:one"])
+            self.assertEqual(repeated["demo:legacy"]["source_freshness"]["timestamp"], start + 100)
+            restarted.ingest("demo", [dict(explicit, source_observed_at=start + 90)])
+            updated = next(r for r in restarted.recommendations("alice") if r["job"]["id"] == "demo:one")
+            self.assertEqual(updated["source_freshness"]["timestamp"], start + 90)
+            self.assertEqual({k: v for k, v in updated.items() if k != "source_freshness"},
+                             {k: v for k, v in original["demo:one"].items() if k != "source_freshness"})
+            with restarted.db() as db:
+                stored = json.loads(db.execute("SELECT snapshot FROM recommendations WHERE id=?",
+                                               (updated["recommendation_id"],)).fetchone()[0])
+                self.assertNotIn("source_freshness", stored)
+            self.assertEqual(restarted.recommendations("bob"), [])
+        with patch("agent.time.time", return_value=start + 16 * 86400):
+            self.assertEqual(restarted.recommendations("alice"), [])
+
+    def test_source_observation_validation_and_atomicity(self):
+        start = 1700000000
+        current = dict(self.j, source_revision=2, source_observed_at=start)
+        with patch("agent.time.time", return_value=start):
+            self.s.ingest("demo", [current])
+            for bad in (None, False, 0, -1, 1.5, str(start), start + 1):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    self.s.ingest("demo", [dict(self.j, id="invalid", source_observed_at=bad)])
+        with patch("agent.time.time", return_value=start + 86400):
+            for bad in (dict(self.j, source_revision=3),
+                        dict(self.j, source_revision=3, source_observed_at=start - 1)):
+                with self.assertRaises(ValueError):
+                    self.s.ingest("demo", [dict(self.j, id="rollback", source_observed_at=start), bad])
+            self.assertEqual(self.s.ingest_report("demo", [dict(current, source_revision=1,
+                             source_observed_at=start - 1, active=False)])["ignored_stale"], 1)
+            self.s.ingest("other", [self.j])
+        with self.s.db() as db:
+            self.assertEqual({r[0] for r in db.execute("SELECT id FROM jobs")}, {"demo:one", "other:one"})
+            self.assertEqual([tuple(r) for r in db.execute("SELECT id, observed_at FROM job_source_observations")],
+                             [("demo:one", start)])
+            self.assertEqual(db.execute("SELECT revision FROM job_source_revisions WHERE id='demo:one'").fetchone()[0], 2)
+
     def test_learning_gate(self):
         rows = []
         for i in range(200):
@@ -196,6 +900,116 @@ class RecruitingTests(unittest.TestCase):
         # if holdout labels stay the same.
         noisy = [dict(r, rating=1-r["rating"]) if not holdout(r["job"]) else r for r in rows]
         self.assertEqual(learn(noisy, weights)[0], weights)
+
+    def test_retraction_invalidates_learned_incumbent_and_shortlist(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        # Exactly the minimum train/holdout counts; removing a training
+        # label must make promotion impossible, not retain the old weights.
+        counts = {False: 0, True: 0}
+        items, labels = [], {}
+        for i in range(200):
+            jid = "demo:" + str(i)
+            held = holdout(jid)
+            if counts[held] >= (5 if held else 15):
+                continue
+            rating = counts[held] % 2
+            counts[held] += 1
+            items.append(dict(self.j, id=str(i), skills=["python"] if rating else ["sql"]))
+            labels[jid] = rating
+        self.assertEqual(counts, {False: 15, True: 5})
+        self.s.ingest("demo", items)
+        self.s.refresh()
+        bob = self.s.recommendations("bob")
+        baseline_version = self.s.status("bob")["model_version"]
+        for rec in self.s.recommendations("alice"):
+            jid = rec["job"]["id"]
+            self.s.feedback("alice", {"recommendation_id": rec["recommendation_id"],
+                                      "rating": labels[jid]})
+        self.s.refresh()
+        self.assertTrue(self.s.status("alice")["evaluation"]["promoted"])
+        self.assertNotEqual(self.s.status("alice")["model_version"], baseline_version)
+        self.assertTrue(any(r["match_explanation"]["personalization_adjustment"] != 0
+                            for r in self.s.recommendations("alice")))
+        target = next(jid for jid, rating in labels.items() if not rating and not holdout(jid))
+        with self.s.db() as db:
+            rid = db.execute("SELECT rec FROM ratings WHERE user=? AND job=?",
+                             ("alice", target)).fetchone()[0]
+        dismissed = next(r for r in self.s.dismissed_ratings("alice")["dismissed"]
+                         if r["recommendation_id"] == rid)
+        undo = {k: dismissed[k] for k in ("recommendation_id", "rating_version")}
+        self.s.feedback("alice", {"recommendation_id": rid, "outcome": "interview"})
+        self.assertEqual(self.s.retract_rating("alice", undo), {"retracted": True})
+        self.assertIsNone(self.s.status("alice")["model_version"])
+        self.assertEqual(self.s.recommendations("alice"), [])
+        self.assertEqual(self.s.recommendations("bob"), bob)
+        restarted = Store(self.s.path)
+        restarted.refresh()
+        status = restarted.status("alice")
+        self.assertEqual(status["model_version"], baseline_version)
+        self.assertEqual(status["evaluation"]["train"], 14)
+        self.assertEqual(status["evaluation"]["holdout"], 5)
+        self.assertFalse(status["evaluation"]["promoted"])
+        self.assertEqual(status["outcomes"], {"interview": 1})
+        restored = restarted.recommendations("alice")
+        self.assertIn(target, {r["job"]["id"] for r in restored})
+        self.assertTrue(all(r["match_explanation"]["personalization_adjustment"] == 0
+                            for r in restored))
+        self.assertEqual(restarted.recommendations("bob"), bob)
+        with restarted.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings WHERE user='alice'").fetchone()[0], 19)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM model_history WHERE user='alice'").fetchone()[0], 1)
+
+    def test_corrected_rating_invalidates_only_affected_learned_model(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        counts = {False: 0, True: 0}
+        items, labels = [], {}
+        for i in range(200):
+            jid = "demo:" + str(i)
+            held = holdout(jid)
+            if counts[held] >= (5 if held else 15):
+                continue
+            rating = counts[held] % 2
+            counts[held] += 1
+            items.append(dict(self.j, id=str(i), skills=["python"] if rating else ["sql"]))
+            labels[jid] = rating
+        self.assertEqual(counts, {False: 15, True: 5})
+        self.s.ingest("demo", items)
+        self.s.refresh()
+        baseline = self.s.status("bob")["model_version"]
+        for user in ("alice", "bob"):
+            for rec in self.s.recommendations(user):
+                self.s.feedback(user, {"recommendation_id": rec["recommendation_id"],
+                                      "rating": labels[rec["job"]["id"]]})
+        self.s.refresh()
+        self.assertTrue(self.s.status("alice")["evaluation"]["promoted"])
+        self.assertTrue(self.s.status("bob")["evaluation"]["promoted"])
+        version = self.s.status("alice")["model_version"]
+        self.assertNotEqual(version, baseline)
+        alice = self.s.recommendations("alice")
+        bob = self.s.recommendations("bob")
+        target = next(jid for jid, rating in labels.items() if rating and not holdout(jid))
+        with self.s.db() as db:
+            rid = db.execute("SELECT rec FROM ratings WHERE user=? AND job=?",
+                             ("alice", target)).fetchone()[0]
+        self.s.feedback("alice", {"recommendation_id": rid, "rating": 1})
+        self.assertEqual(self.s.status("alice")["model_version"], version)
+        self.assertEqual(self.s.recommendations("alice"), alice)
+        self.s.feedback("alice", {"recommendation_id": rid, "rating": 0, "outcome": "interview"})
+        self.assertIsNone(self.s.status("alice")["model_version"])
+        self.assertEqual(self.s.recommendations("alice"), [])
+        self.assertEqual(self.s.recommendations("bob"), bob)
+        self.assertEqual(self.s.status("bob")["model_version"], version)
+        restarted = Store(self.s.path)
+        self.assertIsNone(restarted.status("alice")["model_version"])
+        self.assertEqual(restarted.status("alice")["outcomes"], {"interview": 1})
+        restarted.refresh()
+        self.assertNotIn(target, {r["job"]["id"] for r in restarted.recommendations("alice")})
+        self.assertEqual(restarted.recommendations("bob"), bob)
+        with restarted.db() as db:
+            self.assertEqual(db.execute("SELECT rating FROM ratings WHERE user=? AND job=?",
+                                        ("alice", target)).fetchone()[0], 0)
 
     def test_revision_changes_do_not_reuse_old_ratings(self):
         self.s.save_profile("alice", self.p)
@@ -254,6 +1068,165 @@ class RecruitingTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_event_times WHERE user='alice'").fetchone()[0], 0)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_event_times WHERE user='bob'").fetchone()[0], 1)
 
+    def test_offer_timing_uses_only_same_job_reported_dates(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, id=str(i)) for i in range(5)])
+        self.s.refresh()
+        recs = {r["job"]["id"]: r["recommendation_id"] for r in self.s.recommendations("alice")}
+        def report(i, stage, **extra):
+            self.s.feedback("alice", {"recommendation_id": recs["demo:" + str(i)],
+                                      "outcome": stage, **extra})
+        start = 1700000000
+        # Valid zero and two-day pairs, including reporting the offer first.
+        report(0, "offer", outcome_at=start)
+        report(0, "applied", outcome_at=start)
+        report(1, "applied", outcome_at=start)
+        report(1, "offer", outcome_at=start + 172800)
+        report(1, "interview", outcome_at=start + 3600)
+        report(2, "applied")
+        report(2, "offer")
+        report(3, "applied", outcome_at=start + 100)
+        report(3, "offer", outcome_at=start)
+        report(4, "offer", outcome_at=start)
+        bob = next(r for r in self.s.recommendations("bob") if r["job"]["id"] == "demo:4")
+        self.s.feedback("bob", {"recommendation_id": bob["recommendation_id"],
+                                "outcome": "applied", "outcome_at": start - 100})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        status = restarted.status("alice")
+        self.assertEqual(status["offer_timing"],
+                         {"basis": "candidate_reported_event_time", "verified": False,
+                          "offers_reported": 5, "paired_offers": 2, "missing_event_times": 2,
+                          "out_of_order": 1, "median_applied_to_offer_seconds": 86400})
+        self.assertEqual(status["interview_timing"]["median_applied_to_interview_seconds"], 3600)
+        self.assertIsNone(restarted.status("bob")["offer_timing"]["median_applied_to_offer_seconds"])
+        report(3, "offer", outcome_at=start + 100)
+        report(3, "offer")  # No duplicate event or loss of the explicit correction.
+        timing = restarted.status("alice")["offer_timing"]
+        self.assertEqual(timing["offers_reported"], 5)
+        self.assertEqual(timing["paired_offers"], 3)
+        self.assertEqual(timing["out_of_order"], 0)
+        self.assertEqual(timing["median_applied_to_offer_seconds"], 0)
+        restarted.delete_profile("alice")
+        self.assertEqual(restarted.status("alice")["offer_timing"]["offers_reported"], 0)
+        self.assertIsNone(restarted.status("alice")["offer_timing"]["median_applied_to_offer_seconds"])
+
+    def test_reported_application_funnel_deduplicates_and_preserves_unknowns(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, id=str(i)) for i in range(6)])
+        self.s.refresh()
+        recs = {r["job"]["id"]: r["recommendation_id"] for r in self.s.recommendations("alice")}
+
+        def report(i, *stages):
+            for stage in stages:
+                self.s.feedback("alice", {"recommendation_id": recs["demo:" + str(i)],
+                                          "outcome": stage})
+
+        report(0, "applied")
+        report(1, "applied", "reply", "interview", "interview")
+        report(2, "offer", "applied")
+        report(3, "rejected", "interview")
+        report(4, "applied", "rejected", "withdrawn")
+        # Job 5 was selected but has no outcome report.
+        bob = next(r for r in self.s.recommendations("bob") if r["job"]["id"] == "demo:3")
+        self.s.feedback("bob", {"recommendation_id": bob["recommendation_id"],
+                                "outcome": "applied"})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        funnel = restarted.status("alice")["reported_application_funnel"]
+        self.assertFalse(funnel["verified"])
+        self.assertEqual(funnel["applications_reported"], 4)
+        self.assertEqual(funnel["no_followup_reported"], 1)
+        stages = funnel["among_reported_applications"]
+        for stage in ("reply", "interview", "offer", "rejected", "withdrawn"):
+            self.assertEqual(stages[stage], {"reported_jobs": 1, "reported_share": .25,
+                                            "not_reported_jobs": 3})
+        self.assertEqual(funnel["stage_reports_without_application"],
+                         {"reply": 0, "interview": 1, "offer": 0, "rejected": 1, "withdrawn": 0})
+        self.assertEqual(restarted.status("bob")["reported_application_funnel"]
+                         ["no_followup_reported"], 1)
+        report(3, "applied")  # Late explicit backfill, not an inferred application.
+        updated = restarted.status("alice")["reported_application_funnel"]
+        self.assertEqual(updated["applications_reported"], 5)
+        self.assertEqual(updated["among_reported_applications"]["interview"]["reported_share"], .4)
+        self.assertEqual(updated["stage_reports_without_application"]["interview"], 0)
+        restarted.delete_profile("alice")
+        empty = restarted.status("alice")["reported_application_funnel"]
+        self.assertEqual(empty["applications_reported"], 0)
+        self.assertIsNone(empty["among_reported_applications"]["offer"]["reported_share"])
+        self.assertEqual(restarted.status("bob")["reported_application_funnel"]
+                         ["applications_reported"], 1)
+
+    def test_application_cohort_fixed_window_and_date_corrections(self):
+        day = 86400
+        now = 1705000000
+        start = now - 30 * day
+        with patch("agent.time.time", return_value=now):
+            self.s.save_profile("alice", self.p)
+            self.s.save_profile("bob", self.p)
+            self.s.ingest("demo", [dict(self.j, id=str(i)) for i in range(8)])
+            self.s.refresh()
+            recs = {r["job"]["id"]: r["recommendation_id"] for r in self.s.recommendations("alice")}
+
+            def report(i, stage, stamp=None):
+                data = {"recommendation_id": recs["demo:" + str(i)], "outcome": stage}
+                if stamp is not None:
+                    data["outcome_at"] = stamp
+                self.s.feedback("alice", data)
+
+            report(0, "applied", start)
+            report(0, "interview", now)  # Exactly 30 days is eligible.
+            report(0, "interview", now)
+            report(0, "offer", start)  # Zero-day outcome is eligible.
+            report(1, "applied", start - day)
+            report(1, "interview", now)  # 31 days: outside the window.
+            report(2, "applied", start)
+            report(2, "interview")
+            report(3, "applied", start)
+            report(3, "interview", start - 1)
+            report(4, "applied", start)
+            report(5, "applied", start + 1)
+            report(5, "interview", now)  # Recent application excluded even with a result.
+            report(6, "applied")
+            report(7, "interview", start)  # No explicit application.
+            bob = next(r for r in self.s.recommendations("bob") if r["job"]["id"] == "demo:0")
+            self.s.feedback("bob", {"recommendation_id": bob["recommendation_id"],
+                                    "outcome": "applied", "outcome_at": start})
+            reopened = Store(Path(self.tmp.name) / "data.sqlite")
+            cohort = reopened.status("alice")["reported_application_cohort"]
+            self.assertFalse(cohort["verified"])
+            self.assertEqual(cohort["window_seconds"], 30 * day)
+            self.assertEqual(cohort["as_of"], now)
+            self.assertEqual((cohort["mature_applications"], cohort["recent_applications"],
+                              cohort["undated_applications"], cohort["invalid_application_times"]),
+                             (5, 1, 1, 0))
+            self.assertEqual(cohort["among_mature_applications"]["interview"],
+                             {"within_window": 1, "after_window": 1, "missing_event_time": 1,
+                              "invalid_event_time": 1, "not_reported": 1,
+                              "reported_within_window_share": .2})
+            self.assertEqual(cohort["among_mature_applications"]["offer"]["within_window"], 1)
+            self.assertEqual(cohort["among_mature_applications"]["offer"]["not_reported"], 4)
+            self.assertEqual(reopened.status("bob")["reported_application_cohort"]
+                             ["among_mature_applications"]["interview"]["not_reported"], 1)
+            report(3, "interview", start)  # Explicit correction.
+            self.assertEqual(reopened.status("alice")["reported_application_cohort"]
+                             ["among_mature_applications"]["interview"]["within_window"], 2)
+        with patch("agent.time.time", return_value=now + 1):
+            self.assertEqual(reopened.status("alice")["reported_application_cohort"]
+                             ["mature_applications"], 6)
+        # A clock rollback must not treat future-dated applications or results as observed.
+        with patch("agent.time.time", return_value=start - 1):
+            rollback = reopened.status("alice")["reported_application_cohort"]
+            self.assertEqual(rollback["invalid_application_times"], 5)
+            self.assertEqual(rollback["mature_applications"], 0)
+            self.assertIsNone(rollback["among_mature_applications"]["interview"]
+                              ["reported_within_window_share"])
+        reopened.delete_profile("alice")
+        self.assertEqual(reopened.status("alice")["reported_application_cohort"]
+                         ["mature_applications"], 0)
+        self.assertEqual(reopened.status("bob")["reported_application_cohort"]
+                         ["mature_applications"], 1)
+
     def test_outcome_date_validation_and_legacy_database(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])
@@ -279,6 +1252,89 @@ class RecruitingTests(unittest.TestCase):
         timing = restarted.status("alice")["interview_timing"]
         self.assertEqual(timing["paired_interviews"], 1)
         self.assertEqual(timing["median_applied_to_interview_seconds"], 0)
+
+    def test_satisfaction_is_release_scoped_and_deduplicated(self):
+        store = Store(Path(self.tmp.name) / "sat.sqlite", "release-1")
+        self.assertEqual(store.status("u0")["release"], "release-1")
+        for i in range(10):
+            user = "u" + str(i)
+            store.save_profile(user, self.p)
+            data = {"release": "release-1", "area": "overall", "rating": 1 if i < 3 else 5}
+            for _ in range(2):
+                store.satisfaction(user, data)
+            if i == 8:
+                self.assertEqual(store.satisfaction_report()["areas"]["overall"],
+                                 {"state": "insufficient_evidence"})
+        result = store.satisfaction_report()["areas"]["overall"]
+        self.assertEqual(result["respondents"], 10)
+        self.assertEqual(result["positive_share"], .7)
+        self.assertEqual(result["state"], "needs_improvement")
+        restarted = Store(Path(self.tmp.name) / "sat.sqlite", "release-1")
+        restarted.satisfaction("u0", {"release": "release-1", "area": "overall", "rating": 5})
+        self.assertEqual(restarted.satisfaction_report()["areas"]["overall"]["state"], "target_met")
+        self.assertEqual(restarted.satisfaction_report()["areas"]["overall"]["respondents"], 10)
+        newer = Store(Path(self.tmp.name) / "sat.sqlite", "release-2")
+        self.assertEqual(newer.satisfaction_report()["areas"]["overall"]["state"],
+                         "insufficient_evidence")
+        with self.assertRaises(ValueError):
+            newer.satisfaction("u0", {"release": "release-1", "area": "overall", "rating": 5})
+        restarted.delete_profile("u0")
+        self.assertEqual(restarted.satisfaction_report()["areas"]["overall"]["state"],
+                         "insufficient_evidence")
+
+    def test_satisfaction_rejects_non_structured_or_unscoped_feedback(self):
+        self.s.save_profile("alice", self.p)
+        valid = {"release": "development", "area": "usability", "rating": 3}
+        for bad in [dict(valid, rating=True), dict(valid, rating=6), dict(valid, area="private text"),
+                    dict(valid, message="raw text"), dict(valid, user="bob"), dict(valid, release="other")]:
+            with self.assertRaises(ValueError):
+                self.s.satisfaction("alice", bad)
+        with self.assertRaises(LookupError):
+            self.s.satisfaction("unknown", valid)
+        self.assertTrue(self.s.satisfaction("alice", valid)["accepted"])
+        self.assertEqual(self.s.status("alice")["outcomes"], {})
+        self.assertNotIn("alice", json.dumps(self.s.satisfaction_report()))
+
+
+    @patch("agent.time.time", return_value=1800000000)
+    def test_release_feedback_and_interview_timing_coexist_after_upgrade(self, _clock):
+        # Compare identical observation times: reported_application_cohort.as_of
+        # advances with the clock even when the profile and persisted data are unchanged.
+        # Model the existing PR #1 database before the release-satisfaction table.
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        for user in ("alice", "bob"):
+            rec = self.s.recommendations(user)[0]["recommendation_id"]
+            for stage, stamp in (("applied", 1700000000), ("interview", 1700000100)):
+                self.s.feedback(user, {"recommendation_id": rec, "outcome": stage,
+                                       "outcome_at": stamp})
+        with self.s.db() as db:
+            db.execute("DROP TABLE satisfaction")
+        updated = Store(Path(self.tmp.name) / "data.sqlite", "release-1")
+        for user in ("alice", "bob"):
+            updated.satisfaction(user, {"release": "release-1", "area": "overall", "rating": 4})
+            before = updated.status(user)
+            self.assertEqual(before["release"], "release-1")
+            self.assertEqual(before["reported_application_cohort"]["as_of"], 1800000000)
+            self.assertEqual(before["interview_timing"]["median_applied_to_interview_seconds"], 100)
+            self.assertFalse(before["interview_timing"]["verified"])
+            self.assertEqual(before["outcomes"], {"applied": 1, "interview": 1})
+            updated.save_profile(user, self.p)
+            self.assertEqual(updated.status(user), before)
+        restarted = Store(Path(self.tmp.name) / "data.sqlite", "release-1")
+        restarted.delete_profile("alice")
+        with restarted.db() as db:
+            for table in ("satisfaction", "outcome_event_times"):
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM " + table + " WHERE user=?",
+                                            ("alice",)).fetchone()[0], 0)
+                self.assertGreater(db.execute("SELECT COUNT(*) FROM " + table + " WHERE user=?",
+                                              ("bob",)).fetchone()[0], 0)
+        self.assertEqual(restarted.status("bob")["interview_timing"]["paired_interviews"], 1)
+        self.assertEqual(restarted.status("alice")["interview_timing"]["paired_interviews"], 0)
+        self.assertEqual(restarted.satisfaction_report()["areas"]["overall"]["state"],
+                         "insufficient_evidence")
 
 
 if __name__ == "__main__":
