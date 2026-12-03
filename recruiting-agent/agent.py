@@ -244,6 +244,9 @@ CREATE TRIGGER IF NOT EXISTS profile_edit_version_delete AFTER DELETE ON profile
   DELETE FROM profile_edit_versions WHERE user=OLD.user;
 END;
 INSERT OR IGNORE INTO profile_edit_versions SELECT user,lower(hex(randomblob(32))) FROM profiles;
+-- A completed matching cycle is tied to the exact candidate profile edit version.
+-- No backfill: a legacy empty shortlist is not proof of a completed evaluation.
+CREATE TABLE IF NOT EXISTS matching_refresh_versions(user TEXT PRIMARY KEY, token TEXT NOT NULL);
 -- Legacy profiles intentionally have no generation until deleted and recreated.
 CREATE TABLE IF NOT EXISTS profile_generations(user TEXT PRIMARY KEY, token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
@@ -471,7 +474,7 @@ class Store:
             for table in ("shortlist", "ratings", "rating_versions", "outcomes", "recommendations", "models",
                           "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
                           "satisfaction_prompts", "satisfaction_prompt_requests", "satisfaction_interactions",
-                          "satisfaction_receipts", "profile_generations", "profiles"):
+                          "satisfaction_receipts", "matching_refresh_versions", "profile_generations", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
     def feedback(self, user, data, *, conditional_date=False, current_rating=False):
@@ -711,6 +714,11 @@ class Store:
                     db.execute("INSERT INTO outcome_attribution VALUES(?,?,?,?) "
                                "ON CONFLICT(id) DO UPDATE SET selected=excluded.selected",
                                (rid, user, jid, now))
+                # Record completion even when ranking produced zero results. This
+                # commits atomically with the shortlist, never on an aborted cycle.
+                db.execute("INSERT INTO matching_refresh_versions SELECT user,token "
+                           "FROM profile_edit_versions WHERE user=? "
+                           "ON CONFLICT(user) DO UPDATE SET token=excluded.token", (user,))
             # Before expiring full snapshots, preserve only the minimal outcome key.
             # For pre-upgrade rows the creation time is the conservative fallback:
             # do not invent a later selection or a candidate impression.
@@ -729,45 +737,70 @@ class Store:
 
     def recommendations(self, user):
         with self.db(readonly=True) as db:
-            rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
-                              "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
-                              "JOIN recommendations r ON r.id=s.rec "
-                              "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
-                              "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
-                              "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
-                              "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
-                              (user, user, time.time()-FRESH_SECONDS))
-            dismissed = self.dismissed_jobs(db, user)
-            results = []
-            for r in rows:
-                snapshot = json.loads(r["snapshot"])
-                # A source edit can invalidate eligibility, scoring and the draft.
-                # Do not serve the old snapshot or mutate its historical feedback evidence.
-                if (snapshot["job"] != json.loads(r["current_job"]) or
-                        dismissed.get(r["job"]) == snapshot["job"]):
-                    continue
-                # Explain the evidence actually used for this stored recommendation.
-                # Do not recompute it against a newer profile or model.
-                matched_roles = [f[5:] for f in json.loads(r["features"]) if f.startswith("role:")]
-                listed = len(snapshot["job"]["skills"])
-                matched = len(snapshot["matched_skills"])
-                baseline = round(r["base"], 4)
-                final = round(r["score"], 4)
-                explanation = {"matched_role_phrases": matched_roles,
-                               "matched_skill_count": matched, "listed_skill_count": listed,
-                               "listed_skill_coverage": round(matched / listed, 4) if listed else None,
-                               "baseline_score": baseline,
-                               "personalization_adjustment": round(final - baseline, 4),
-                               "score_kind": "heuristic_relevance_not_probability"}
-                observed = r["source_observed_at"]
-                freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
-                             "timestamp": observed if observed is not None else r["received_at"],
-                             "independently_verified": False}
-                results.append({"recommendation_id": r["id"], "score": final,
-                                "model_version": r["version"], **snapshot,
-                                "rating_version": r["rating_version"],
-                                "match_explanation": explanation, "source_freshness": freshness})
-            return results
+            return self._recommendations(db, user)
+
+    def recommendation_view(self, user):
+        """Candidate-scoped shortlist and readiness from one read transaction."""
+        with self.db(readonly=True) as db:
+            row = db.execute(
+                "SELECT p.payload,v.token AS current_version,m.token AS completed_version "
+                "FROM profiles p LEFT JOIN profile_edit_versions v ON v.user=p.user "
+                "LEFT JOIN matching_refresh_versions m ON m.user=p.user WHERE p.user=?",
+                (user,)).fetchone()
+            items = self._recommendations(db, user)
+            if row is None:
+                state = "profile_required"
+            elif json.loads(row["payload"])["paused"]:
+                state = "paused"
+            elif items:
+                state = "ready"
+            elif (row["current_version"] is None or
+                  row["current_version"] != row["completed_version"]):
+                state = "awaiting_refresh"
+            else:
+                state = "no_current_matches"
+            return {"recommendations": items, "matching_state": state}
+
+    def _recommendations(self, db, user):
+        rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
+                          "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
+                          "JOIN recommendations r ON r.id=s.rec "
+                          "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
+                          "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
+                          "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
+                          "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
+                          (user, user, time.time()-FRESH_SECONDS))
+        dismissed = self.dismissed_jobs(db, user)
+        results = []
+        for r in rows:
+            snapshot = json.loads(r["snapshot"])
+            # A source edit can invalidate eligibility, scoring and the draft.
+            # Do not serve the old snapshot or mutate its historical feedback evidence.
+            if (snapshot["job"] != json.loads(r["current_job"]) or
+                    dismissed.get(r["job"]) == snapshot["job"]):
+                continue
+            # Explain the evidence actually used for this stored recommendation.
+            # Do not recompute it against a newer profile or model.
+            matched_roles = [f[5:] for f in json.loads(r["features"]) if f.startswith("role:")]
+            listed = len(snapshot["job"]["skills"])
+            matched = len(snapshot["matched_skills"])
+            baseline = round(r["base"], 4)
+            final = round(r["score"], 4)
+            explanation = {"matched_role_phrases": matched_roles,
+                           "matched_skill_count": matched, "listed_skill_count": listed,
+                           "listed_skill_coverage": round(matched / listed, 4) if listed else None,
+                           "baseline_score": baseline,
+                           "personalization_adjustment": round(final - baseline, 4),
+                           "score_kind": "heuristic_relevance_not_probability"}
+            observed = r["source_observed_at"]
+            freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
+                         "timestamp": observed if observed is not None else r["received_at"],
+                         "independently_verified": False}
+            results.append({"recommendation_id": r["id"], "score": final,
+                            "model_version": r["version"], **snapshot,
+                            "rating_version": r["rating_version"],
+                            "match_explanation": explanation, "source_freshness": freshness})
+        return results
 
     def recommendation_history(self, user, limit=50, after=None):
         """Bounded, candidate-scoped job history; not an active shortlist."""
@@ -1331,7 +1364,7 @@ def handler(store, admin, users, interval):
                     store.delete_profile(user)
                     return self.reply(200, {"deleted": True})
                 if route == ("GET", "/recommendations"):
-                    return self.reply(200, {"recommendations": store.recommendations(user)})
+                    return self.reply(200, store.recommendation_view(user))
                 if self.command == "GET" and (self.path == "/recommendations/history" or
                                                self.path.startswith("/recommendations/history?")):
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True,

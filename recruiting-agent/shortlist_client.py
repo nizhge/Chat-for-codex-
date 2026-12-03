@@ -206,6 +206,12 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
     items = payload.get("recommendations")
     if not isinstance(items, list) or len(items) > 30:
         raise ValueError("Invalid shortlist")
+    state = payload.get("matching_state")
+    if "matching_state" in payload:
+        if (not isinstance(state, str) or state not in (
+                "ready", "profile_required", "paused", "awaiting_refresh", "no_current_matches")
+                or (state == "ready") != bool(items)):
+            raise ValueError("Invalid shortlist readiness")
     # Validate the complete response before displaying any recommendations.
     lines = []
     ids = set()
@@ -235,6 +241,19 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
          "Current recommendations; vacancy availability is not independently verified.")
     if not lines:
         show("Пока нет рекомендаций." if ru else "No current recommendations.")
+        details = {
+            "profile_required": ("Сначала настройте профиль кандидата.", "Set up your candidate profile first."),
+            "paused": ("Подбор приостановлен. Его можно возобновить в настройках.",
+                       "Matching is paused. Resume it in preferences."),
+            "awaiting_refresh": ("Для текущих настроек ещё не подтверждён завершённый цикл подбора.",
+                                 "No completed matching cycle is confirmed for the current preferences yet."),
+            "no_current_matches": ("Цикл для текущих настроек завершён, но сейчас нет доступных рекомендаций. "
+                                   "Попробуйте изменить настройки или проверить позже.",
+                                   "A cycle completed for current preferences, but no recommendations are available now. "
+                                   "Adjust preferences or check again later."),
+        }
+        if state in details:
+            show(details[state][0 if ru else 1])
     for line in lines:
         show(line)
     if feedback and items:

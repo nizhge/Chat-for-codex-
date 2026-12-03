@@ -21,6 +21,38 @@ def rec(basis, stamp):
 
 
 class ShortlistRenderTests(unittest.TestCase):
+    def test_empty_matching_states_are_distinct_and_localized(self):
+        class StateAPI(FakeAPI):
+            def __init__(self, state, items):
+                super().__init__(items)
+                self.state = state
+
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state=self.state)
+
+        for state, phrase in (("profile_required", "Set up your candidate profile"),
+                              ("paused", "Matching is paused"),
+                              ("awaiting_refresh", "No completed matching cycle"),
+                              ("no_current_matches", "A cycle completed")):
+            api = StateAPI(state, [])
+            out = []
+            run_shortlist(api, "en", out.append, feedback=True,
+                          ask=lambda _: self.fail("Empty list must not prompt"))
+            self.assertTrue(any(line.startswith(phrase) for line in out))
+            self.assertEqual(api.calls, [("GET", "/recommendations")])
+        out = []
+        run_shortlist(StateAPI("paused", []), "ru", out.append)
+        self.assertTrue(any(line.startswith("Подбор приостановлен") for line in out))
+        for state, items in ((None, []), ("unknown", []), ("ready", []),
+                             ("paused", [rec("receipt_only", 1700000000)])):
+            out = []
+            with self.assertRaises(ValueError):
+                run_shortlist(StateAPI(state, items), "en", out.append)
+            self.assertEqual(out, [])
+        out = []
+        run_shortlist(FakeAPI([]), "en", out.append)
+        self.assertEqual(out[-1], "No current recommendations.")
+
     def test_read_only_localized_and_legacy(self):
         legacy = {"job": {"title": "Old API", "url": "https://example.org/old"}}
         api = FakeAPI([rec("source_reported_observation", 1700000000),

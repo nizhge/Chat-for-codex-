@@ -55,6 +55,62 @@ class PromptHTTPTests(unittest.TestCase):
                          (200, {"enabled": enabled}))
 
 
+    def test_matching_readiness_lifecycle_and_isolation(self):
+        def view(user="a"):
+            status, payload = self.request("GET", "/recommendations", user=user)
+            self.assertEqual(status, 200)
+            return payload["matching_state"], len(payload["recommendations"])
+
+        self.assertEqual(view(), ("awaiting_refresh", 0))
+        self.store.save_profile("b", {"roles": ["unrelated role"]})
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager", "company": "Synthetic",
+                                    "url": "https://example.org/job"}])
+        self.store.refresh()
+        self.assertEqual(view(), ("ready", 1))
+        self.assertEqual(view("b"), ("no_current_matches", 0))
+        first = self.store.get_profile("a")
+        self.store.edit_profile("a", {"profile": dict(first["profile"], paused=True),
+                                     "expected_profile_version": first["profile_version"]})
+        self.assertEqual(view(), ("paused", 0))
+        self.store.refresh()
+        self.assertEqual(view(), ("paused", 0))
+        self.store.save_profile("a", first["profile"])
+        self.assertEqual(view(), ("awaiting_refresh", 0))
+        self.assertEqual(view("b"), ("no_current_matches", 0))
+        self.store.refresh()
+        self.assertEqual(view(), ("ready", 1))
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager", "company": "Synthetic",
+                                    "url": "https://example.org/job", "active": False}])
+        self.assertEqual(view(), ("no_current_matches", 0))
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_view("a")["matching_state"], "no_current_matches")
+        reopened.delete_profile("a")
+        self.assertEqual(view(), ("profile_required", 0))
+        with reopened.db(readonly=True) as db:
+            self.assertIsNone(db.execute("SELECT token FROM matching_refresh_versions WHERE user='a'").fetchone())
+        reopened.save_profile("a", first["profile"])
+        self.assertEqual(view(), ("awaiting_refresh", 0))
+        self.assertEqual(view("b"), ("no_current_matches", 0))
+
+    def test_matching_readiness_legacy_and_failed_refresh(self):
+        self.store.refresh()
+        with self.store.db() as db:
+            db.execute("DROP TABLE matching_refresh_versions")
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_view("a")["matching_state"], "awaiting_refresh")
+        with reopened.db() as db:
+            db.execute("CREATE TRIGGER fail_refresh BEFORE INSERT ON matching_refresh_versions "
+                       "WHEN NEW.user='b' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")
+        import sqlite3
+        with self.assertRaises(sqlite3.IntegrityError):
+            reopened.refresh()
+        for user in ("a", "b"):
+            self.assertEqual(reopened.recommendation_view(user)["matching_state"], "awaiting_refresh")
+        with reopened.db() as db:
+            db.execute("DROP TRIGGER fail_refresh")
+        reopened.refresh()
+        self.assertEqual(reopened.recommendation_view("a")["matching_state"], "no_current_matches")
+
     def test_profile_edit_is_scoped_versioned_and_changes_matching(self):
         self.store.ingest("demo", [
             {"id": "remote", "title": "Product Manager", "company": "Synthetic",
