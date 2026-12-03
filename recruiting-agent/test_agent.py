@@ -1296,7 +1296,10 @@ class RecruitingTests(unittest.TestCase):
         self.assertNotIn("alice", json.dumps(self.s.satisfaction_report()))
 
 
-    def test_release_feedback_and_interview_timing_coexist_after_upgrade(self):
+    @patch("agent.time.time", return_value=1800000000)
+    def test_release_feedback_and_interview_timing_coexist_after_upgrade(self, _clock):
+        # Compare identical observation times: reported_application_cohort.as_of
+        # advances with the clock even when the profile and persisted data are unchanged.
         # Model the existing PR #1 database before the release-satisfaction table.
         self.s.save_profile("alice", self.p)
         self.s.save_profile("bob", self.p)
@@ -1314,6 +1317,7 @@ class RecruitingTests(unittest.TestCase):
             updated.satisfaction(user, {"release": "release-1", "area": "overall", "rating": 4})
             before = updated.status(user)
             self.assertEqual(before["release"], "release-1")
+            self.assertEqual(before["reported_application_cohort"]["as_of"], 1800000000)
             self.assertEqual(before["interview_timing"]["median_applied_to_interview_seconds"], 100)
             self.assertFalse(before["interview_timing"]["verified"])
             self.assertEqual(before["outcomes"], {"applied": 1, "interview": 1})
