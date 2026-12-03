@@ -172,5 +172,41 @@ class InstalledPTBContract(unittest.IsolatedAsyncioTestCase):
                 await app.shutdown()
 
 
+    async def test_real_host_composition_revokes_consent_before_feedback(self):
+        from unittest.mock import Mock
+        from resumetto_binding import BindingGrant
+        from resumetto_host import HostCandidateLink, install_linked
+        from test_resumetto_binding import api
+
+        app = Application.builder().token("123:synthetic").updater(None).build()
+        client = api("a")
+        grant = BindingGrant(42, "a" * 64, client)
+        lookup = Mock(return_value=HostCandidateLink(grant, True, True))
+        self.assertIsNone(install_linked(app, lookup))
+        self.assertFalse(app.handlers)
+        install_linked(app, lookup, enabled=True, lang="en")
+        command, callback = app.handlers[0]
+        lookup.assert_not_called()
+        with patch.object(type(app.bot), "send_message", new_callable=AsyncMock) as send, \
+                patch.object(type(app.bot), "answer_callback_query", new_callable=AsyncMock) as ack:
+            await command.callback(synthetic_update(app.bot), SimpleNamespace(args=[]))
+            token = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            lookup.return_value = HostCandidateLink(grant, True, False)
+            await callback.callback(synthetic_update(app.bot, data=token), SimpleNamespace())
+            self.assertEqual(send.await_args.kwargs["text"], "No authorized link to the agent.")
+            client.request.assert_called_once()
+            lookup.return_value = HostCandidateLink(BindingGrant(42, "b" * 64, client), True, True)
+            await callback.callback(synthetic_update(app.bot, data=token), SimpleNamespace())
+            self.assertEqual(send.await_args.kwargs["text"], "This button is stale. Reopen /agent_matches.")
+            client.request.assert_called_once()
+            await command.callback(synthetic_update(app.bot), SimpleNamespace(args=[]))
+            fresh = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0].callback_data
+            await callback.callback(synthetic_update(app.bot, data=fresh), SimpleNamespace())
+            self.assertEqual(send.await_args.kwargs["text"], "Rating saved.")
+            self.assertEqual(client.request.call_count, 3)
+            self.assertEqual(lookup.call_count, 5)
+            self.assertEqual(ack.await_count, 3)
+
+
 if __name__ == "__main__":
     unittest.main()
