@@ -110,6 +110,48 @@ class FeedbackAdapterTests(unittest.TestCase):
         self.assertEqual(card["explanation"]["ru"], ["Причина подбора недоступна."])
         self.assertIn("good", card["callbacks"])
 
+    def test_source_context_provenance_and_malformed_optional_fields(self):
+        api = Mock()
+        raw = self.a.request("GET", "/recommendations")
+        rec = raw["recommendations"][0]
+        session = ShortlistFeedbackSession(api)
+        job = dict(rec["job"], mode="remote", location="Germany",
+                   remote_locations=["Germany"])
+        evidence = dict(rec, job=job, source_freshness={
+            "basis": "source_reported_observation", "timestamp": 1700000000,
+            "independently_verified": False})
+        api.request.return_value = dict(raw, recommendations=[evidence])
+        card = session.load()["cards"][0]
+        self.assertEqual(card["source_context"]["en"], [
+            "Source work mode: remote", "Source location label: Germany",
+            "Remote locations listed by source: Germany",
+            "Source-reported observation: 2023-11-14T22:13:20+00:00"])
+        self.assertIn("Формат по данным источника: удалённо", card["source_context"]["ru"])
+        unknown = dict(job)
+        del unknown["remote_locations"]
+        receipt = dict(evidence, job=unknown, source_freshness={
+            "basis": "receipt_only", "timestamp": 1700000000.5,
+            "independently_verified": False})
+        api.request.return_value = dict(raw, recommendations=[receipt])
+        labels = session.load()["cards"][0]["source_context"]["en"]
+        self.assertIn("Remote geographic restrictions unknown; not worldwide eligibility.", labels)
+        self.assertIn("Receipt only: 2023-11-14T22:13:20+00:00", labels)
+        malformed = dict(evidence, job=dict(job, remote_locations=[]))
+        api.request.return_value = dict(raw, recommendations=[malformed])
+        card = session.load()["cards"][0]
+        self.assertEqual(card["source_context"]["en"][0], "Source work conditions unavailable.")
+        self.assertIn("Source-reported observation", card["source_context"]["en"][1])
+        self.assertIn("good", card["callbacks"])
+        malformed = dict(evidence, source_freshness={"independently_verified": True})
+        api.request.return_value = dict(raw, recommendations=[malformed])
+        labels = session.load()["cards"][0]["source_context"]["en"]
+        self.assertIn("Remote locations listed by source: Germany", labels)
+        self.assertEqual(labels[-1], "Source freshness unknown.")
+        legacy = {k: v for k, v in rec.items() if k != "source_freshness"}
+        api.request.return_value = dict(raw, recommendations=[legacy])
+        self.assertIn("Freshness unknown (legacy API)",
+                      session.load()["cards"][0]["source_context"]["en"])
+
     def test_malformed_refresh_invalidates_previous_callbacks(self):
         api = Mock()
         raw = self.a.request("GET", "/recommendations")

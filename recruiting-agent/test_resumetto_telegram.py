@@ -108,6 +108,34 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Match explanation unavailable.", message)
         self.assertNotIn("fabricated", message)
 
+    def test_source_context_bounded_with_full_explanations(self):
+        cards = view(30)
+        for card in cards["cards"]:
+            card["title"] = card["company"] = "😀" * 200
+            card["source_context"] = {
+                "en": ["Source work mode: remote",
+                       "Source location label: " + "😀" * 200,
+                       "Remote locations listed by source: " + "😀" * 200,
+                       "Receipt only: 2023-11-14T22:13:20+00:00"],
+                "ru": ["Формат по данным источника: удалённо",
+                       "Актуальность по источнику неизвестна."],
+            }
+            card["explanation"] = {lang: ["😀" * 200] * 4 for lang in ("ru", "en")}
+        for page in range(1, 7):
+            message, rows = render_view(cards, "en", button, list, page=page)
+            self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+            self.assertEqual(message.count("Receipt only: 2023-11-14T22:13:20+00:00"), 5)
+            self.assertEqual(message.count("Source work mode: remote"), 5)
+            self.assertIn("…", message)
+            self.assertIn("not independently verified", message)
+            self.assertEqual(len(rows), 16)
+        message, _ = render_view(cards, "ru", button, list)
+        self.assertIn("Формат по данным источника: удалённо", message)
+        cards["cards"][0]["source_context"] = {"en": ["fabricated", None]}
+        message, _ = render_view(cards, "en", button, list)
+        self.assertIn("Source freshness unknown.", message)
+        self.assertNotIn("fabricated", message)
+
     def test_every_page_and_invalid_page_rendering(self):
         all_cards = view(30)
         for i, card in enumerate(all_cards["cards"], 1):
@@ -234,6 +262,8 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         await h.open(u, None)
         m.reply_text.assert_awaited_once()
         message = m.reply_text.call_args.args[0]
+        self.assertIn("Source work mode: not specified", message)
+        self.assertIn("Receipt only:", message)
         self.assertIn("Matched roles: product manager", message)
         self.assertIn("Source-listed skills: 1/2 match your profile", message)
         self.assertIn("In your profile: python", message)

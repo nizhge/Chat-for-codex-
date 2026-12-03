@@ -11,7 +11,7 @@ import time
 from urllib.error import HTTPError
 
 from history_client import safe_text
-from shortlist_client import display_url, match_labels, skill_detail_labels
+from shortlist_client import display_url, freshness_label, match_labels, skill_detail_labels, work_labels
 
 # Separate namespace: never consume Resumetto's existing vf:/va: callbacks.
 # New buttons express relevance only, not saving, opening contacts or applying.
@@ -37,6 +37,25 @@ def explanation_labels(rec):
         # Do not show a partial or invented explanation for malformed evidence.
         return {"ru": ["Причина подбора недоступна."],
                 "en": ["Match explanation unavailable."]}
+
+
+def source_labels(rec):
+    """Keep source metadata separate from matching and verified availability."""
+    result = {}
+    for lang in ("ru", "en"):
+        ru = lang == "ru"
+        try:
+            labels = work_labels(rec["job"], lang)
+        except ValueError:
+            labels = ["Условия работы по источнику недоступны." if ru else
+                      "Source work conditions unavailable."]
+        try:
+            labels.append(freshness_label(rec, lang))
+        except (ValueError, OverflowError, OSError):
+            labels.append("Актуальность по источнику неизвестна." if ru else
+                          "Source freshness unknown.")
+        result[lang] = labels
+    return result
 
 
 class ShortlistFeedbackSession:
@@ -86,6 +105,7 @@ class ShortlistFeedbackSession:
                     "company": safe_text(job.get("company")),
                     "source_url": display_url(job.get("url")),
                     "explanation": explanation_labels(rec),
+                    "source_context": source_labels(rec),
                     "callbacks": {action: "raf:" + action + ":" + token for action in ACTIONS},
                 })
             # Publish callbacks only after validating the complete view.

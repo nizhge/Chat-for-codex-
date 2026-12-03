@@ -70,7 +70,7 @@ def private_identity(user, chat, message):
     return {"actor_id": actor, "chat_id": chat_id, "chat_type": "private"}
 
 
-def bounded_text(value, units=100):
+def bounded_text(value, units=65):
     """Bound plain text by UTF-16 units, including supplementary characters."""
     value = safe_text(value)
     data = value.encode("utf-16-le")
@@ -87,6 +87,17 @@ def card_explanation(card, lang):
         labels = ["Причина подбора недоступна." if lang == "ru"
                   else "Match explanation unavailable."]
     return [bounded_text(label) for label in labels]
+
+
+def card_source_context(card, lang):
+    evidence = card.get("source_context")
+    labels = evidence.get(lang) if isinstance(evidence, dict) else None
+    if (not isinstance(labels, list) or not 2 <= len(labels) <= 4
+            or any(not isinstance(label, str) or not label.strip() for label in labels)):
+        labels = (["Условия работы по источнику недоступны.",
+                   "Актуальность по источнику неизвестна."] if lang == "ru" else
+                  ["Source work conditions unavailable.", "Source freshness unknown."])
+    return [bounded_text(label, 75) for label in labels]
 
 
 def render_view(view, lang, button, markup, *, page=1):
@@ -134,6 +145,7 @@ def render_view(view, lang, button, markup, *, page=1):
         if not start <= i <= end:
             continue
         lines.append(f"{i}. {bounded_text(card.get('title'))} / {bounded_text(card.get('company'))}")
+        lines.extend(card_source_context(card, lang))
         lines.extend(card_explanation(card, lang))
         for actions in (("good", "not_fit"), ("wrong_role", "location", "other")):
             rows.append([button(f"{i}. {LABELS[action][idx]}", callback_data=callbacks[action])
