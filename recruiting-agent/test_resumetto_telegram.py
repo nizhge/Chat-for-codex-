@@ -82,6 +82,32 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         _, rows = render_view(unsafe, "en", button, list)
         self.assertEqual(len(rows), 2)
 
+    def test_explanations_are_localized_bounded_and_plain_text(self):
+        cards = view(5)
+        for card in cards["cards"]:
+            card["title"] = card["company"] = "😀" * 200
+            card["explanation"] = {
+                "en": ["Matched roles: " + "😀" * 200,
+                       "Source-listed skills: 1/2 match your profile",
+                       "In your profile: <b>python</b>\x00\n" + "😀" * 200,
+                       "Not listed in your profile: " + "😀" * 200],
+                "ru": ["Совпадение ролей: продакт"],
+            }
+        message, rows = render_view(cards, "en", button, list)
+        self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+        self.assertEqual(message.count("Source-listed skills: 1/2"), 5)
+        self.assertIn("<b>python</b>", message)
+        self.assertNotIn("\x00", message)
+        self.assertIn("…", message)
+        self.assertEqual(len(rows), 15)
+        message, _ = render_view(cards, "ru", button, list)
+        self.assertIn("Совпадение ролей: продакт", message)
+        self.assertNotIn("Source-listed skills", message)
+        cards["cards"][0]["explanation"] = {"en": ["fabricated", None]}
+        message, _ = render_view(cards, "en", button, list)
+        self.assertIn("Match explanation unavailable.", message)
+        self.assertNotIn("fabricated", message)
+
     def test_every_page_and_invalid_page_rendering(self):
         all_cards = view(30)
         for i, card in enumerate(all_cards["cards"], 1):
@@ -186,10 +212,10 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
-        for actor in ("a", "b"):
-            store.save_profile(actor, {"roles": ["product manager"]})
+        store.save_profile("a", {"roles": ["product manager"], "skills": ["python"]})
+        store.save_profile("b", {"roles": ["product manager"], "skills": ["sql"]})
         store.ingest("demo", [{"id": "one", "title": "Product Manager", "company": "Synthetic",
-                              "url": "https://example.org/job"}])
+                              "skills": ["python", "sql"], "url": "https://example.org/job"}])
         store.refresh()
         server = ThreadingHTTPServer(("127.0.0.1", 0),
                                      handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
@@ -207,9 +233,18 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         u, m = update()
         await h.open(u, None)
         m.reply_text.assert_awaited_once()
+        message = m.reply_text.call_args.args[0]
+        self.assertIn("Matched roles: product manager", message)
+        self.assertIn("Source-listed skills: 1/2 match your profile", message)
+        self.assertIn("In your profile: python", message)
+        self.assertIn("Not listed in your profile: sql", message)
         kwargs = m.reply_text.call_args.kwargs
         self.assertIsNone(kwargs["parse_mode"])
         rows = kwargs["reply_markup"]
+        other, other_message = update(actor=2)
+        await h.open(other, None)
+        self.assertIn("In your profile: sql", other_message.reply_text.call_args.args[0])
+        self.assertNotIn("In your profile: python", other_message.reply_text.call_args.args[0])
         self.assertEqual(rows[2][0]["url"], "https://example.org/job")
         token = rows[1][0]["callback_data"]
         u, m = update(actor=2, callback=token)

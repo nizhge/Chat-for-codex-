@@ -11,7 +11,7 @@ import time
 from urllib.error import HTTPError
 
 from history_client import safe_text
-from shortlist_client import display_url
+from shortlist_client import display_url, match_labels, skill_detail_labels
 
 # Separate namespace: never consume Resumetto's existing vf:/va: callbacks.
 # New buttons express relevance only, not saving, opening contacts or applying.
@@ -25,6 +25,18 @@ ACTIONS = {
 CALLBACK = re.compile(r"raf:([a-z_]+):([0-9a-f]{24})")
 HEX = re.compile(r"[0-9a-f]{64}")
 STATES = ("ready", "profile_required", "paused", "awaiting_refresh", "no_current_matches")
+
+
+def explanation_labels(rec):
+    """Expose only validated stored matching evidence, never raw profile data."""
+    try:
+        return {lang: match_labels(rec, lang) + skill_detail_labels(rec, lang)
+                for lang in ("ru", "en")}
+    except ValueError:
+        # Optional evidence must not remove otherwise usable recommendations.
+        # Do not show a partial or invented explanation for malformed evidence.
+        return {"ru": ["Причина подбора недоступна."],
+                "en": ["Match explanation unavailable."]}
 
 
 class ShortlistFeedbackSession:
@@ -73,6 +85,7 @@ class ShortlistFeedbackSession:
                     "title": safe_text(job.get("title")),
                     "company": safe_text(job.get("company")),
                     "source_url": display_url(job.get("url")),
+                    "explanation": explanation_labels(rec),
                     "callbacks": {action: "raf:" + action + ":" + token for action in ACTIONS},
                 })
             # Publish callbacks only after validating the complete view.

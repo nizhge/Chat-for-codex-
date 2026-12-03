@@ -94,6 +94,22 @@ class FeedbackAdapterTests(unittest.TestCase):
         self.assertEqual(api.request.call_count, 2)
         self.assertEqual(api.request.call_args.args[:2], ("POST", "/feedback/current-rating"))
 
+    def test_optional_explanation_legacy_and_inconsistent_evidence(self):
+        api = Mock()
+        raw = self.a.request("GET", "/recommendations")
+        rec = raw["recommendations"][0]
+        session = ShortlistFeedbackSession(api)
+        legacy = {k: v for k, v in rec.items() if k != "match_explanation"}
+        api.request.return_value = dict(raw, recommendations=[legacy])
+        card = session.load()["cards"][0]
+        self.assertIn("legacy API", card["explanation"]["en"][0])
+        malformed = dict(rec, matched_skills=["fabricated"])
+        api.request.return_value = dict(raw, recommendations=[malformed])
+        card = session.load()["cards"][0]
+        self.assertEqual(card["explanation"]["en"], ["Match explanation unavailable."])
+        self.assertEqual(card["explanation"]["ru"], ["Причина подбора недоступна."])
+        self.assertIn("good", card["callbacks"])
+
     def test_malformed_refresh_invalidates_previous_callbacks(self):
         api = Mock()
         raw = self.a.request("GET", "/recommendations")

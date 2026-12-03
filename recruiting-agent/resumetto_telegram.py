@@ -70,6 +70,25 @@ def private_identity(user, chat, message):
     return {"actor_id": actor, "chat_id": chat_id, "chat_type": "private"}
 
 
+def bounded_text(value, units=100):
+    """Bound plain text by UTF-16 units, including supplementary characters."""
+    value = safe_text(value)
+    data = value.encode("utf-16-le")
+    if len(data) <= units * 2:
+        return value
+    return data[:(units - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
+
+
+def card_explanation(card, lang):
+    evidence = card.get("explanation")
+    labels = evidence.get(lang) if isinstance(evidence, dict) else None
+    if (not isinstance(labels, list) or not 1 <= len(labels) <= 4
+            or any(not isinstance(label, str) or not label.strip() for label in labels)):
+        labels = ["Причина подбора недоступна." if lang == "ru"
+                  else "Match explanation unavailable."]
+    return [bounded_text(label) for label in labels]
+
+
 def render_view(view, lang, button, markup, *, page=1):
     """Validate the view and render a bounded page from the current shortlist."""
     if type(page) is not int or not 1 <= page <= MAX_PAGES:
@@ -114,7 +133,8 @@ def render_view(view, lang, button, markup, *, page=1):
         seen.update(keys)
         if not start <= i <= end:
             continue
-        lines.append(f"{i}. {safe_text(card.get('title'))[:100]} / {safe_text(card.get('company'))[:100]}")
+        lines.append(f"{i}. {bounded_text(card.get('title'))} / {bounded_text(card.get('company'))}")
+        lines.extend(card_explanation(card, lang))
         for actions in (("good", "not_fit"), ("wrong_role", "location", "other")):
             rows.append([button(f"{i}. {LABELS[action][idx]}", callback_data=callbacks[action])
                          for action in actions])
@@ -130,7 +150,10 @@ def render_view(view, lang, button, markup, *, page=1):
         rows.append(nav)
         lines.append(("Переход загружает актуальный список; прежние кнопки оценок устареют.",
                       "Navigation reloads the current list; previous rating buttons expire.")[idx])
-    return "\n".join(lines), markup(rows)
+    message = "\n".join(lines)
+    if len(message.encode("utf-16-le")) // 2 > 4096:
+        raise ValueError("Shortlist message exceeds Telegram limit")
+    return message, markup(rows)
 
 
 class TelegramFeedbackHandlers:
