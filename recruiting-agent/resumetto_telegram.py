@@ -9,6 +9,7 @@ import re
 from resumetto_feedback_adapter import ACTIONS, CALLBACK, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
+from resumetto_survey import render_survey
 
 COMMAND = "agent_matches"
 PREFIX = "raf:"
@@ -202,6 +203,9 @@ class TelegramFeedbackHandlers:
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
         args = getattr(context, "args", None)
+        if args == ["survey"]:
+            await self._survey_result(message, await self.bridge.open_survey(**identity))
+            return
         if args is None or args == []:
             page = 1
         elif (isinstance(args, list) and len(args) == 1 and isinstance(args[0], str)
@@ -211,6 +215,17 @@ class TelegramFeedbackHandlers:
             await self._status(message, {"status": "invalid_page"})
             return
         await self._open_page(message, identity, page)
+
+    async def _survey_result(self, message, result):
+        if not isinstance(result, dict) or result.get("status") != "survey":
+            await self._status(message, result)
+            return
+        try:
+            text, keyboard = render_survey(result, self.lang, self.button, self.markup)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            await self._status(message, {"status": "unavailable"})
+            return
+        await self._reply(message, text, keyboard)
 
     async def _open_page(self, message, identity, page):
         result = await self.bridge.open_private(**identity)
@@ -260,7 +275,10 @@ class TelegramFeedbackHandlers:
             await self._open_page(message, identity, int(page))
             return
         result = await self.bridge.dispatch_callback(**identity, data=data)
-        await self._status(message, result)
+        if data.startswith("raf:survey:"):
+            await self._survey_result(message, result)
+        else:
+            await self._status(message, result)
 
 
 def install(application, bridge, *, enabled=False, lang="ru"):

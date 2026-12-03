@@ -165,3 +165,16 @@ Only accessible private-chat updates with matching verified actor/chat identity 
 #### Consent-gated host composition
 
 For new host integration use `resumetto_host.install_linked(application, lookup, enabled=False)` before group 0 routes. It installs nothing by default. Explicit enablement constructs one bounded resolver and one async bridge and registers the Telegram routes together, avoiding split enable flags. The synchronous authoritative host lookup returns `HostCandidateLink(grant, active, integration_consent)` only from current server-side account/consent state. Both flags must be the boolean True, and the resolver separately validates the grant's actor and version. Missing, invalid, revoked and opted-out links fail closed before agent I/O; the host must rotate the version on renewed authorization. This consent is distinct from satisfaction survey opt-in. No account linking, consent storage, token issuance, or live Resumetto wiring is implemented here. The host remains responsible for trustworthy lookup and revocation of in-flight operations where possible. Tests use synthetic identities and no live Telegram requests.
+
+### Optional Telegram product satisfaction
+
+After the host explicitly enables the linked integration, a candidate may use
+`/agent_matches survey` in their own private chat. This is an explicit request,
+not background delivery. Survey consent is separate from integration consent;
+the user can decline, skip, rate 1–5, give a structured reason for a low score,
+or disable optional surveys. Existing server release/cooldown/interaction guards
+apply. Buttons contain ephemeral local tokens and are invalidated on relink,
+restart, expiry or superseding screen. The shared bridge rechecks authorization
+and bounds concurrent actions. On uncertain writes the bot does not retry or
+claim a save; explicit receipt recovery is a subsequent UI task. No arbitrary
+user text, Telegram identity or credential enters the improvement queue.

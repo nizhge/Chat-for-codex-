@@ -14,6 +14,7 @@ import threading
 from resumetto_bot_bridge import CandidateBinding
 from resumetto_feedback_adapter import ShortlistFeedbackSession
 from survey_client import CandidateAPI
+from resumetto_survey import SurveyButtons
 
 
 @dataclass(frozen=True, repr=False)
@@ -74,7 +75,7 @@ class LinkedCandidateResolver:
                         and hmac.compare_digest(token, cached_api.token)):
                     self._cache[actor] = old
                     return binding
-            binding = CandidateBinding(actor, ShortlistFeedbackSession(grant.api))
+            binding = CandidateBinding(actor, ShortlistFeedbackSession(grant.api), SurveyButtons(grant.api))
             self._cache[actor] = (grant.version, grant.api.origin, grant.api.token,
                                   grant.api, binding)
             # Dropped sessions can no longer be reached by subsequent actions.

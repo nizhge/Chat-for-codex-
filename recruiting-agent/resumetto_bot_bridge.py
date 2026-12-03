@@ -8,6 +8,7 @@ import asyncio
 from dataclasses import dataclass
 
 from resumetto_feedback_adapter import ACTIONS, CALLBACK, ShortlistFeedbackSession
+from resumetto_survey import CALLBACK as SURVEY_CALLBACK, OPEN as SURVEY_OPEN, SurveyButtons
 
 
 @dataclass(frozen=True)
@@ -15,6 +16,7 @@ class CandidateBinding:
     # Created by the trusted server-side resolver, not parsed from an update.
     user_id: int
     session: ShortlistFeedbackSession
+    survey: SurveyButtons | None = None
 
 
 class AsyncFeedbackBridge:
@@ -45,6 +47,12 @@ class AsyncFeedbackBridge:
                 return {"status": "not_linked"}
             if callback is None:
                 return {"status": "opened", "view": binding.session.load()}
+            if callback == SURVEY_OPEN or callback.startswith("raf:survey:"):
+                if not isinstance(binding.survey, SurveyButtons):
+                    return {"status": "unavailable"}
+                if callback == SURVEY_OPEN:
+                    return binding.survey.open()
+                return binding.survey.submit(callback)
             return {"status": binding.session.submit(callback)}
         except Exception:
             # No exception details, IDs, or credentials in user-visible output.
@@ -75,6 +83,10 @@ class AsyncFeedbackBridge:
         """Call only after explicit selection of the agent shortlist."""
         return await self._run(actor_id, chat_id, chat_type, None)
 
+    async def open_survey(self, *, actor_id, chat_id, chat_type):
+        """Only after explicit candidate command; uses shared admission and authorization."""
+        return await self._run(actor_id, chat_id, chat_type, SURVEY_OPEN)
+
     async def dispatch_callback(self, *, actor_id, chat_id, chat_type, data):
         """Return None for unrelated callbacks so existing bot routes are untouched.
 
@@ -83,6 +95,10 @@ class AsyncFeedbackBridge:
         """
         if not isinstance(data, str) or not data.startswith("raf:"):
             return None
+        if data.startswith("raf:survey:"):
+            if len(data) > 64 or not SURVEY_CALLBACK.fullmatch(data):
+                return {"status": "invalid"}
+            return await self._run(actor_id, chat_id, chat_type, data)
         match = CALLBACK.fullmatch(data) if len(data) <= 64 else None
         if not match or match[1] not in ACTIONS:
             return {"status": "invalid"}
