@@ -1,0 +1,190 @@
+"""Optional python-telegram-bot v22 host wiring for the candidate-only agent.
+
+Install once in the existing default handler group before catch-all handlers.
+No token provisioning, unsolicited delivery, employer features or live bot startup.
+The host supplies a trusted bridge and its authoritative consent-aware resolver.
+"""
+from resumetto_feedback_adapter import ACTIONS, CALLBACK, STATES
+from shortlist_client import attempt_labels, cycle_labels, display_url
+from history_client import safe_text
+
+COMMAND = "agent_matches"
+PREFIX = "raf:"
+MAX_VISIBLE = 5
+
+STATUS = {
+    "saved": ("Оценка сохранена.", "Rating saved."),
+    "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
+               "This button is stale. Reopen /agent_matches."),
+    "unconfirmed": ("Сохранение не подтверждено. Не отправляйте оценку повторно автоматически.",
+                    "Save unconfirmed. Do not automatically resubmit the rating."),
+    "invalid": ("Кнопка недействительна.", "Invalid button."),
+    "disabled": ("Подбор агента отключён.", "Agent matching is disabled."),
+    "not_linked": ("Нет подтверждённой связи аккаунта с агентом.",
+                   "No authorized link to the agent."),
+    "busy": ("Предыдущее действие ещё выполняется. Проверьте позже.",
+             "A previous action is still running. Check again later."),
+    "unavailable": ("Подбор временно недоступен. Проверьте позже.",
+                    "Matching is temporarily unavailable. Check again later."),
+}
+EMPTY = {
+    "profile_required": ("Сначала настройте профиль кандидата.", "Set up your candidate profile first."),
+    "paused": ("Подбор приостановлен.", "Matching is paused."),
+    "awaiting_refresh": ("Обновление для текущих настроек ещё не подтверждено.",
+                         "No completed update for current preferences is confirmed."),
+    "no_current_matches": ("Сейчас нет доступных рекомендаций. Проверьте позже.",
+                           "No current recommendations are available. Check again later."),
+}
+LABELS = {
+    "good": ("Подходит", "Fits"),
+    "not_fit": ("Не подходит", "Does not fit"),
+    "wrong_role": ("Другая роль", "Wrong role"),
+    "location": ("Локация", "Location"),
+    "other": ("Другое", "Other"),
+}
+
+
+def private_identity(user, chat, message):
+    """Only accept actual accessible private-chat messages from verified updates."""
+    actor, chat_id = getattr(user, "id", None), getattr(chat, "id", None)
+    message_chat = getattr(message, "chat", None)
+    if (type(actor) is not int or actor <= 0 or getattr(user, "is_bot", True) is not False
+            or type(chat_id) is not int or chat_id != actor
+            or getattr(chat, "type", None) != "private"
+            or message is None or getattr(message, "is_accessible", False) is not True
+            or getattr(message_chat, "id", None) != chat_id
+            or getattr(message_chat, "type", None) != "private"):
+        return None
+    return {"actor_id": actor, "chat_id": chat_id, "chat_type": "private"}
+
+
+def render_view(view, lang, button, markup):
+    """Validate the entire view; render a bounded, explicitly labeled first page."""
+    if not isinstance(view, dict):
+        raise ValueError("Invalid shortlist view")
+    state, cards = view.get("matching_state"), view.get("cards")
+    if (state not in STATES or not isinstance(cards, list) or len(cards) > 30
+            or (state == "ready") != bool(cards)):
+        raise ValueError("Invalid shortlist view")
+    idx = 0 if lang == "ru" else 1
+    lines = [("Подбор агента. Открытость вакансий независимо не проверена.",
+              "Agent shortlist. Vacancy availability is not independently verified.")[idx]]
+    lines.extend(cycle_labels(view.get("matching_cycle"), state, lang))
+    lines.extend(attempt_labels(view.get("automatic_matching_attempt"), state, lang))
+    if not cards:
+        lines.append(EMPTY[state][idx])
+        return "\n".join(lines), None
+    seen = set()
+    rows = []
+    lines.append((f"Показано {min(len(cards), MAX_VISIBLE)} из {len(cards)} рекомендаций.",
+                  f"Showing {min(len(cards), MAX_VISIBLE)} of {len(cards)} recommendations.")[idx])
+    for i, card in enumerate(cards, 1):
+        if not isinstance(card, dict):
+            raise ValueError("Invalid shortlist card")
+        callbacks = card.get("callbacks")
+        if not isinstance(callbacks, dict) or set(callbacks) != set(ACTIONS):
+            raise ValueError("Invalid shortlist actions")
+        keys = set()
+        for action, data in callbacks.items():
+            match = CALLBACK.fullmatch(data) if isinstance(data, str) and len(data) <= 64 else None
+            if not match or match[1] != action:
+                raise ValueError("Invalid callback")
+            keys.add(match[2])
+        if len(keys) != 1 or seen.intersection(keys):
+            raise ValueError("Duplicated or inconsistent card callbacks")
+        seen.update(keys)
+        if i > MAX_VISIBLE:
+            continue
+        lines.append(f"{i}. {safe_text(card.get('title'))[:100]} / {safe_text(card.get('company'))[:100]}")
+        for actions in (("good", "not_fit"), ("wrong_role", "location", "other")):
+            rows.append([button(f"{i}. {LABELS[action][idx]}", callback_data=callbacks[action])
+                         for action in actions])
+        url = display_url(card.get("source_url"))
+        if url is not None:
+            rows.append([button(f"{i}. " + ("Источник" if idx == 0 else "Source"), url=url)])
+    return "\n".join(lines), markup(rows)
+
+
+class TelegramFeedbackHandlers:
+    """Explicit private-chat actions only; no delivery retries or parse mode."""
+    def __init__(self, bridge, *, lang, button, markup):
+        if lang not in ("ru", "en"):
+            raise ValueError("Invalid language")
+        self.bridge = bridge
+        self.lang = lang
+        self.button = button
+        self.markup = markup
+
+    async def _reply(self, message, text, keyboard=None):
+        try:
+            await message.reply_text(text, reply_markup=keyboard, parse_mode=None,
+                                     disable_web_page_preview=True)
+        except Exception:
+            # A lost Telegram response is not a reason to replay an agent write.
+            # Do not log the message, exception, callback or credential.
+            return
+
+    async def _status(self, message, result):
+        state = result.get("status") if isinstance(result, dict) else None
+        if state == "forbidden":
+            return
+        labels = STATUS.get(state, STATUS["unavailable"]) if isinstance(state, str) else STATUS["unavailable"]
+        await self._reply(message, labels[0 if self.lang == "ru" else 1])
+
+    async def open(self, update, context):
+        # Only a new command message: never edited messages, callbacks or channels.
+        message = getattr(update, "message", None)
+        identity = private_identity(getattr(update, "effective_user", None),
+                                    getattr(update, "effective_chat", None), message)
+        if identity is None or getattr(update, "callback_query", None) is not None:
+            return
+        result = await self.bridge.open_private(**identity)
+        if result.get("status") != "opened":
+            await self._status(message, result)
+            return
+        try:
+            text, keyboard = render_view(result.get("view"), self.lang, self.button, self.markup)
+        except (ValueError, TypeError, KeyError, OverflowError):
+            await self._status(message, {"status": "unavailable"})
+            return
+        await self._reply(message, text, keyboard)
+
+    async def callback(self, update, context):
+        query = getattr(update, "callback_query", None)
+        data = getattr(query, "data", None)
+        if not isinstance(data, str) or not data.startswith(PREFIX):
+            return
+        # Acknowledge owned callbacks before potentially slow authorization or I/O.
+        # On failed acknowledgement do not perform a new write.
+        try:
+            await query.answer()
+        except Exception:
+            return
+        message = getattr(query, "message", None)
+        user = getattr(query, "from_user", None)
+        identity = private_identity(user, getattr(update, "effective_chat", None), message)
+        if (identity is None or getattr(getattr(update, "effective_user", None), "id", None)
+                != identity["actor_id"]):
+            return
+        result = await self.bridge.dispatch_callback(**identity, data=data)
+        await self._status(message, result)
+
+
+def install(application, bridge, *, enabled=False, lang="ru"):
+    """Optional PTB adapter; disabled does not import Telegram or register routes.
+
+    Host must explicitly opt in here AND enable the bridge; install once in group
+    0 before generic/catch-all command/callback handlers. Do not use a separate
+    group, which could also trigger an unrelated existing handler.
+    """
+    if type(enabled) is not bool:
+        raise ValueError("Invalid enable flag")
+    if not enabled:
+        return None
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.ext import CallbackQueryHandler, CommandHandler
+    handlers = TelegramFeedbackHandlers(bridge, lang=lang, button=InlineKeyboardButton,
+                                        markup=InlineKeyboardMarkup)
+    application.add_handler(CommandHandler(COMMAND, handlers.open), group=0)
+    application.add_handler(CallbackQueryHandler(handlers.callback, pattern=r"^raf:"), group=0)
+    return handlers

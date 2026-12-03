@@ -11,6 +11,7 @@ import time
 from urllib.error import HTTPError
 
 from history_client import safe_text
+from shortlist_client import display_url
 
 # Separate namespace: never consume Resumetto's existing vf:/va: callbacks.
 # New buttons express relevance only, not saving, opening contacts or applying.
@@ -71,6 +72,7 @@ class ShortlistFeedbackSession:
                 cards.append({
                     "title": safe_text(job.get("title")),
                     "company": safe_text(job.get("company")),
+                    "source_url": display_url(job.get("url")),
                     "callbacks": {action: "raf:" + action + ":" + token for action in ACTIONS},
                 })
             # Publish callbacks only after validating the complete view.

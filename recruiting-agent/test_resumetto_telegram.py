@@ -1,0 +1,167 @@
+"""Synthetic PTB-shaped updates plus a real loopback agent HTTP integration."""
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, Mock, patch
+
+from agent import Store, handler
+from resumetto_binding import BindingGrant, LinkedCandidateResolver
+from resumetto_bot_bridge import AsyncFeedbackBridge
+from resumetto_feedback_adapter import ACTIONS
+from resumetto_telegram import TelegramFeedbackHandlers, install, render_view
+from survey_client import CandidateAPI
+
+
+def button(text, **kwargs):
+    return dict(text=text, **kwargs)
+
+
+def update(actor=1, chat_type="private", chat_id=None, callback=None, accessible=True):
+    user = Obj(id=actor, is_bot=False)
+    chat = Obj(id=actor if chat_id is None else chat_id, type=chat_type)
+    message = Obj(chat=chat, is_accessible=accessible, reply_text=AsyncMock())
+    query = None if callback is None else Obj(data=callback, from_user=user,
+                                              message=message, answer=AsyncMock())
+    return Obj(effective_user=user, effective_chat=chat, message=message if query is None else None,
+               callback_query=query), message
+
+
+def view(n=1):
+    cards = [{"title": "<b>Synthetic</b>", "company": "Example",
+              "source_url": "https://example.org/job",
+              "callbacks": {a: "raf:" + a + ":" + f"{i:024x}" for a in ACTIONS}}
+             for i in range(n)]
+    return {"matching_state": "ready" if n else "no_current_matches", "cards": cards,
+            "matching_cycle": {"evaluated_at": 1700000000, "freshness": "stale",
+                               "feed_status": "all_failed"},
+            "automatic_matching_attempt": {"started_at": 1700000010, "state": "failed"}}
+
+
+class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
+    def handlers(self, bridge):
+        return TelegramFeedbackHandlers(bridge, lang="en", button=button, markup=list)
+
+    def test_disabled_and_scoped_registration(self):
+        app, bridge = Mock(), Mock()
+        with patch.dict(sys.modules, {"telegram": None, "telegram.ext": None}):
+            self.assertIsNone(install(app, bridge))
+        app.add_handler.assert_not_called()
+        telegram = Obj(InlineKeyboardButton=button, InlineKeyboardMarkup=list)
+        ext = Obj(CommandHandler=Mock(return_value="command"),
+                  CallbackQueryHandler=Mock(return_value="callback"))
+        with patch.dict(sys.modules, {"telegram": telegram, "telegram.ext": ext}):
+            handlers = install(app, bridge, enabled=True)
+        ext.CommandHandler.assert_called_once_with("agent_matches", handlers.open)
+        ext.CallbackQueryHandler.assert_called_once_with(handlers.callback, pattern=r"^raf:")
+        self.assertEqual([c.kwargs for c in app.add_handler.call_args_list],
+                         [{"group": 0}, {"group": 0}])
+
+    def test_bounded_plain_view_and_feed_warnings(self):
+        text, rows = render_view(view(30), "en", button, list)
+        self.assertIn("Showing 5 of 30", text)
+        self.assertIn("All configured feed requests failed", text)
+        self.assertIn("latest automatic matching attempt failed", text)
+        self.assertIn("<b>Synthetic</b>", text)
+        self.assertEqual(len(rows), 15)
+        self.assertTrue(all(len(b["callback_data"].encode()) <= 64
+                            for row in rows for b in row if "callback_data" in b))
+        empty, keyboard = render_view(view(0), "en", button, list)
+        self.assertIn("No current recommendations", empty)
+        self.assertIn("check again later", empty.lower())
+        self.assertIsNone(keyboard)
+        bad = view(6)
+        bad["cards"][5]["callbacks"] = bad["cards"][0]["callbacks"]
+        with self.assertRaises(ValueError):
+            render_view(bad, "en", button, list)
+        unsafe = view()
+        unsafe["cards"][0]["source_url"] = "https://user:pass@example.org/job"
+        _, rows = render_view(unsafe, "en", button, list)
+        self.assertEqual(len(rows), 2)
+
+    async def test_group_inaccessible_and_unrelated_routes_do_not_resolve(self):
+        bridge = Obj(open_private=AsyncMock(), dispatch_callback=AsyncMock())
+        h = self.handlers(bridge)
+        for kwargs in ({"chat_type": "group"}, {"chat_id": 2}, {"accessible": False}):
+            u, m = update(**kwargs)
+            await h.open(u, None)
+            m.reply_text.assert_not_awaited()
+            u, m = update(callback="raf:good:" + "a"*24, **kwargs)
+            await h.callback(u, None)
+            u.callback_query.answer.assert_awaited_once()
+            m.reply_text.assert_not_awaited()
+        u, m = update(callback="vf:good:legacy")
+        await h.callback(u, None)
+        u.callback_query.answer.assert_not_awaited()
+        u, m = update(callback="raf:good:" + "a"*24)
+        u.effective_user = Obj(id=2, is_bot=False)
+        await h.callback(u, None)
+        m.reply_text.assert_not_awaited()
+        bridge.open_private.assert_not_awaited()
+        bridge.dispatch_callback.assert_not_awaited()
+
+    async def test_acknowledgement_precedes_write_and_no_delivery_retry(self):
+        u, m = update(callback="raf:good:" + "a"*24)
+        async def dispatch(**kwargs):
+            u.callback_query.answer.assert_awaited_once()
+            return {"status": "saved"}
+        bridge = Obj(dispatch_callback=AsyncMock(side_effect=dispatch))
+        h = self.handlers(bridge)
+        m.reply_text.side_effect = OSError("synthetic lost Telegram response")
+        await h.callback(u, None)
+        bridge.dispatch_callback.assert_awaited_once()
+        m.reply_text.assert_awaited_once()
+        self.assertIsNone(m.reply_text.call_args.kwargs["parse_mode"])
+        u, m = update(callback="raf:good:" + "a"*24)
+        u.callback_query.answer.side_effect = OSError("synthetic acknowledgement failure")
+        await h.callback(u, None)
+        self.assertEqual(bridge.dispatch_callback.await_count, 1)
+        m.reply_text.assert_not_awaited()
+
+    async def test_real_http_private_route_rating_and_cross_actor_isolation(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["product manager"]})
+        store.ingest("demo", [{"id": "one", "title": "Product Manager", "company": "Synthetic",
+                              "url": "https://example.org/job"}])
+        store.refresh()
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        grants = {1: BindingGrant(1, "a"*64, CandidateAPI(origin, "a"*32)),
+                  2: BindingGrant(2, "b"*64, CandidateAPI(origin, "b"*32))}
+        h = self.handlers(AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True))
+        u, m = update()
+        await h.open(u, None)
+        m.reply_text.assert_awaited_once()
+        kwargs = m.reply_text.call_args.kwargs
+        self.assertIsNone(kwargs["parse_mode"])
+        rows = kwargs["reply_markup"]
+        self.assertEqual(rows[2][0]["url"], "https://example.org/job")
+        token = rows[1][0]["callback_data"]
+        u, m = update(actor=2, callback=token)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        u, m = update(callback=token)
+        await h.callback(u, None)
+        self.assertEqual(m.reply_text.call_args.args[0], "Rating saved.")
+        u, m = update(callback=token)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        with store.db() as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT user,rating,reason FROM ratings")],
+                             [("a", 0, "wrong_role")])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
+        self.assertEqual(len(store.recommendations("b")), 1)
