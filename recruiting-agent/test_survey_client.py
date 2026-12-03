@@ -561,9 +561,11 @@ class SurveyClientTests(unittest.TestCase):
     def test_shortlist_client_reads_actual_candidate_http_contract(self):
         import time
         observed = int(time.time()) - 60
+        self.store.save_profile("a", {"roles": ["product manager"], "skills": ["python"]})
         self.store.save_profile("b", {"roles": ["unrelated role"]})
         explicit = {"id": "observed", "title": "Product Manager", "company": "Synthetic",
-                    "url": "https://example.org/observed", "source_observed_at": observed}
+                    "url": "https://example.org/observed", "source_observed_at": observed,
+                    "skills": ["python", "sql"]}
         legacy = {"id": "legacy", "title": "Product Manager", "company": "Synthetic",
                   "url": "https://example.org/legacy"}
         self.store.ingest("demo", [explicit, legacy])
@@ -574,6 +576,9 @@ class SurveyClientTests(unittest.TestCase):
         self.assertTrue(any(line.startswith("Receipt only: ") for line in out))
         self.assertIn("Source link: https://example.org/observed", out)
         self.assertIn("Source link: https://example.org/legacy", out)
+        self.assertIn("In your profile: python", out)
+        self.assertIn("Not listed in your profile: sql", out)
+        self.assertIn("Source did not list skills", out)
         other = []
         run_shortlist(self.b.api, "en", other.append)
         self.assertIn("No current recommendations.", other)

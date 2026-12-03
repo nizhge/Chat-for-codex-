@@ -62,6 +62,38 @@ def match_labels(rec, lang):
     return [role_line, skill_line]
 
 
+def skill_detail_labels(rec, lang):
+    """Show the stored skill partition, never infer missing qualifications."""
+    keys = ("matched_skills", "missing_or_unlisted_skills")
+    if "match_explanation" not in rec or not any(k in rec for k in keys):
+        return []  # Legacy or count-only response; do not invent skill names.
+
+    def checked(value):
+        if (not isinstance(value, list) or len(value) > 50 or
+                any(not isinstance(s, str) or not s.strip() or len(s) > 300 for s in value) or
+                len(set(value)) != len(value)):
+            raise ValueError("Invalid skill evidence")
+        return value
+
+    matched, unlisted = (checked(rec.get(k)) for k in keys)
+    source = checked(rec["job"].get("skills"))
+    e = rec["match_explanation"]  # Validated by match_labels before this function.
+    if (set(matched).intersection(unlisted) or set(matched + unlisted) != set(source) or
+            len(matched) != e["matched_skill_count"] or len(source) != e["listed_skill_count"]):
+        raise ValueError("Inconsistent skill evidence")
+    ru = lang == "ru"
+    labels = []
+    for values, prefix in (
+            (matched, "Совпадают с профилем: " if ru else "In your profile: "),
+            (unlisted, "Не указаны в профиле: " if ru else "Not listed in your profile: ")):
+        if values:
+            detail = ", ".join(safe_text(s) for s in values[:5])
+            if len(values) > 5:
+                detail += f" (+{len(values)-5})"
+            labels.append(prefix + detail)
+    return labels
+
+
 def display_url(value):
     # Never rewrite or open a source URL; omit malformed or unsafe terminal text.
     if (not isinstance(value, str) or not 0 < len(value) <= 2000 or
@@ -161,6 +193,7 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
         lines.append(f"{i}. {safe_text(job.get('title'))} / {safe_text(job.get('company'))}")
         lines.append(freshness_label(rec, lang))
         lines.extend(match_labels(rec, lang))
+        lines.extend(skill_detail_labels(rec, lang))
         link = display_url(job.get("url"))
         if link:
             lines.append(("Ссылка источника: " if ru else "Source link: ") + link)

@@ -97,6 +97,58 @@ class ShortlistRenderTests(unittest.TestCase):
                 self.assertEqual(out, [])
                 self.assertEqual(api.calls, [("GET", "/recommendations")])
 
+    def test_skill_names_are_bounded_localized_and_not_qualification_claims(self):
+        item = rec("receipt_only", 1700000000)
+        item["matched_skills"] = ["python", "sql\x1b"]
+        item["missing_or_unlisted_skills"] = ["go", "rust", "java", "c++", "c#", "r"]
+        item["job"]["skills"] = item["matched_skills"] + item["missing_or_unlisted_skills"]
+        item["match_explanation"] = {
+            "matched_role_phrases": ["product manager"],
+            "matched_skill_count": 2, "listed_skill_count": 8,
+            "score_kind": "heuristic_relevance_not_probability",
+        }
+        out = []
+        api = FakeAPI([item])
+        run_shortlist(api, "en", out.append)
+        self.assertIn("In your profile: python, sql ", out)
+        self.assertIn("Not listed in your profile: go, rust, java, c++, c# (+1)", out)
+        self.assertTrue(all("\x1b" not in line for line in out))
+        out.clear()
+        run_shortlist(api, "ru", out.append)
+        self.assertIn("Совпадают с профилем: python, sql ", out)
+        self.assertIn("Не указаны в профиле: go, rust, java, c++, c# (+1)", out)
+        del item["matched_skills"]
+        del item["missing_or_unlisted_skills"]
+        out.clear()
+        run_shortlist(api, "en", out.append)
+        self.assertIn("Source-listed skills: 2/8 match your profile", out)
+        self.assertFalse(any(line.startswith("In your profile: ") for line in out))
+        self.assertFalse(any(line.startswith("Not listed in your profile: ") for line in out))
+
+    def test_inconsistent_skill_partition_fails_before_render_or_prompt(self):
+        good = dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64,
+                    rating_version=None)
+        good["job"]["skills"] = ["python", "sql"]
+        good["matched_skills"] = ["python"]
+        good["missing_or_unlisted_skills"] = ["sql"]
+        good["match_explanation"] = {
+            "matched_role_phrases": ["analyst"], "matched_skill_count": 1,
+            "listed_skill_count": 2, "score_kind": "heuristic_relevance_not_probability",
+        }
+        for change in ({"matched_skills": ["sql"]}, {"matched_skills": ["python", "python"]},
+                       {"missing_or_unlisted_skills": ["go"]}, {"missing_or_unlisted_skills": None},
+                       {"matched_skills": [{}]}, {"job": dict(good["job"], skills=["python"])},
+                       {"match_explanation": dict(good["match_explanation"], matched_skill_count=0)}):
+            with self.subTest(change=change):
+                item = dict(good, recommendation_id="b" * 64, **change)
+                out = []
+                api = FakeAPI([good, item])
+                with self.assertRaises(ValueError):
+                    run_shortlist(api, "en", out.append, feedback=True,
+                                  ask=lambda _: self.fail("Must not prompt"))
+                self.assertEqual(out, [])
+                self.assertEqual(api.calls, [("GET", "/recommendations")])
+
     def test_source_links_are_not_rewritten(self):
         for value in ("javascript:alert(1)", "https://user@example.org/job", "https://example.org/\njob",
                       "https://example.org/\u202ejob", "https://[bad", "http://example.org/job"):
