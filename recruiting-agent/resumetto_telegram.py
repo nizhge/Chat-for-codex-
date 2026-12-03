@@ -24,8 +24,8 @@ STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
     "invalid_page": ("Используйте /agent_matches или /agent_matches 1–6.",
                      "Use /agent_matches or /agent_matches 1–6."),
-    "page_missing": ("Страница больше недоступна. Откройте /agent_matches заново.",
-                     "This page is no longer available. Reopen /agent_matches."),
+    "page_missing": ("Список изменился. Показана первая страница.",
+                     "The shortlist changed. Showing the first page."),
     "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
                "This button is stale. Reopen /agent_matches."),
     "unconfirmed": ("Сохранение не подтверждено. Не отправляйте оценку повторно автоматически.",
@@ -185,8 +185,15 @@ class TelegramFeedbackHandlers:
         try:
             text, keyboard = render_view(result.get("view"), self.lang, self.button, self.markup, page=page)
         except PageOutOfRange:
-            await self._status(message, {"status": "page_missing"})
-            return
+            # The fresh read already superseded the old rating buttons. Render
+            # its first page instead of forcing another read or leaving no cards.
+            try:
+                text, keyboard = render_view(result.get("view"), self.lang, self.button,
+                                             self.markup, page=1)
+                text = STATUS["page_missing"][0 if self.lang == "ru" else 1] + "\n" + text
+            except (ValueError, TypeError, KeyError, OverflowError):
+                await self._status(message, {"status": "unavailable"})
+                return
         except (ValueError, TypeError, KeyError, OverflowError):
             await self._status(message, {"status": "unavailable"})
             return

@@ -130,7 +130,9 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         bridge.open_private.return_value = {"status": "opened", "view": view(1)}
         u, m = update(callback="raf:page:2")
         await h.callback(u, None)
-        self.assertIn("no longer available", m.reply_text.call_args.args[0])
+        self.assertIn("The shortlist changed", m.reply_text.call_args.args[0])
+        self.assertIn("Showing 1–1 of 1", m.reply_text.call_args.args[0])
+        self.assertIsNotNone(m.reply_text.call_args.kwargs["reply_markup"])
         for data in ("raf:page:0", "raf:page:02", "raf:page:7", "raf:page:2:extra"):
             u, m = update(callback=data)
             await h.callback(u, None)
@@ -222,5 +224,65 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         with store.db() as db:
             self.assertEqual([tuple(r) for r in db.execute("SELECT user,rating,reason FROM ratings")],
                              [("a", 0, "wrong_role")])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
+        self.assertEqual(len(store.recommendations("b")), 1)
+
+    async def test_http_navigation_recovers_shrunk_page_and_invalidates_old_ratings(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["product manager"]})
+        jobs = [{"id": f"job{i}", "title": "Product Manager", "company": f"Synthetic {i}",
+                 "url": f"https://example.org/job{i}"} for i in range(6)]
+        store.ingest("demo", jobs)
+        store.refresh()
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        grants = {1: BindingGrant(1, "a"*64, CandidateAPI(origin, "a"*32)),
+                  2: BindingGrant(2, "b"*64, CandidateAPI(origin, "b"*32))}
+        h = self.handlers(AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True))
+        u, m = update()
+        await h.open(u, None)
+        self.assertIn("Showing 1–5 of 6", m.reply_text.call_args.args[0])
+        rows = m.reply_text.call_args.kwargs["reply_markup"]
+        old_rating = rows[0][0]["callback_data"]
+        next_page = rows[-1][0]["callback_data"]
+        self.assertEqual(next_page, "raf:page:2")
+        u, m = update(callback=next_page)
+        await h.callback(u, None)
+        self.assertIn("Showing 6–6 of 6", m.reply_text.call_args.args[0])
+        page_two_rating = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+        u, m = update(callback=old_rating)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        # The source withdraws five vacancies while the candidate is browsing.
+        store.ingest("demo", [dict(j, active=False) for j in jobs[1:]])
+        store.refresh()
+        u, m = update(callback=next_page)
+        await h.callback(u, None)
+        self.assertIn("The shortlist changed", m.reply_text.call_args.args[0])
+        self.assertIn("Showing 1–1 of 1", m.reply_text.call_args.args[0])
+        fresh_rating = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+        for actor, token in ((1, page_two_rating), (2, fresh_rating)):
+            u, m = update(actor=actor, callback=token)
+            await h.callback(u, None)
+            self.assertIn("stale", m.reply_text.call_args.args[0])
+        with store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+        u, m = update(callback=fresh_rating)
+        await h.callback(u, None)
+        self.assertEqual(m.reply_text.call_args.args[0], "Rating saved.")
+        with store.db() as db:
+            self.assertEqual([tuple(row) for row in db.execute("SELECT user,rating FROM ratings")],
+                             [("a", 1)])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
         self.assertEqual(len(store.recommendations("b")), 1)
