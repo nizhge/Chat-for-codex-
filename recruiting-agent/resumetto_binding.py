@@ -65,16 +65,18 @@ class LinkedCandidateResolver:
                 return None
             old = self._cache.pop(actor, None)
             if old is not None:
-                prior, binding = old
-                # Also rotate if the credential or origin changed unexpectedly
-                # without a new generation. Compare credentials without logging.
-                if (prior.version == grant.version
-                        and prior.api.origin == grant.api.origin
-                        and hmac.compare_digest(prior.api.token, grant.api.token)):
+                version, origin, token, cached_api, binding = old
+                # Snapshot the identity rather than compare a mutable grant
+                # with itself. Reject reuse if either client has drifted.
+                if (version == grant.version
+                        and origin == grant.api.origin == cached_api.origin
+                        and hmac.compare_digest(token, grant.api.token)
+                        and hmac.compare_digest(token, cached_api.token)):
                     self._cache[actor] = old
                     return binding
             binding = CandidateBinding(actor, ShortlistFeedbackSession(grant.api))
-            self._cache[actor] = (grant, binding)
+            self._cache[actor] = (grant.version, grant.api.origin, grant.api.token,
+                                  grant.api, binding)
             # Dropped sessions can no longer be reached by subsequent actions.
             # Do not acquire another session's lock here: another actor may have
             # an authorized in-flight operation. Eviction cannot undo that write.

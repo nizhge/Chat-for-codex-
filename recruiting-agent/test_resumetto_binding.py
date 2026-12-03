@@ -79,6 +79,38 @@ class BindingLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(a.request.call_count, 2)
         self.assertEqual(b.request.call_count, 2)
 
+    async def test_mutated_client_identity_invalidates_previous_callbacks(self):
+        client = api("a")
+        lookup = Mock(return_value=BindingGrant(1, "a" * 64, client))
+        bridge = AsyncFeedbackBridge(LinkedCandidateResolver(lookup), enabled=True)
+        old = await self.open_token(bridge)
+        # Same object and generation, changed credential: the old resolver
+        # compared the object with itself and submitted the rating.
+        client.token = "b" * 32
+        self.assertEqual(await self.submit(bridge, old), "reopen")
+        self.assertEqual(client.request.call_count, 1)
+        old = await self.open_token(bridge)
+        client.origin = "https://example.net"
+        self.assertEqual(await self.submit(bridge, old), "reopen")
+        self.assertEqual(client.request.call_count, 2)
+        new = await self.open_token(bridge)
+        self.assertEqual(await self.submit(bridge, new), "saved")
+        self.assertEqual(client.request.call_count, 4)
+
+    async def test_mutated_cached_client_not_reused_with_fresh_original_grant(self):
+        client, fresh = api("a"), api("a")
+        lookup = Mock(return_value=BindingGrant(1, "a" * 64, client))
+        bridge = AsyncFeedbackBridge(LinkedCandidateResolver(lookup), enabled=True)
+        old = await self.open_token(bridge)
+        client.token = "b" * 32
+        lookup.return_value = BindingGrant(1, "a" * 64, fresh)
+        self.assertEqual(await self.submit(bridge, old), "reopen")
+        self.assertEqual(client.request.call_count, 1)
+        fresh.request.assert_not_called()
+        new = await self.open_token(bridge)
+        self.assertEqual(await self.submit(bridge, new), "saved")
+        self.assertEqual(fresh.request.call_count, 2)
+
     async def test_mismatched_grants_and_lru_eviction_never_reuse_callbacks(self):
         a, b = api("a"), api("b")
         grants = {1: BindingGrant(1, "a" * 64, a), 2: BindingGrant(2, "b" * 64, b)}
