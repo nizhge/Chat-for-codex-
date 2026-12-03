@@ -92,6 +92,69 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(view(), ("awaiting_refresh", 0))
         self.assertEqual(view("b"), ("no_current_matches", 0))
 
+    def test_matching_cycle_evidence_tracks_feed_results_and_current_profile(self):
+        start = 1800000000
+        feeds = {"synthetic-source-a": "https://example.org/a",
+                 "synthetic-source-b": "https://example.org/b"}
+        def view(user="a"):
+            status, payload = self.request("GET", "/recommendations", user=user)
+            self.assertEqual(status, 200)
+            self.assertNotIn("synthetic-source", json.dumps(payload))
+            return payload["matching_cycle"]
+        self.assertIsNone(view())
+        with patch("agent.time.time", return_value=start):
+            self.store.refresh()
+            self.assertEqual(view(), {"evaluated_at": start, "freshness": "recent", "feed_status": "unknown"})
+            with patch("agent.build_opener") as opener:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.read.side_effect = [b"[]", OSError("synthetic-secret")]
+                poll(self.store, feeds)
+            partial = {"evaluated_at": start, "freshness": "recent", "feed_status": "partial_failure"}
+            self.assertEqual(view(), partial)
+            self.assertEqual(view("b"), partial)
+            self.assertNotIn("synthetic-secret", json.dumps(self.request("GET", "/recommendations")[1]))
+            self.assertEqual(Store(self.store.path, "release-1").recommendation_view("a")["matching_cycle"], partial)
+        with patch("agent.time.time", return_value=start + 1020):
+            self.assertEqual(view()["freshness"], "stale")
+            self.store.save_profile("a", {"roles": ["different role"]})
+            self.assertIsNone(view())
+            self.assertEqual(view("b")["freshness"], "stale")
+            with patch("agent.build_opener") as opener:
+                opener.return_value.open.side_effect = OSError("synthetic failure")
+                poll(self.store, feeds)
+            self.assertEqual(view()["feed_status"], "all_failed")
+            with patch("agent.build_opener") as opener:
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = b"[]"
+                poll(self.store, feeds)
+            self.assertEqual(view()["feed_status"], "all_requests_succeeded")
+            poll(self.store, {})
+            self.assertEqual(view()["feed_status"], "no_configured_feeds")
+            self.store.save_profile("a", {"roles": ["different role"], "paused": True})
+            self.assertIsNone(view())
+        with patch("agent.time.time", return_value=start):
+            self.assertIsNone(view("b"))
+
+    def test_failed_matching_cycle_does_not_replace_committed_feed_evidence(self):
+        import sqlite3
+        start = 1800000000
+        with patch("agent.time.time", return_value=start):
+            self.store.refresh()
+        with self.store.db() as db:
+            db.execute("CREATE TRIGGER abort_matching BEFORE INSERT ON matching_refresh_versions "
+                       "WHEN NEW.user='b' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")
+        with patch("agent.time.time", return_value=start + 10), patch("agent.build_opener") as opener:
+            opener.return_value.open.side_effect = OSError("synthetic failure")
+            with self.assertRaises(sqlite3.IntegrityError):
+                poll(self.store, {"demo": "https://example.org/feed"})
+            self.assertEqual(self.store.health()["feeds"], {"demo": {"error": "OSError"}})
+            for user in ("a", "b"):
+                self.assertEqual(self.store.recommendation_view(user)["matching_cycle"],
+                                 {"evaluated_at": start, "freshness": "recent", "feed_status": "unknown"})
+            with self.store.db() as db:
+                db.execute("DROP TRIGGER abort_matching")
+                db.execute("DELETE FROM state WHERE key='matching_cycle_evidence'")
+            self.assertIsNone(self.store.recommendation_view("a")["matching_cycle"])
+
     def test_matching_readiness_legacy_and_failed_refresh(self):
         self.store.refresh()
         with self.store.db() as db:

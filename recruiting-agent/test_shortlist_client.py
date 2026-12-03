@@ -53,6 +53,34 @@ class ShortlistRenderTests(unittest.TestCase):
         run_shortlist(FakeAPI([]), "en", out.append)
         self.assertEqual(out[-1], "No current recommendations.")
 
+    def test_cycle_evidence_warns_without_suggesting_profile_changes(self):
+        class CycleAPI(FakeAPI):
+            def __init__(self, cycle):
+                super().__init__([])
+                self.cycle = cycle
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state="no_current_matches",
+                            matching_cycle=self.cycle)
+        cycle = {"evaluated_at": 1700000000, "freshness": "recent", "feed_status": "all_failed"}
+        for lang, phrase in (("en", "All configured feed requests failed"),
+                             ("ru", "Все запросы к настроенным источникам")):
+            out = []
+            api = CycleAPI(cycle)
+            run_shortlist(api, lang, out.append)
+            self.assertTrue(any(line.startswith(phrase) for line in out))
+            self.assertFalse(any("Adjust preferences" in line or "изменить настройки" in line for line in out))
+            self.assertEqual(api.calls, [("GET", "/recommendations")])
+        out = []
+        run_shortlist(CycleAPI(dict(cycle, freshness="stale", feed_status="all_requests_succeeded")),
+                      "en", out.append)
+        self.assertTrue(any("cycle is stale" in line for line in out))
+        for invalid in (dict(cycle, evaluated_at=True), dict(cycle, feed_status="healthy"),
+                        dict(cycle, freshness="unknown"), dict(cycle, private_source="secret")):
+            out = []
+            with self.assertRaises(ValueError):
+                run_shortlist(CycleAPI(invalid), "en", out.append)
+            self.assertEqual(out, [])
+
     def test_read_only_localized_and_legacy(self):
         legacy = {"job": {"title": "Old API", "url": "https://example.org/old"}}
         api = FakeAPI([rec("source_reported_observation", 1700000000),

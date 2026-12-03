@@ -645,7 +645,16 @@ class Store:
             "WHERE f.user=? AND f.rating=0", (user,))
         return {r["job"]: json.loads(r["snapshot"])["job"] for r in rows}
 
-    def refresh(self):
+    def refresh(self, *, feed_results=None):
+        # A manual refresh has no evidence of a configured feed request.
+        if feed_results is None:
+            feed_status = "unknown"
+        elif not feed_results:
+            feed_status = "no_configured_feeds"
+        else:
+            failures = sum("error" in result for result in feed_results.values())
+            feed_status = ("all_failed" if failures == len(feed_results) else
+                           "partial_failure" if failures else "all_requests_succeeded")
         now = time.time()
         with self.db() as db:
             jobs = [json.loads(r["payload"]) for r in db.execute(
@@ -734,12 +743,17 @@ class Store:
             db.execute("DELETE FROM outcome_attribution WHERE selected<?", (attribution_cutoff,))
             db.execute("INSERT INTO state VALUES('last_cycle',?) ON CONFLICT(key) DO UPDATE "
                        "SET value=excluded.value", (str(now),))
+            # Bind source-request evidence to the committed ranking, not the
+            # separately reported admin feed attempt (which can precede a failure).
+            db.execute("INSERT INTO state VALUES('matching_cycle_evidence',?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (dump({"cycle": now, "feed_status": feed_status}),))
 
     def recommendations(self, user):
         with self.db(readonly=True) as db:
             return self._recommendations(db, user)
 
-    def recommendation_view(self, user):
+    def recommendation_view(self, user, interval=300):
         """Candidate-scoped shortlist and readiness from one read transaction."""
         with self.db(readonly=True) as db:
             row = db.execute(
@@ -759,7 +773,21 @@ class Store:
                 state = "awaiting_refresh"
             else:
                 state = "no_current_matches"
-            return {"recommendations": items, "matching_state": state}
+            cycle = None
+            if (state in ("ready", "no_current_matches") and row["current_version"] is not None
+                    and row["current_version"] == row["completed_version"]):
+                evidence = {r["key"]: r["value"] for r in db.execute(
+                    "SELECT key,value FROM state WHERE key IN ('last_cycle','matching_cycle_evidence')")}
+                if "last_cycle" in evidence and "matching_cycle_evidence" in evidence:
+                    recorded = json.loads(evidence["matching_cycle_evidence"])
+                    stamp = float(evidence["last_cycle"])
+                    age = time.time() - stamp
+                    # Do not attribute evidence from a legacy writer or a future clock.
+                    if recorded["cycle"] == stamp and 0 < stamp <= 253402300799 and age >= 0:
+                        cycle = {"evaluated_at": int(stamp),
+                                 "freshness": "recent" if age < 3 * interval + 120 else "stale",
+                                 "feed_status": recorded["feed_status"]}
+            return {"recommendations": items, "matching_state": state, "matching_cycle": cycle}
 
     def _recommendations(self, db, user):
         rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
@@ -1285,7 +1313,7 @@ def poll(store, feeds):
     with store.db() as db:
         db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
                    "SET value=excluded.value", (dump(results),))
-    store.refresh()
+    store.refresh(feed_results=results)
 
 
 def configuration():
@@ -1364,7 +1392,7 @@ def handler(store, admin, users, interval):
                     store.delete_profile(user)
                     return self.reply(200, {"deleted": True})
                 if route == ("GET", "/recommendations"):
-                    return self.reply(200, store.recommendation_view(user))
+                    return self.reply(200, store.recommendation_view(user, interval))
                 if self.command == "GET" and (self.path == "/recommendations/history" or
                                                self.path.startswith("/recommendations/history?")):
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True,
