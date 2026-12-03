@@ -148,12 +148,53 @@ class PromptHTTPTests(unittest.TestCase):
                 poll(self.store, {"demo": "https://example.org/feed"})
             self.assertEqual(self.store.health()["feeds"], {"demo": {"error": "OSError"}})
             for user in ("a", "b"):
+                attempt = Store(self.store.path, "release-1").recommendation_view(user)["automatic_matching_attempt"]
+                self.assertEqual(attempt, {"started_at": start + 10, "state": "failed"})
                 self.assertEqual(self.store.recommendation_view(user)["matching_cycle"],
                                  {"evaluated_at": start, "freshness": "recent", "feed_status": "unknown"})
             with self.store.db() as db:
                 db.execute("DROP TRIGGER abort_matching")
                 db.execute("DELETE FROM state WHERE key='matching_cycle_evidence'")
             self.assertIsNone(self.store.recommendation_view("a")["matching_cycle"])
+
+    def test_automatic_attempt_survives_restart_and_recovers(self):
+        start = 1800000000
+        def view(user="a"):
+            status, result = self.request("GET", "/recommendations", user=user)
+            self.assertEqual(status, 200)
+            return result
+        self.assertIsNone(view()["automatic_matching_attempt"])
+        with patch("agent.time.time", return_value=start):
+            poll(self.store, {})
+            completed = view()["matching_cycle"]
+            self.assertEqual(view()["automatic_matching_attempt"],
+                             {"started_at": start, "state": "completed"})
+        with patch("agent.time.time", return_value=start + 1):
+            token = self.store.begin_automatic_attempt()
+            # Simulate a process that ended after the durable start, before commit.
+            reopened = Store(self.store.path, "release-1")
+            self.assertEqual(reopened.recommendation_view("a")["automatic_matching_attempt"],
+                             {"started_at": start + 1, "state": "running"})
+            self.assertEqual(view()["matching_cycle"], completed)
+            self.assertNotIn(token, json.dumps(view()))
+            self.store.save_profile("b", {"roles": ["product manager"], "paused": True})
+            self.assertIsNone(view("b")["automatic_matching_attempt"])
+        with patch("agent.time.time", return_value=start + 1021):
+            self.assertEqual(view()["automatic_matching_attempt"],
+                             {"started_at": start + 1, "state": "completion_unconfirmed"})
+            newer = reopened.begin_automatic_attempt()
+            # A superseded worker cannot mark the latest attempt failed or completed.
+            self.store.fail_automatic_attempt(token)
+            with self.assertRaises(RuntimeError):
+                self.store.refresh(attempt_token=token)
+            self.assertEqual(view()["automatic_matching_attempt"]["state"], "running")
+            reopened.refresh(attempt_token=newer, feed_results={})
+            self.assertEqual(view()["automatic_matching_attempt"]["state"], "completed")
+            self.assertEqual(view()["matching_cycle"]["evaluated_at"], start + 1021)
+            self.store.fail_automatic_attempt(newer)
+            self.assertEqual(view()["automatic_matching_attempt"]["state"], "completed")
+        with patch("agent.time.time", return_value=start):
+            self.assertIsNone(view()["automatic_matching_attempt"])
 
     def test_matching_readiness_legacy_and_failed_refresh(self):
         self.store.refresh()

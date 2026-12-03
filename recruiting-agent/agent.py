@@ -645,7 +645,29 @@ class Store:
             "WHERE f.user=? AND f.rating=0", (user,))
         return {r["job"]: json.loads(r["snapshot"])["job"] for r in rows}
 
-    def refresh(self, *, feed_results=None):
+    @staticmethod
+    def _automatic_attempt(db):
+        row = db.execute("SELECT value FROM state WHERE key='automatic_matching_attempt'").fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def _write_automatic_attempt(db, attempt):
+        db.execute("INSERT INTO state VALUES('automatic_matching_attempt',?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (dump(attempt),))
+
+    def begin_automatic_attempt(self):
+        token = secrets.token_hex(32)
+        with self.db() as db:
+            self._write_automatic_attempt(db, {"token": token, "started": time.time(), "state": "running"})
+        return token
+
+    def fail_automatic_attempt(self, token):
+        with self.db() as db:
+            attempt = self._automatic_attempt(db)
+            if attempt and attempt["token"] == token and attempt["state"] == "running":
+                self._write_automatic_attempt(db, dict(attempt, state="failed"))
+
+    def refresh(self, *, feed_results=None, attempt_token=None):
         # A manual refresh has no evidence of a configured feed request.
         if feed_results is None:
             feed_status = "unknown"
@@ -657,6 +679,11 @@ class Store:
                            "partial_failure" if failures else "all_requests_succeeded")
         now = time.time()
         with self.db() as db:
+            attempt = None
+            if attempt_token is not None:
+                attempt = self._automatic_attempt(db)
+                if not attempt or attempt["token"] != attempt_token or attempt["state"] != "running":
+                    raise RuntimeError("Automatic matching attempt superseded")
             jobs = [json.loads(r["payload"]) for r in db.execute(
                 "SELECT j.payload FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
                 "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))]
@@ -748,6 +775,8 @@ class Store:
             db.execute("INSERT INTO state VALUES('matching_cycle_evidence',?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                        (dump({"cycle": now, "feed_status": feed_status}),))
+            if attempt is not None:
+                self._write_automatic_attempt(db, dict(attempt, state="completed"))
 
     def recommendations(self, user):
         with self.db(readonly=True) as db:
@@ -787,7 +816,19 @@ class Store:
                         cycle = {"evaluated_at": int(stamp),
                                  "freshness": "recent" if age < 3 * interval + 120 else "stale",
                                  "feed_status": recorded["feed_status"]}
-            return {"recommendations": items, "matching_state": state, "matching_cycle": cycle}
+            attempt_view = None
+            if state not in ("paused", "profile_required"):
+                attempt = self._automatic_attempt(db)
+                if attempt:
+                    stamp = attempt["started"]
+                    age = time.time() - stamp
+                    if 0 < stamp <= 253402300799 and age >= 0:
+                        phase = attempt["state"]
+                        if phase == "running" and age >= 3 * interval + 120:
+                            phase = "completion_unconfirmed"
+                        attempt_view = {"started_at": int(stamp), "state": phase}
+            return {"recommendations": items, "matching_state": state, "matching_cycle": cycle,
+                    "automatic_matching_attempt": attempt_view}
 
     def _recommendations(self, db, user):
         rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
@@ -1298,22 +1339,34 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def poll(store, feeds):
-    results = {}
-    for source, url in feeds.items():
+    # Commit the start before network or ranking work. A crash leaves an
+    # unconfirmed attempt; success is committed with the shortlist.
+    token = store.begin_automatic_attempt()
+    try:
+        results = {}
+        for source, url in feeds.items():
+            try:
+                with build_opener(NoRedirect()).open(Request(url, headers={"Accept": "application/json"}),
+                                                      timeout=10) as response:
+                    raw = response.read(MAX_BODY + 1)
+                if len(raw) > MAX_BODY:
+                    raise ValueError("Feed too large")
+                results[source] = store.ingest_report(source, json.loads(raw))
+            except Exception as exc:
+                # Never log feed contents, URLs, or user data.
+                results[source] = {"error": type(exc).__name__}
+        with store.db() as db:
+            db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
+                       "SET value=excluded.value", (dump(results),))
+        store.refresh(feed_results=results, attempt_token=token)
+    except Exception:
         try:
-            with build_opener(NoRedirect()).open(Request(url, headers={"Accept": "application/json"}),
-                                                  timeout=10) as response:
-                raw = response.read(MAX_BODY + 1)
-            if len(raw) > MAX_BODY:
-                raise ValueError("Feed too large")
-            results[source] = store.ingest_report(source, json.loads(raw))
-        except Exception as exc:
-            # Never log feed contents, URLs, or user data.
-            results[source] = {"error": type(exc).__name__}
-    with store.db() as db:
-        db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
-                   "SET value=excluded.value", (dump(results),))
-    store.refresh(feed_results=results)
+            store.fail_automatic_attempt(token)
+        except Exception:
+            # A DB outage may prevent recording failure; keep the original error
+            # and let the durable start age into unconfirmed completion.
+            pass
+        raise
 
 
 def configuration():

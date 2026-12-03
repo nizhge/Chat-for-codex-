@@ -81,6 +81,34 @@ class ShortlistRenderTests(unittest.TestCase):
                 run_shortlist(CycleAPI(invalid), "en", out.append)
             self.assertEqual(out, [])
 
+    def test_automatic_attempt_warning_is_conservative_and_validated(self):
+        class AttemptAPI(FakeAPI):
+            def __init__(self, attempt):
+                super().__init__([])
+                self.attempt = attempt
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state="no_current_matches",
+                            automatic_matching_attempt=self.attempt,
+                            matching_cycle={"evaluated_at": 1700000000, "freshness": "recent",
+                                            "feed_status": "all_requests_succeeded"})
+        for state, phrase in (("running", "Automatic matching started"),
+                              ("failed", "The latest automatic matching attempt failed"),
+                              ("completion_unconfirmed", "The latest automatic matching attempt has no confirmed completion")):
+            out = []
+            run_shortlist(AttemptAPI({"started_at": 1700000001, "state": state}), "en", out.append)
+            self.assertTrue(any(s.startswith(phrase) for s in out))
+            self.assertFalse(any("Adjust preferences" in s for s in out))
+        out = []
+        run_shortlist(AttemptAPI({"started_at": 1700000001, "state": "failed"}), "ru", out.append)
+        self.assertTrue(any(s.startswith("Последняя автоматическая попытка") for s in out))
+        for bad in ({"started_at": True, "state": "failed"},
+                    {"started_at": 1700000001, "state": "crashed"},
+                    {"started_at": 1700000001, "state": "failed", "token": "private"}):
+            out = []
+            with self.assertRaises(ValueError):
+                run_shortlist(AttemptAPI(bad), "en", out.append)
+            self.assertEqual(out, [])
+
     def test_read_only_localized_and_legacy(self):
         legacy = {"job": {"title": "Old API", "url": "https://example.org/old"}}
         api = FakeAPI([rec("source_reported_observation", 1700000000),
