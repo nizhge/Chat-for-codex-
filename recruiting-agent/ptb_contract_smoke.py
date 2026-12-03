@@ -8,7 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
-from telegram import InaccessibleMessage, InlineKeyboardMarkup, Update
+from telegram import CallbackQuery, InaccessibleMessage, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler
 
 from resumetto_telegram import install
@@ -23,6 +23,9 @@ def synthetic_update(bot, *, data=None, inaccessible=False):
         "from": actor, "text": "/agent_matches",
         "entities": [{"type": "bot_command", "offset": 0, "length": 14}],
     }
+    if inaccessible:
+        # The Bot API's inaccessible message has only chat, message_id and date.
+        message = {key: message[key] for key in ("chat", "message_id", "date")}
     payload = {"update_id": 1}
     if data is None:
         payload["message"] = message
@@ -67,17 +70,36 @@ class InstalledPTBContract(unittest.IsolatedAsyncioTestCase):
             foreign = synthetic_update(app.bot, data="unrelated:button")
             self.assertFalse(callback.check_update(foreign))
             inaccessible = synthetic_update(app.bot, data=rating, inaccessible=True)
-            self.assertIsInstance(inaccessible.callback_query.message, InaccessibleMessage)
+            # PTB 22.0 CallbackQuery.de_json uses Message, even for date=0.
+            # Accessibility, not the concrete Python class, is the security boundary.
+            self.assertIs(inaccessible.callback_query.message.is_accessible, False)
             self.assertTrue(callback.check_update(inaccessible))
             await callback.callback(inaccessible, SimpleNamespace())
             ack.assert_awaited_once()
             bridge.dispatch_callback.assert_not_awaited()
             self.assertEqual(send.await_count, 1)
 
+            # Also exercise the typed variant directly, independent of the
+            # deserializer used by a particular supported PTB release.
+            parsed = inaccessible.callback_query
+            typed = InaccessibleMessage(chat=parsed.message.chat,
+                                        message_id=parsed.message.message_id)
+            self.assertIs(typed.is_accessible, False)
+            query = CallbackQuery(id="synthetic-inaccessible", from_user=parsed.from_user,
+                                  chat_instance=parsed.chat_instance, message=typed, data=rating)
+            query.set_bot(app.bot)
+            typed_update = Update(update_id=2, callback_query=query)
+            self.assertIsInstance(typed_update.callback_query.message, InaccessibleMessage)
+            self.assertTrue(callback.check_update(typed_update))
+            await callback.callback(typed_update, SimpleNamespace())
+            self.assertEqual(ack.await_count, 2)
+            bridge.dispatch_callback.assert_not_awaited()
+            self.assertEqual(send.await_count, 1)
+
             valid = synthetic_update(app.bot, data=rating)
             self.assertTrue(callback.check_update(valid))
             await callback.callback(valid, SimpleNamespace())
-            self.assertEqual(ack.await_count, 2)
+            self.assertEqual(ack.await_count, 3)
             bridge.dispatch_callback.assert_awaited_once_with(**identity, data=rating)
             self.assertEqual(send.await_count, 2)
             self.assertEqual(send.await_args.kwargs["text"], "Rating saved.")
