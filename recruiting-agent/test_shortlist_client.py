@@ -46,6 +46,57 @@ class ShortlistRenderTests(unittest.TestCase):
                     run_shortlist(FakeAPI([rec("receipt_only", 1700000000), invalid]), "en", out.append)
                 self.assertEqual(out, [])
 
+    def test_stored_match_evidence_visible_and_localized(self):
+        item = rec("receipt_only", 1700000000)
+        item["match_explanation"] = {
+            "matched_role_phrases": ["product manager\x1b"],
+            "matched_skill_count": 2, "listed_skill_count": 3,
+            "score_kind": "heuristic_relevance_not_probability",
+        }
+        out = []
+        api = FakeAPI([item])
+        run_shortlist(api, "en", out.append)
+        self.assertIn("Matched roles: product manager ", out)
+        self.assertIn("Source-listed skills: 2/3 match your profile", out)
+        self.assertTrue(all("\x1b" not in line for line in out))
+        self.assertEqual(api.calls, [("GET", "/recommendations")])
+        out.clear()
+        run_shortlist(api, "ru", out.append)
+        self.assertTrue(any(line.startswith("Совпадение ролей: ") for line in out))
+        self.assertIn("Указанные в вакансии навыки: 2/3 совпадают с профилем", out)
+        item["match_explanation"].update(matched_role_phrases=[], matched_skill_count=1)
+        out.clear()
+        run_shortlist(api, "en", out.append)
+        self.assertIn("Skill-only match", out)
+        item["match_explanation"].update(matched_role_phrases=["product manager"],
+                                         matched_skill_count=0, listed_skill_count=0)
+        out.clear()
+        run_shortlist(api, "en", out.append)
+        self.assertIn("Source did not list skills", out)
+        del item["match_explanation"]
+        out.clear()
+        run_shortlist(api, "en", out.append)
+        self.assertIn("Match explanation unavailable (legacy API)", out)
+
+    def test_bad_match_evidence_does_not_render_or_prompt(self):
+        good = dict(rec("receipt_only", 1700000000), recommendation_id="a" * 64,
+                    rating_version=None)
+        evidence = {"matched_role_phrases": ["analyst"], "matched_skill_count": 1,
+                    "listed_skill_count": 2, "score_kind": "heuristic_relevance_not_probability"}
+        for bad in (None, dict(evidence, matched_skill_count=True),
+                    dict(evidence, matched_skill_count=3),
+                    dict(evidence, matched_role_phrases=[{}]),
+                    dict(evidence, score_kind="probability")):
+            with self.subTest(bad=bad):
+                item = dict(good, recommendation_id="b" * 64, match_explanation=bad)
+                out = []
+                api = FakeAPI([good, item])
+                with self.assertRaises(ValueError):
+                    run_shortlist(api, "en", out.append, feedback=True,
+                                  ask=lambda _: self.fail("Must not prompt"))
+                self.assertEqual(out, [])
+                self.assertEqual(api.calls, [("GET", "/recommendations")])
+
     def test_source_links_are_not_rewritten(self):
         for value in ("javascript:alert(1)", "https://user@example.org/job", "https://example.org/\njob",
                       "https://example.org/\u202ejob", "https://[bad", "http://example.org/job"):

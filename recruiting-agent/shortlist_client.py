@@ -32,6 +32,36 @@ def freshness_label(rec, lang):
     return f"{label}: {date}"
 
 
+def match_labels(rec, lang):
+    """Render stored matching evidence, not a probability or verified qualification."""
+    ru = lang == "ru"
+    if "match_explanation" not in rec:
+        return ["Причина подбора неизвестна (старый API)" if ru else
+                "Match explanation unavailable (legacy API)"]
+    e = rec["match_explanation"]
+    if not isinstance(e, dict) or e.get("score_kind") != "heuristic_relevance_not_probability":
+        raise ValueError("Invalid matching evidence")
+    roles, matched, listed = (e.get(k) for k in
+                              ("matched_role_phrases", "matched_skill_count", "listed_skill_count"))
+    if (not isinstance(roles, list) or len(roles) > 50 or
+            any(not isinstance(role, str) or not 0 < len(role) <= 200 for role in roles) or
+            type(matched) is not int or type(listed) is not int or not 0 <= matched <= listed <= 50):
+        raise ValueError("Invalid matching evidence")
+    if roles:
+        role_text = ", ".join(safe_text(role) for role in roles[:5])
+        if len(roles) > 5:
+            role_text += f" (+{len(roles)-5})"
+        role_line = ("Совпадение ролей: " if ru else "Matched roles: ") + role_text
+    else:
+        role_line = "Совпадение только по навыкам" if ru else "Skill-only match"
+    if listed:
+        skill_line = (f"Указанные в вакансии навыки: {matched}/{listed} совпадают с профилем" if ru else
+                      f"Source-listed skills: {matched}/{listed} match your profile")
+    else:
+        skill_line = "Источник не указал навыки" if ru else "Source did not list skills"
+    return [role_line, skill_line]
+
+
 def display_url(value):
     # Never rewrite or open a source URL; omit malformed or unsafe terminal text.
     if (not isinstance(value, str) or not 0 < len(value) <= 2000 or
@@ -130,6 +160,7 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
         job = rec["job"]
         lines.append(f"{i}. {safe_text(job.get('title'))} / {safe_text(job.get('company'))}")
         lines.append(freshness_label(rec, lang))
+        lines.extend(match_labels(rec, lang))
         link = display_url(job.get("url"))
         if link:
             lines.append(("Ссылка источника: " if ru else "Source link: ") + link)
