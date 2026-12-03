@@ -4,6 +4,8 @@ Install once in the existing default handler group before catch-all handlers.
 No token provisioning, unsolicited delivery, employer features or live bot startup.
 The host supplies a trusted bridge and its authoritative consent-aware resolver.
 """
+import re
+
 from resumetto_feedback_adapter import ACTIONS, CALLBACK, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
@@ -11,9 +13,19 @@ from history_client import safe_text
 COMMAND = "agent_matches"
 PREFIX = "raf:"
 MAX_VISIBLE = 5
+MAX_PAGES = 6  # Agent contract: at most 30 recommendations.
+PAGE = re.compile(r"[1-6]")
+
+
+class PageOutOfRange(ValueError):
+    pass
 
 STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
+    "invalid_page": ("Используйте /agent_matches или /agent_matches 1–6.",
+                     "Use /agent_matches or /agent_matches 1–6."),
+    "page_missing": ("Страница больше недоступна. Откройте /agent_matches заново.",
+                     "This page is no longer available. Reopen /agent_matches."),
     "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
                "This button is stale. Reopen /agent_matches."),
     "unconfirmed": ("Сохранение не подтверждено. Не отправляйте оценку повторно автоматически.",
@@ -58,8 +70,10 @@ def private_identity(user, chat, message):
     return {"actor_id": actor, "chat_id": chat_id, "chat_type": "private"}
 
 
-def render_view(view, lang, button, markup):
-    """Validate the entire view; render a bounded, explicitly labeled first page."""
+def render_view(view, lang, button, markup, *, page=1):
+    """Validate the view and render a bounded page from the current shortlist."""
+    if type(page) is not int or not 1 <= page <= MAX_PAGES:
+        raise ValueError("Invalid page")
     if not isinstance(view, dict):
         raise ValueError("Invalid shortlist view")
     state, cards = view.get("matching_state"), view.get("cards")
@@ -71,13 +85,18 @@ def render_view(view, lang, button, markup):
               "Agent shortlist. Vacancy availability is not independently verified.")[idx]]
     lines.extend(cycle_labels(view.get("matching_cycle"), state, lang))
     lines.extend(attempt_labels(view.get("automatic_matching_attempt"), state, lang))
+    pages = max(1, (len(cards) + MAX_VISIBLE - 1) // MAX_VISIBLE)
+    if page > pages:
+        raise PageOutOfRange("Page no longer available")
     if not cards:
         lines.append(EMPTY[state][idx])
         return "\n".join(lines), None
     seen = set()
     rows = []
-    lines.append((f"Показано {min(len(cards), MAX_VISIBLE)} из {len(cards)} рекомендаций.",
-                  f"Showing {min(len(cards), MAX_VISIBLE)} of {len(cards)} recommendations.")[idx])
+    start = (page - 1) * MAX_VISIBLE + 1
+    end = min(len(cards), page * MAX_VISIBLE)
+    lines.append((f"Страница {page}/{pages}. Показано {start}–{end} из {len(cards)} рекомендаций.",
+                  f"Page {page}/{pages}. Showing {start}–{end} of {len(cards)} recommendations.")[idx])
     for i, card in enumerate(cards, 1):
         if not isinstance(card, dict):
             raise ValueError("Invalid shortlist card")
@@ -93,7 +112,7 @@ def render_view(view, lang, button, markup):
         if len(keys) != 1 or seen.intersection(keys):
             raise ValueError("Duplicated or inconsistent card callbacks")
         seen.update(keys)
-        if i > MAX_VISIBLE:
+        if not start <= i <= end:
             continue
         lines.append(f"{i}. {safe_text(card.get('title'))[:100]} / {safe_text(card.get('company'))[:100]}")
         for actions in (("good", "not_fit"), ("wrong_role", "location", "other")):
@@ -102,6 +121,15 @@ def render_view(view, lang, button, markup):
         url = display_url(card.get("source_url"))
         if url is not None:
             rows.append([button(f"{i}. " + ("Источник" if idx == 0 else "Source"), url=url)])
+    if pages > 1:
+        nav = []
+        if page > 1:
+            nav.append(button(("Назад", "Previous")[idx], callback_data=f"raf:page:{page - 1}"))
+        if page < pages:
+            nav.append(button(("Далее", "Next")[idx], callback_data=f"raf:page:{page + 1}"))
+        rows.append(nav)
+        lines.append(("Переход загружает актуальный список; прежние кнопки оценок устареют.",
+                      "Navigation reloads the current list; previous rating buttons expire.")[idx])
     return "\n".join(lines), markup(rows)
 
 
@@ -138,12 +166,27 @@ class TelegramFeedbackHandlers:
                                     getattr(update, "effective_chat", None), message)
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
+        args = getattr(context, "args", None)
+        if args is None or args == []:
+            page = 1
+        elif (isinstance(args, list) and len(args) == 1 and isinstance(args[0], str)
+              and PAGE.fullmatch(args[0])):
+            page = int(args[0])
+        else:
+            await self._status(message, {"status": "invalid_page"})
+            return
+        await self._open_page(message, identity, page)
+
+    async def _open_page(self, message, identity, page):
         result = await self.bridge.open_private(**identity)
-        if result.get("status") != "opened":
+        if not isinstance(result, dict) or result.get("status") != "opened":
             await self._status(message, result)
             return
         try:
-            text, keyboard = render_view(result.get("view"), self.lang, self.button, self.markup)
+            text, keyboard = render_view(result.get("view"), self.lang, self.button, self.markup, page=page)
+        except PageOutOfRange:
+            await self._status(message, {"status": "page_missing"})
+            return
         except (ValueError, TypeError, KeyError, OverflowError):
             await self._status(message, {"status": "unavailable"})
             return
@@ -165,6 +208,14 @@ class TelegramFeedbackHandlers:
         identity = private_identity(user, getattr(update, "effective_chat", None), message)
         if (identity is None or getattr(getattr(update, "effective_user", None), "id", None)
                 != identity["actor_id"]):
+            return
+        if data.startswith("raf:page:"):
+            page = data[len("raf:page:"):]
+            if not PAGE.fullmatch(page):
+                await self._status(message, {"status": "invalid_page"})
+                return
+            # Navigation is a fresh authorized read, never a feedback write.
+            await self._open_page(message, identity, int(page))
             return
         result = await self.bridge.dispatch_callback(**identity, data=data)
         await self._status(message, result)

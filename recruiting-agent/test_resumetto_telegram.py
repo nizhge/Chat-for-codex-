@@ -62,11 +62,11 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
 
     def test_bounded_plain_view_and_feed_warnings(self):
         text, rows = render_view(view(30), "en", button, list)
-        self.assertIn("Showing 5 of 30", text)
+        self.assertIn("Showing 1–5 of 30", text)
         self.assertIn("All configured feed requests failed", text)
         self.assertIn("latest automatic matching attempt failed", text)
         self.assertIn("<b>Synthetic</b>", text)
-        self.assertEqual(len(rows), 15)
+        self.assertEqual(len(rows), 16)
         self.assertTrue(all(len(b["callback_data"].encode()) <= 64
                             for row in rows for b in row if "callback_data" in b))
         empty, keyboard = render_view(view(0), "en", button, list)
@@ -81,6 +81,65 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         unsafe["cards"][0]["source_url"] = "https://user:pass@example.org/job"
         _, rows = render_view(unsafe, "en", button, list)
         self.assertEqual(len(rows), 2)
+
+    def test_every_page_and_invalid_page_rendering(self):
+        all_cards = view(30)
+        for i, card in enumerate(all_cards["cards"], 1):
+            card["title"] = f"Synthetic card {i:02d}"
+        for page in range(1, 7):
+            text, rows = render_view(all_cards, "en", button, list, page=page)
+            self.assertIn(f"Page {page}/6", text)
+            for i in range(1, 31):
+                self.assertEqual(f"Synthetic card {i:02d}" in text,
+                                 (page - 1) * 5 < i <= page * 5)
+            expected = ([f"raf:page:{page-1}"] if page > 1 else [])
+            expected += ([f"raf:page:{page+1}"] if page < 6 else [])
+            self.assertEqual([b["callback_data"] for b in rows[-1]], expected)
+        for invalid in (0, 7, True, "2"):
+            with self.assertRaises(ValueError):
+                render_view(all_cards, "en", button, list, page=invalid)
+        with self.assertRaises(ValueError):
+            render_view(view(0), "en", button, list, page=2)
+        with self.assertRaises(ValueError):
+            render_view(view(6), "en", button, list, page=3)
+        bad = view(6)
+        bad["cards"][0]["callbacks"] = {}
+        with self.assertRaises(ValueError):
+            render_view(bad, "en", button, list, page=2)
+
+    async def test_navigation_reloads_without_rating_and_rejects_invalid_pages(self):
+        bridge = Obj(open_private=AsyncMock(return_value={"status": "opened", "view": view(6)}),
+                     dispatch_callback=AsyncMock())
+        h = self.handlers(bridge)
+        u, m = update()
+        await h.open(u, Obj(args=["2"]))
+        self.assertIn("Showing 6–6 of 6", m.reply_text.call_args.args[0])
+        for args in (["0"], ["07"], ["2", "3"], ["-1"]):
+            u, m = update()
+            await h.open(u, Obj(args=args))
+            self.assertIn("Use /agent_matches", m.reply_text.call_args.args[0])
+        self.assertEqual(bridge.open_private.await_count, 1)
+        u, m = update(callback="raf:page:1")
+        async def fresh(**kwargs):
+            u.callback_query.answer.assert_awaited_once()
+            return {"status": "opened", "view": view(1)}
+        bridge.open_private.side_effect = fresh
+        await h.callback(u, None)
+        self.assertIn("Showing 1–1 of 1", m.reply_text.call_args.args[0])
+        bridge.open_private.side_effect = None
+        bridge.open_private.return_value = {"status": "opened", "view": view(1)}
+        u, m = update(callback="raf:page:2")
+        await h.callback(u, None)
+        self.assertIn("no longer available", m.reply_text.call_args.args[0])
+        for data in ("raf:page:0", "raf:page:02", "raf:page:7", "raf:page:2:extra"):
+            u, m = update(callback=data)
+            await h.callback(u, None)
+            self.assertIn("Use /agent_matches", m.reply_text.call_args.args[0])
+        u, m = update(callback="raf:page:1", chat_type="group")
+        await h.callback(u, None)
+        m.reply_text.assert_not_awaited()
+        self.assertEqual(bridge.open_private.await_count, 3)
+        bridge.dispatch_callback.assert_not_awaited()
 
     async def test_group_inaccessible_and_unrelated_routes_do_not_resolve(self):
         bridge = Obj(open_private=AsyncMock(), dispatch_callback=AsyncMock())
