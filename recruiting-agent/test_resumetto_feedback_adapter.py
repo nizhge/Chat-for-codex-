@@ -1,0 +1,107 @@
+"""Synthetic contract tests; no live Telegram, candidate data, or outbound messages."""
+import tempfile
+import threading
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from unittest.mock import Mock
+
+from agent import Store, handler
+from resumetto_feedback_adapter import ShortlistFeedbackSession
+from survey_client import CandidateAPI
+
+
+class FeedbackAdapterTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.store = Store(Path(tmp.name) / "db.sqlite", "test-release")
+        for user in ("a", "b"):
+            self.store.save_profile(user, {"roles": ["product manager"]})
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                   "company": "Synthetic", "url": "https://example.org/job"}])
+        self.store.refresh()
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+            handler(self.store, "z" * 32, {"a": "a" * 32, "b": "b" * 32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        self.a = CandidateAPI(origin, "a" * 32)
+        self.b = CandidateAPI(origin, "b" * 32)
+
+    def test_real_http_scoped_one_shot_and_no_source_quality_conflation(self):
+        a, b = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.b)
+        buttons = a.load()["cards"][0]["callbacks"]
+        b.load()
+        self.assertTrue(all(len(v.encode()) <= 64 for v in buttons.values()))
+        self.assertNotIn("closed", buttons)
+        self.assertNotIn("bad_contact", buttons)
+        self.assertNotIn("salary", buttons)
+        self.assertNotIn("level", buttons)
+        self.assertEqual(b.submit(buttons["wrong_role"]), "reopen")
+        self.assertEqual(a.submit("vf:good:" + "a" * 24), "invalid")
+        self.assertEqual(a.submit(buttons["wrong_role"]), "saved")
+        self.assertEqual(a.submit(buttons["good"]), "reopen")
+        self.assertEqual(self.store.recommendations("a"), [])
+        self.assertEqual(len(self.store.recommendations("b")), 1)
+        with self.store.db() as db:
+            self.assertEqual(tuple(db.execute("SELECT user,rating,reason FROM ratings").fetchone()),
+                             ("a", 0, "wrong_role"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
+
+    def test_conflict_reopen_does_not_overwrite_newer_rating(self):
+        a, competing = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.a)
+        old = a.load()["cards"][0]["callbacks"]
+        new = competing.load()["cards"][0]["callbacks"]
+        self.assertEqual(competing.submit(new["good"]), "saved")
+        self.assertEqual(a.submit(old["location"]), "reopen")
+        with self.store.db() as db:
+            self.assertEqual(tuple(db.execute("SELECT rating,reason FROM ratings").fetchone()),
+                             (1, None))
+
+    def test_expiry_refresh_and_restart_do_not_reuse_callbacks(self):
+        stamp = [100]
+        a = ShortlistFeedbackSession(self.a, clock=lambda: stamp[0])
+        old = a.load()["cards"][0]["callbacks"]["good"]
+        current = a.load()["cards"][0]["callbacks"]["good"]
+        self.assertEqual(a.submit(old), "reopen")
+        stamp[0] += 600
+        self.assertEqual(a.submit(current), "reopen")
+        current = a.load()["cards"][0]["callbacks"]["good"]
+        restarted = ShortlistFeedbackSession(self.a)
+        restarted.load()
+        self.assertEqual(restarted.submit(current), "reopen")
+        a.clear()
+        self.assertEqual(a.submit(current), "reopen")
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+
+    def test_concurrent_uncertain_write_not_replayed(self):
+        api = Mock()
+        api.request.side_effect = [self.a.request("GET", "/recommendations"), OSError("lost reply")]
+        a = ShortlistFeedbackSession(api)
+        callbacks = a.load()["cards"][0]["callbacks"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = [pool.submit(a.submit, callbacks[x]) for x in ("good", "not_fit")]
+            self.assertEqual(sorted(f.result() for f in results), ["reopen", "unconfirmed"])
+        self.assertEqual(api.request.call_count, 2)
+        self.assertEqual(api.request.call_args.args[:2], ("POST", "/feedback/current-rating"))
+
+    def test_malformed_refresh_invalidates_previous_callbacks(self):
+        api = Mock()
+        raw = self.a.request("GET", "/recommendations")
+        malformed = dict(raw, recommendations=raw["recommendations"] * 2)
+        api.request.side_effect = [raw, malformed]
+        a = ShortlistFeedbackSession(api)
+        old = a.load()["cards"][0]["callbacks"]["good"]
+        with self.assertRaises(ValueError):
+            a.load()
+        self.assertEqual(a.submit(old), "reopen")
+        self.assertEqual(api.request.call_count, 2)
