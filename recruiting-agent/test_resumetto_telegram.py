@@ -47,6 +47,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
 
     def test_disabled_and_scoped_registration(self):
         app, bridge = Mock(), Mock()
+        app.handlers = {}
         with patch.dict(sys.modules, {"telegram": None, "telegram.ext": None}):
             self.assertIsNone(install(app, bridge))
         app.add_handler.assert_not_called()
@@ -59,6 +60,18 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         ext.CallbackQueryHandler.assert_called_once_with(handlers.callback, pattern=r"^raf:")
         self.assertEqual([c.kwargs for c in app.add_handler.call_args_list],
                          [{"group": 0}, {"group": 0}])
+
+    def test_late_registration_rejected_before_mutation(self):
+        app, bridge = Mock(), Mock()
+        existing = object()
+        app.handlers = {0: [existing], 1: [object()]}
+        before = {group: list(routes) for group, routes in app.handlers.items()}
+        with patch.dict(sys.modules, {"telegram": None, "telegram.ext": None}):
+            self.assertIsNone(install(app, bridge))
+            with self.assertRaisesRegex(ValueError, "before any group 0 handlers"):
+                install(app, bridge, enabled=True)
+        self.assertEqual(app.handlers, before)
+        app.add_handler.assert_not_called()
 
     def test_bounded_plain_view_and_feed_warnings(self):
         text, rows = render_view(view(30), "en", button, list)

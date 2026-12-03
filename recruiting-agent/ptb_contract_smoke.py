@@ -6,23 +6,29 @@ candidate records are used. The normal stdlib-only suite stays independent.
 """
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, PropertyMock, patch
 
-from telegram import CallbackQuery, InaccessibleMessage, InlineKeyboardMarkup, Update
-from telegram.ext import Application, CallbackQueryHandler, CommandHandler
+from telegram import CallbackQuery, InaccessibleMessage, InlineKeyboardMarkup, Update, User
+from telegram.ext import (Application, CallbackQueryHandler, CommandHandler,
+                          MessageHandler, TypeHandler, filters)
 
 from resumetto_telegram import install
 from test_resumetto_telegram import view
 
 
-def synthetic_update(bot, *, data=None, inaccessible=False):
+def synthetic_update(bot, *, data=None, inaccessible=False, command_name="agent_matches"):
     actor = {"id": 42, "is_bot": False, "first_name": "Synthetic"}
     message = {
         "message_id": 10, "date": 0 if inaccessible else 1700000000,
         "chat": {"id": 42, "type": "private", "first_name": "Synthetic"},
-        "from": actor, "text": "/agent_matches",
-        "entities": [{"type": "bot_command", "offset": 0, "length": 14}],
+        "from": actor,
     }
+    if data is None:
+        message["text"] = "/" + command_name
+        message["entities"] = [{"type": "bot_command", "offset": 0,
+                                "length": len(message["text"])}]
+    else:
+        message["text"] = "Synthetic shortlist"
     if inaccessible:
         # The Bot API's inaccessible message has only chat, message_id and date.
         message = {key: message[key] for key in ("chat", "message_id", "date")}
@@ -103,6 +109,67 @@ class InstalledPTBContract(unittest.IsolatedAsyncioTestCase):
             bridge.dispatch_callback.assert_awaited_once_with(**identity, data=rating)
             self.assertEqual(send.await_count, 2)
             self.assertEqual(send.await_args.kwargs["text"], "Rating saved.")
+
+    async def test_real_dispatch_preserves_legacy_routes_and_rejects_late_install(self):
+        app = Application.builder().token("123:synthetic").updater(None).build()
+        shortlist = view()
+        bridge = SimpleNamespace(
+            open_private=AsyncMock(return_value={"status": "opened", "view": shortlist}),
+            dispatch_callback=AsyncMock(return_value={"status": "saved"}),
+        )
+        legacy_command, legacy_callback, activity = AsyncMock(), AsyncMock(), AsyncMock()
+        # Resumetto uses group 0 for feature routes and group 1 for activity.
+        app.add_handler(TypeHandler(Update, activity), group=1)
+        install(app, bridge, enabled=True, lang="en")
+        app.add_handler(MessageHandler(filters.COMMAND, legacy_command), group=0)
+        app.add_handler(CallbackQueryHandler(legacy_callback), group=0)
+        before = {group: list(routes) for group, routes in app.handlers.items()}
+        self.assertIsNone(install(app, bridge))
+        with self.assertRaisesRegex(ValueError, "before any group 0 handlers"):
+            install(app, bridge, enabled=True)
+        self.assertEqual(app.handlers, before)
+
+        late = Application.builder().token("123:synthetic").updater(None).build()
+        late.add_handler(CallbackQueryHandler(legacy_callback))
+        existing = list(late.handlers[0])
+        with self.assertRaisesRegex(ValueError, "before any group 0 handlers"):
+            install(late, bridge, enabled=True)
+        self.assertEqual(late.handlers[0], existing)
+
+        # Initialize the real dispatcher with a synthetic bot identity; no
+        # network initialization, shutdown, Telegram send or callback ack.
+        bot_type = type(app.bot)
+        identity = User(id=123, is_bot=True, first_name="Synthetic bot",
+                        username="synthetic_bot")
+        rating = shortlist["cards"][0]["callbacks"]["good"]
+        errors = AsyncMock()
+        app.add_error_handler(errors)
+        with patch.object(bot_type, "initialize", new_callable=AsyncMock), \
+                patch.object(bot_type, "shutdown", new_callable=AsyncMock), \
+                patch.object(bot_type, "bot", new_callable=PropertyMock,
+                             return_value=identity), \
+                patch.object(bot_type, "send_message", new_callable=AsyncMock) as send, \
+                patch.object(bot_type, "answer_callback_query", new_callable=AsyncMock) as ack:
+            await app.initialize()
+            try:
+                await app.process_update(synthetic_update(app.bot))
+                bridge.open_private.assert_awaited_once_with(
+                    actor_id=42, chat_id=42, chat_type="private")
+                legacy_command.assert_not_awaited()
+                await app.process_update(synthetic_update(app.bot, command_name="start"))
+                legacy_command.assert_awaited_once()
+                await app.process_update(synthetic_update(app.bot, data="vf:good:legacy"))
+                legacy_callback.assert_awaited_once()
+                await app.process_update(synthetic_update(app.bot, data=rating))
+                bridge.dispatch_callback.assert_awaited_once_with(
+                    actor_id=42, chat_id=42, chat_type="private", data=rating)
+                self.assertEqual(legacy_callback.await_count, 1)
+                self.assertEqual(activity.await_count, 4)
+                self.assertEqual(send.await_count, 2)
+                ack.assert_awaited_once()
+                errors.assert_not_awaited()
+            finally:
+                await app.shutdown()
 
 
 if __name__ == "__main__":

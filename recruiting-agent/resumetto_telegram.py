@@ -1,6 +1,6 @@
 """Optional python-telegram-bot v22 host wiring for the candidate-only agent.
 
-Install once in the existing default handler group before catch-all handlers.
+Install once before any handlers in the existing default handler group.
 No token provisioning, unsolicited delivery, employer features or live bot startup.
 The host supplies a trusted bridge and its authoritative consent-aware resolver.
 """
@@ -266,14 +266,19 @@ class TelegramFeedbackHandlers:
 def install(application, bridge, *, enabled=False, lang="ru"):
     """Optional PTB adapter; disabled does not import Telegram or register routes.
 
-    Host must explicitly opt in here AND enable the bridge; install once in group
-    0 before generic/catch-all command/callback handlers. Do not use a separate
-    group, which could also trigger an unrelated existing handler.
+    Host must explicitly opt in here AND enable the bridge. Install at startup
+    before any group 0 handlers, not in a separate group. Reject a late or
+    duplicate installation without modifying the host's existing routes.
+    Other groups remain the host's responsibility (e.g. activity observers).
     """
     if type(enabled) is not bool:
         raise ValueError("Invalid enable flag")
     if not enabled:
         return None
+    # PTB dispatches the first matching handler per group. Appending after
+    # existing routes could silently shadow agent commands or callbacks.
+    if application.handlers.get(0):
+        raise ValueError("Install agent routes before any group 0 handlers")
     from telegram import InlineKeyboardButton, InlineKeyboardMarkup
     from telegram.ext import CallbackQueryHandler, CommandHandler
     handlers = TelegramFeedbackHandlers(bridge, lang=lang, button=InlineKeyboardButton,
