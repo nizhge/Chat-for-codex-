@@ -229,6 +229,21 @@ def learn(rows, incumbent):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profiles(user TEXT PRIMARY KEY, payload TEXT NOT NULL, rev TEXT NOT NULL);
+-- Separate edit versions protect preferences without changing recommendation identity.
+CREATE TABLE IF NOT EXISTS profile_edit_versions(user TEXT PRIMARY KEY, token TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS profile_edit_version_insert AFTER INSERT ON profiles BEGIN
+  INSERT INTO profile_edit_versions VALUES(NEW.user,lower(hex(randomblob(32))))
+  ON CONFLICT(user) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS profile_edit_version_update AFTER UPDATE ON profiles
+  WHEN OLD.payload<>NEW.payload OR OLD.rev<>NEW.rev BEGIN
+  INSERT INTO profile_edit_versions VALUES(NEW.user,lower(hex(randomblob(32))))
+  ON CONFLICT(user) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS profile_edit_version_delete AFTER DELETE ON profiles BEGIN
+  DELETE FROM profile_edit_versions WHERE user=OLD.user;
+END;
+INSERT OR IGNORE INTO profile_edit_versions SELECT user,lower(hex(randomblob(32))) FROM profiles;
 -- Legacy profiles intentionally have no generation until deleted and recreated.
 CREATE TABLE IF NOT EXISTS profile_generations(user TEXT PRIMARY KEY, token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
@@ -309,6 +324,10 @@ class OutcomeDateConflict(Exception):
 
 class CurrentRatingConflict(Exception):
     """The displayed recommendation is no longer eligible for current feedback."""
+
+
+class ProfileEditConflict(Exception):
+    """The displayed preferences no longer describe the candidate's current profile."""
 
 
 class Store:
@@ -394,16 +413,45 @@ class Store:
                 "ignored_stale": len(jobs) - accepted, "unchanged": unchanged,
                 "new_or_changed": accepted - unchanged}
 
-    def save_profile(self, user, raw):
+    @staticmethod
+    def _profile_snapshot(db, user):
+        row = db.execute(
+            "SELECT p.payload,v.token FROM profiles p JOIN profile_edit_versions v "
+            "ON v.user=p.user WHERE p.user=?", (user,)).fetchone()
+        if row is None:
+            raise LookupError("Profile not found")
+        return {"profile": json.loads(row["payload"]), "profile_version": row["token"]}
+
+    def get_profile(self, user):
+        with self.db(readonly=True) as db:
+            return self._profile_snapshot(db, user)
+
+    def edit_profile(self, user, data):
+        if (not isinstance(data, dict) or set(data) != {"profile", "expected_profile_version"}
+                or not isinstance(data["profile"], dict)
+                or set(data["profile"]) != {"roles", "skills", "locations", "mode", "paused"}
+                or not isinstance(data["expected_profile_version"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", data["expected_profile_version"])):
+            raise ValueError("Expected complete profile and displayed version")
+        return self.save_profile(user, data["profile"], expected_version=data["expected_profile_version"])
+
+    def save_profile(self, user, raw, *, expected_version=None):
         p = profile(raw)
         rev = revision(p)
         payload = dump(p)
         with self.db() as db:
             current = db.execute("SELECT payload,rev FROM profiles WHERE user=?", (user,)).fetchone()
+            if expected_version is not None:
+                try:
+                    existing = self._profile_snapshot(db, user)
+                except LookupError:
+                    raise ProfileEditConflict() from None
+                if existing["profile_version"] != expected_version:
+                    raise ProfileEditConflict()
             # A retry of an equivalent normalized profile must not empty the shortlist.
             # Check inside the same transaction as refresh and profile changes.
             if current and current["payload"] == payload and current["rev"] == rev:
-                return p
+                return self._profile_snapshot(db, user) if expected_version is not None else p
             if current is None:
                 db.execute("INSERT INTO profile_generations VALUES(?,?)",
                            (user, secrets.token_hex(32)))
@@ -414,7 +462,7 @@ class Store:
             if p["paused"]:
                 db.execute("DELETE FROM satisfaction_interactions WHERE user=?", (user,))
                 db.execute("DELETE FROM satisfaction_receipts WHERE user=?", (user,))
-        return p
+            return self._profile_snapshot(db, user) if expected_version is not None else p
 
     def delete_profile(self, user):
         with self.db() as db:
@@ -1273,6 +1321,10 @@ def handler(store, admin, users, interval):
                 if user is None:
                     return self.reply(401, {"error": "Unauthorized"})
                 route = (self.command, self.path)
+                if route == ("GET", "/profile"):
+                    return self.reply(200, store.get_profile(user))
+                if route == ("PUT", "/profile/preferences"):
+                    return self.reply(200, store.edit_profile(user, self.body()))
                 if route == ("PUT", "/profile"):
                     return self.reply(200, store.save_profile(user, self.body()))
                 if route == ("DELETE", "/profile"):
@@ -1319,6 +1371,8 @@ def handler(store, admin, users, interval):
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})
+            except ProfileEditConflict:
+                self.reply(409, {"error": "Profile changed; reload preferences"})
             except CurrentRatingConflict:
                 self.reply(409, {"error": "Recommendation changed; reopen shortlist"})
             except OutcomeDateConflict:

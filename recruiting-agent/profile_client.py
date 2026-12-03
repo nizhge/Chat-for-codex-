@@ -1,0 +1,133 @@
+"""Candidate-controlled preference editing, no automatic or background writes."""
+import argparse
+import getpass
+import os
+import re
+import unicodedata
+from urllib.error import HTTPError
+
+from history_client import safe_text
+from survey_client import CandidateAPI
+
+FIELDS = ("roles", "skills", "locations", "mode", "paused")
+MODES = ("any", "remote", "hybrid", "onsite")
+
+
+def snapshot(value):
+    if not isinstance(value, dict) or set(value) != {"profile", "profile_version"}:
+        raise ValueError("Invalid profile response")
+    p, version = value["profile"], value["profile_version"]
+    if (not isinstance(p, dict) or set(p) != set(FIELDS)
+            or not isinstance(version, str) or not re.fullmatch(r"[0-9a-f]{64}", version)
+            or p["mode"] not in MODES or type(p["paused"]) is not bool):
+        raise ValueError("Invalid profile metadata")
+    for field in FIELDS[:3]:
+        values = p[field]
+        if (not isinstance(values, list) or len(values) > 50
+                or any(not isinstance(v, str) or not v.strip() or len(v) > 100
+                       for v in values)):
+            raise ValueError("Invalid profile terms")
+    if not p["roles"]:
+        raise ValueError("Missing desired roles")
+    return {k: list(p[k]) if k in FIELDS[:3] else p[k] for k in FIELDS}, version
+
+
+def read_terms(value, allow_empty):
+    values = [" ".join(v.split()).casefold() for v in value.split(",") if v.strip()]
+    if (len(values) > 50 or (not allow_empty and not values)
+            or any(len(v) > 100 or any(unicodedata.category(c).startswith("C")
+                                       for c in v) for v in values)):
+        raise ValueError("Invalid terms")
+    return sorted(set(values))
+
+
+def describe(p, ru, show):
+    names = ("Должности", "Навыки", "Локации") if ru else ("Roles", "Skills", "Locations")
+    for field, name in zip(FIELDS[:3], names):
+        show(name + ": " + (", ".join(safe_text(v) for v in p[field]) or "—"))
+    mode_names = ({"any": "любой", "remote": "удалённый", "hybrid": "гибридный", "onsite": "офис"}
+                  if ru else {x: x for x in MODES})
+    show(("Формат: " if ru else "Mode: ") + mode_names[p["mode"]])
+    show(("Подбор приостановлен: " + ("да" if p["paused"] else "нет")) if ru else
+         "Matching paused: " + ("yes" if p["paused"] else "no"))
+
+
+def run_profile(api, lang="ru", ask=input, show=print):
+    ru = lang == "ru"
+    current, version = snapshot(api.request("GET", "/profile"))
+    describe(current, ru, show)
+    if ask("Изменить предпочтения? [y/N] " if ru else
+           "Edit preferences? [y/N] ").strip().lower() != "y":
+        return
+    proposed = dict(current)
+    prompts = (("Должности", "Навыки", "Локации") if ru else
+               ("Roles", "Skills", "Locations"))
+    try:
+        for field, label in zip(FIELDS[:3], prompts):
+            hint = " (через запятую; Enter — оставить; - — очистить): " if ru else \
+                   " (comma separated; Enter keeps; - clears): "
+            answer = ask(label + hint).strip()
+            if not answer:
+                continue
+            proposed[field] = read_terms("" if answer == "-" else answer, field != "roles")
+        answer = ask("Формат any/remote/hybrid/onsite, Enter — оставить: " if ru else
+                     "Mode any/remote/hybrid/onsite, Enter keeps: ").strip().lower()
+        if answer:
+            if answer not in MODES:
+                raise ValueError("Invalid mode")
+            proposed["mode"] = answer
+        answer = ask("Приостановить подбор? y/n, Enter — оставить: " if ru else
+                     "Pause matching? y/n, Enter keeps: ").strip().lower()
+        if answer:
+            if answer not in ("y", "n"):
+                raise ValueError("Invalid pause choice")
+            proposed["paused"] = answer == "y"
+    except ValueError:
+        show("Некорректные данные. Ничего не отправлено." if ru else
+             "Invalid preferences. Nothing was sent.")
+        return
+    if proposed == current:
+        show("Изменений нет." if ru else "No changes.")
+        return
+    describe(proposed, ru, show)
+    if ask("Сохранить изменения? [y/N] " if ru else
+           "Save changes? [y/N] ").strip().lower() != "y":
+        return
+    try:
+        saved, _ = snapshot(api.request("PUT", "/profile/preferences",
+                           {"profile": proposed, "expected_profile_version": version}))
+        if saved != proposed:
+            raise ValueError("Unexpected saved profile")
+    except HTTPError as exc:
+        if exc.code == 409:
+            show("Профиль изменился. Откройте настройки заново." if ru else
+                 "Profile changed. Reopen preferences.")
+        else:
+            show("Сохранение не подтверждено. Проверьте настройки заново." if ru else
+                 "Save unconfirmed. Reopen preferences to check.")
+        exc.close()
+        return
+    except (Exception, KeyboardInterrupt):
+        show("Сохранение не подтверждено. Проверьте настройки заново." if ru else
+             "Save unconfirmed. Reopen preferences to check.")
+        return
+    show("Предпочтения сохранены. Подбор обновится в следующем цикле." if ru else
+         "Preferences saved. Matching will update on the next cycle.")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Read and edit existing candidate preferences")
+    parser.add_argument("--origin", default="http://127.0.0.1:8765")
+    parser.add_argument("--lang", choices=("ru", "en"), default="ru")
+    args = parser.parse_args()
+    try:
+        token = os.environ.get("RECRUITING_CANDIDATE_TOKEN") or getpass.getpass("Candidate token: ")
+        run_profile(CandidateAPI(args.origin, token), args.lang)
+    except (Exception, KeyboardInterrupt) as exc:
+        print("Profile interrupted:", type(exc).__name__)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

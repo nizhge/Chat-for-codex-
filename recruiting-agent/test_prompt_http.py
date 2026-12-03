@@ -54,6 +54,71 @@ class PromptHTTPTests(unittest.TestCase):
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
 
+
+    def test_profile_edit_is_scoped_versioned_and_changes_matching(self):
+        self.store.ingest("demo", [
+            {"id": "remote", "title": "Product Manager", "company": "Synthetic",
+             "url": "https://example.org/remote", "mode": "remote"},
+            {"id": "office", "title": "Product Manager", "company": "Synthetic",
+             "url": "https://example.org/office", "mode": "onsite"}])
+        self.store.refresh()
+        status, first = self.request("GET", "/profile")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.request("GET", "/recommendations")[1]["recommendations"]), 2)
+        self.assertEqual(self.request("GET", "/profile", user="admin")[0], 404)
+        self.assertEqual(self.request("GET", "/profile", user="missing")[0], 401)
+        self.assertEqual(self.request("GET", "/profile", user="b")[1]["profile"], first["profile"])
+        self.assertNotEqual(self.request("GET", "/profile", user="b")[1]["profile_version"],
+                            first["profile_version"])
+        data = {"profile": dict(first["profile"], mode="remote"),
+                "expected_profile_version": first["profile_version"]}
+        self.assertEqual(self.request("PUT", "/profile/preferences", data, user="b")[0], 409)
+        self.assertEqual(self.request("PUT", "/profile/preferences",
+                                      dict(data, profile={"roles": ["product manager"]}))[0], 400)
+        status, saved = self.request("PUT", "/profile/preferences", data)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(saved["profile_version"], first["profile_version"])
+        self.assertEqual(self.request("GET", "/recommendations")[1]["recommendations"], [])
+        self.store.refresh()
+        current = self.request("GET", "/recommendations")[1]["recommendations"]
+        self.assertEqual([r["job"]["mode"] for r in current], ["remote"])
+        self.assertEqual(len(self.request("GET", "/recommendations", user="b")[1]["recommendations"]), 2)
+        self.assertEqual(self.request("PUT", "/profile/preferences", data)[0], 409)
+        noop = {"profile": saved["profile"], "expected_profile_version": saved["profile_version"]}
+        self.assertEqual(self.request("PUT", "/profile/preferences", noop), (200, saved))
+        self.assertEqual(self.request("GET", "/recommendations")[1]["recommendations"], current)
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.get_profile("a"), saved)
+        # Legacy writes rotate the edit version on actual changes, including ABA.
+        reopened.save_profile("a", first["profile"])
+        reopened.save_profile("a", saved["profile"])
+        self.assertEqual(self.request("PUT", "/profile/preferences", noop)[0], 409)
+        newest = reopened.get_profile("a")
+        reopened.delete_profile("a")
+        self.assertEqual(self.request("GET", "/profile")[0], 404)
+        reopened.save_profile("a", newest["profile"])
+        self.assertEqual(self.request("PUT", "/profile/preferences",
+                                      {"profile": newest["profile"],
+                                       "expected_profile_version": newest["profile_version"]})[0], 409)
+
+    def test_profile_edit_migration_and_concurrent_writers(self):
+        with self.store.db() as db:
+            for trigger in ("profile_edit_version_insert", "profile_edit_version_update",
+                            "profile_edit_version_delete"):
+                db.execute("DROP TRIGGER " + trigger)
+            db.execute("DROP TABLE profile_edit_versions")
+        migrated = Store(self.store.path, "release-1")
+        original = migrated.get_profile("a")
+        self.assertEqual(original["profile"]["roles"], ["product manager"])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.request, "PUT", "/profile/preferences",
+                       {"profile": dict(original["profile"], mode=mode),
+                        "expected_profile_version": original["profile_version"]})
+                       for mode in ("remote", "onsite")]
+            self.assertEqual(sorted(f.result()[0] for f in futures), [200, 409])
+        self.assertIn(migrated.get_profile("a")["profile"]["mode"], ("remote", "onsite"))
+        self.assertEqual(migrated.get_profile("b")["profile"]["mode"], "any")
+
     def test_negative_rating_retraction_is_versioned_and_isolated(self):
         job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
                "url": "https://example.org/job"}
