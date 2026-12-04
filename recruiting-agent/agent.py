@@ -1202,6 +1202,39 @@ class Store:
         return {"release": self.release, "target_positive_share": SATISFACTION_TARGET,
                 "min_respondents": SATISFACTION_MIN_RESPONDENTS, "areas": areas}
 
+    def satisfaction_comparison(self, data):
+        """Private paired repeat-rating evidence; never a causal release estimate."""
+        if not isinstance(data, dict) or set(data) != {"baseline_release"}:
+            raise ValueError("Expected baseline release")
+        baseline = identifier(data["baseline_release"])
+        if baseline == self.release:
+            raise ValueError("Baseline must differ from current release")
+        with self.db(readonly=True) as db:
+            rows = db.execute(
+                "SELECT c.area,COUNT(*) n,AVG(c.rating-b.rating) mean_change,"
+                "SUM(c.rating>=4) current_positive,SUM(b.rating>=4) baseline_positive "
+                "FROM satisfaction c JOIN satisfaction b ON c.user=b.user AND c.area=b.area "
+                "WHERE c.release=? AND b.release=? AND c.created>b.created GROUP BY c.area",
+                (self.release, baseline)).fetchall()
+        grouped = {row["area"]: row for row in rows}
+        areas = {}
+        for area in SATISFACTION_AREAS:
+            row = grouped.get(area)
+            if not row or row["n"] < SATISFACTION_MIN_RESPONDENTS:
+                areas[area] = {"state": "insufficient_evidence"}
+                continue
+            n = row["n"]
+            areas[area] = {
+                "state": "descriptive_only", "paired_respondents": n,
+                "mean_rating_change": round(row["mean_change"], 4),
+                "positive_share_change": round((row["current_positive"] -
+                                                row["baseline_positive"]) / n, 4),
+            }
+        return {"release": self.release, "baseline_release": baseline,
+                "basis": "same_candidate_area_later_reported_rating",
+                "causal_effect_established": False,
+                "min_respondents": SATISFACTION_MIN_RESPONDENTS, "areas": areas}
+
     def improvement_candidates(self):
         """Private, read-only triage; never create an issue or disclose individual answers."""
         report = self.satisfaction_report()
@@ -1428,6 +1461,8 @@ def handler(store, admin, users, interval):
                         return self.reply(200, store.health())
                     if (self.command, self.path) == ("GET", "/admin/satisfaction"):
                         return self.reply(200, store.satisfaction_report())
+                    if (self.command, self.path) == ("POST", "/admin/satisfaction-comparison"):
+                        return self.reply(200, store.satisfaction_comparison(self.body()))
                     if (self.command, self.path) == ("GET", "/admin/improvement-candidates"):
                         return self.reply(200, store.improvement_candidates())
                     return self.reply(404, {"error": "Not found"})

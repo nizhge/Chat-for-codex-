@@ -55,6 +55,49 @@ class PromptHTTPTests(unittest.TestCase):
                          (200, {"enabled": enabled}))
 
 
+    def test_private_release_comparison_pairs_only_later_same_area_ratings(self):
+        # Synthetic cohorts: 10 matched, two unmatched and one reversed-time pair.
+        for i in range(13):
+            self.store.save_profile(f"fixture{i}", self.profile)
+        with patch("agent.time.time", return_value=1000):
+            for i in range(11):
+                self.store.satisfaction(f"fixture{i}", {"release": "release-1",
+                                                        "area": "overall", "rating": 2})
+            self.store.satisfaction("fixture0", {"release": "release-1",
+                                                  "area": "matching", "rating": 1})
+        self.store.release = "release-2"
+        with patch("agent.time.time", return_value=2000):
+            for i in range(10):
+                self.store.satisfaction(f"fixture{i}", {"release": "release-2",
+                                                        "area": "overall", "rating": 4 if i < 6 else 1})
+            self.store.satisfaction("fixture11", {"release": "release-2",
+                                                   "area": "overall", "rating": 5})
+            self.store.satisfaction("fixture0", {"release": "release-2",
+                                                  "area": "matching", "rating": 5})
+        with patch("agent.time.time", return_value=500):
+            self.store.satisfaction("fixture10", {"release": "release-2",
+                                                   "area": "overall", "rating": 5})
+        path = "/admin/satisfaction-comparison"
+        body = {"baseline_release": "release-1"}
+        status, report = self.request("POST", path, body, "admin")
+        self.assertEqual(status, 200)
+        self.assertFalse(report["causal_effect_established"])
+        self.assertEqual(report["areas"]["overall"], {
+            "state": "descriptive_only", "paired_respondents": 10,
+            "mean_rating_change": 0.8, "positive_share_change": 0.6})
+        self.assertEqual(report["areas"]["matching"], {"state": "insufficient_evidence"})
+        self.assertNotIn("fixture", json.dumps(report))
+        self.assertEqual(self.request("POST", path, body, "a")[0], 404)
+        self.assertEqual(self.request("POST", path, body, "unknown")[0], 401)
+        for invalid in ({"baseline_release": "release-2"}, {"baseline_release": []},
+                        {"baseline_release": "release-1", "user": "fixture0"}, {}):
+            self.assertEqual(self.request("POST", path, invalid, "admin")[0], 400)
+        self.assertEqual(self.request("POST", path, body, "admin"), (200, report))
+        self.store.delete_profile("fixture0")
+        status, report = self.request("POST", path, body, "admin")
+        self.assertEqual(status, 200)
+        self.assertEqual(report["areas"]["overall"], {"state": "insufficient_evidence"})
+
     def test_matching_readiness_lifecycle_and_isolation(self):
         def view(user="a"):
             status, payload = self.request("GET", "/recommendations", user=user)

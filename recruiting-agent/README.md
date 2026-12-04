@@ -178,3 +178,7 @@ restart, expiry or superseding screen. The shared bridge rechecks authorization
 and bounds concurrent actions. On uncertain writes the bot does not retry or
 claim a save; explicit receipt recovery is a subsequent UI task. No arbitrary
 user text, Telegram identity or credential enters the improvement queue.
+
+### Private paired release comparison
+
+`POST /admin/satisfaction-comparison` with `{"baseline_release":"<explicit earlier deployed release>"}` and the admin token is a read-only report (POST avoids placing the release identifier in a URL). It compares the current release to the explicitly selected distinct baseline; there is no automatic inference of release chronology. Per area, only the same candidate's latest ratings in both releases count, with the current rating recorded strictly later. At least ten paired respondents are required; smaller cohorts disclose no count or change. The report provides mean rating change on the 1–5 scale and change in positive share (ratings 4–5, fraction not percentage points), not individual ratings, causal lift or representative satisfaction. Selection, missing follow-up, corrections, time effects and rollback may bias the paired cohort; never export private results or use a threshold as a formal anonymization guarantee. The existing opt-in Telegram survey can collect a new rating after a new immutable release and the seven-day global cooldown; it remains candidate-initiated. No automatic messages or claims of deployed improvements.

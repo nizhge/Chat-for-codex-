@@ -75,6 +75,39 @@ class SurveyTelegramTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
         self.assertFalse(self.store.satisfaction_preferences("a")["enabled"])
 
+    async def test_repeat_survey_after_release_respects_cooldown_and_consent(self):
+        _, consent = await self.open()
+        _, rating = await self.click(consent["Allow"])
+        text, off = await self.click(rating["4"])
+        self.assertIn("rating saved", text)
+        self.store.release = "synthetic-release-next"
+        text, _ = await self.open()
+        self.assertIn("No new question", text)
+        # Age the synthetic reservation instead of sleeping seven days.
+        with self.store.db() as db:
+            db.execute("UPDATE satisfaction_prompts SET issued=0 WHERE user='a'")
+        text, second = await self.open()
+        self.assertIn("How satisfied", text)
+        text, _ = await self.click(rating["4"])
+        self.assertIn("stale", text)
+        text, off = await self.click(second["5"])
+        self.assertIn("rating saved", text)
+        text, _ = await self.open()
+        self.assertIn("No new question", text)
+        # Another release must still honor a separately revoked survey preference.
+        self.store.satisfaction_preferences("a", {"enabled": False})
+        self.store.release = "synthetic-release-third"
+        with self.store.db() as db:
+            db.execute("UPDATE satisfaction_prompts SET issued=0 WHERE user='a'")
+        text, consent = await self.open()
+        self.assertIn("optional", text)
+        self.assertIn("Not now", consent)
+        with self.store.db() as db:
+            self.assertEqual([tuple(row) for row in db.execute(
+                "SELECT release,rating FROM satisfaction WHERE user='a' ORDER BY release")],
+                [("synthetic-release", 4), ("synthetic-release-next", 5)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_prompts").fetchone()[0], 2)
+
     async def test_explicit_consent_rating_reason_and_isolation(self):
         _, consent = await self.open()
         self.assertFalse(self.store.satisfaction_preferences("a")["enabled"])
