@@ -21,6 +21,94 @@ def rec(basis, stamp):
 
 
 class ShortlistRenderTests(unittest.TestCase):
+    def test_empty_matching_states_are_distinct_and_localized(self):
+        class StateAPI(FakeAPI):
+            def __init__(self, state, items):
+                super().__init__(items)
+                self.state = state
+
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state=self.state)
+
+        for state, phrase in (("profile_required", "Set up your candidate profile"),
+                              ("paused", "Matching is paused"),
+                              ("awaiting_refresh", "No completed matching cycle"),
+                              ("no_current_matches", "A cycle completed")):
+            api = StateAPI(state, [])
+            out = []
+            run_shortlist(api, "en", out.append, feedback=True,
+                          ask=lambda _: self.fail("Empty list must not prompt"))
+            self.assertTrue(any(line.startswith(phrase) for line in out))
+            self.assertEqual(api.calls, [("GET", "/recommendations")])
+        out = []
+        run_shortlist(StateAPI("paused", []), "ru", out.append)
+        self.assertTrue(any(line.startswith("Подбор приостановлен") for line in out))
+        for state, items in ((None, []), ("unknown", []), ("ready", []),
+                             ("paused", [rec("receipt_only", 1700000000)])):
+            out = []
+            with self.assertRaises(ValueError):
+                run_shortlist(StateAPI(state, items), "en", out.append)
+            self.assertEqual(out, [])
+        out = []
+        run_shortlist(FakeAPI([]), "en", out.append)
+        self.assertEqual(out[-1], "No current recommendations.")
+
+    def test_cycle_evidence_warns_without_suggesting_profile_changes(self):
+        class CycleAPI(FakeAPI):
+            def __init__(self, cycle):
+                super().__init__([])
+                self.cycle = cycle
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state="no_current_matches",
+                            matching_cycle=self.cycle)
+        cycle = {"evaluated_at": 1700000000, "freshness": "recent", "feed_status": "all_failed"}
+        for lang, phrase in (("en", "All configured feed requests failed"),
+                             ("ru", "Все запросы к настроенным источникам")):
+            out = []
+            api = CycleAPI(cycle)
+            run_shortlist(api, lang, out.append)
+            self.assertTrue(any(line.startswith(phrase) for line in out))
+            self.assertFalse(any("Adjust preferences" in line or "изменить настройки" in line for line in out))
+            self.assertEqual(api.calls, [("GET", "/recommendations")])
+        out = []
+        run_shortlist(CycleAPI(dict(cycle, freshness="stale", feed_status="all_requests_succeeded")),
+                      "en", out.append)
+        self.assertTrue(any("cycle is stale" in line for line in out))
+        for invalid in (dict(cycle, evaluated_at=True), dict(cycle, feed_status="healthy"),
+                        dict(cycle, freshness="unknown"), dict(cycle, private_source="secret")):
+            out = []
+            with self.assertRaises(ValueError):
+                run_shortlist(CycleAPI(invalid), "en", out.append)
+            self.assertEqual(out, [])
+
+    def test_automatic_attempt_warning_is_conservative_and_validated(self):
+        class AttemptAPI(FakeAPI):
+            def __init__(self, attempt):
+                super().__init__([])
+                self.attempt = attempt
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state="no_current_matches",
+                            automatic_matching_attempt=self.attempt,
+                            matching_cycle={"evaluated_at": 1700000000, "freshness": "recent",
+                                            "feed_status": "all_requests_succeeded"})
+        for state, phrase in (("running", "Automatic matching started"),
+                              ("failed", "The latest automatic matching attempt failed"),
+                              ("completion_unconfirmed", "The latest automatic matching attempt has no confirmed completion")):
+            out = []
+            run_shortlist(AttemptAPI({"started_at": 1700000001, "state": state}), "en", out.append)
+            self.assertTrue(any(s.startswith(phrase) for s in out))
+            self.assertFalse(any("Adjust preferences" in s for s in out))
+        out = []
+        run_shortlist(AttemptAPI({"started_at": 1700000001, "state": "failed"}), "ru", out.append)
+        self.assertTrue(any(s.startswith("Последняя автоматическая попытка") for s in out))
+        for bad in ({"started_at": True, "state": "failed"},
+                    {"started_at": 1700000001, "state": "crashed"},
+                    {"started_at": 1700000001, "state": "failed", "token": "private"}):
+            out = []
+            with self.assertRaises(ValueError):
+                run_shortlist(AttemptAPI(bad), "en", out.append)
+            self.assertEqual(out, [])
+
     def test_read_only_localized_and_legacy(self):
         legacy = {"job": {"title": "Old API", "url": "https://example.org/old"}}
         api = FakeAPI([rec("source_reported_observation", 1700000000),

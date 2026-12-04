@@ -1,0 +1,367 @@
+"""Synthetic PTB-shaped updates plus a real loopback agent HTTP integration."""
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace as Obj
+from unittest.mock import AsyncMock, Mock, patch
+
+from agent import Store, handler
+from resumetto_binding import BindingGrant, LinkedCandidateResolver
+from resumetto_bot_bridge import AsyncFeedbackBridge
+from resumetto_feedback_adapter import ACTIONS
+from resumetto_telegram import TelegramFeedbackHandlers, install, render_view
+from survey_client import CandidateAPI
+
+
+def button(text, **kwargs):
+    return dict(text=text, **kwargs)
+
+
+def update(actor=1, chat_type="private", chat_id=None, callback=None, accessible=True):
+    user = Obj(id=actor, is_bot=False)
+    chat = Obj(id=actor if chat_id is None else chat_id, type=chat_type)
+    message = Obj(chat=chat, is_accessible=accessible, reply_text=AsyncMock())
+    query = None if callback is None else Obj(data=callback, from_user=user,
+                                              message=message, answer=AsyncMock())
+    return Obj(effective_user=user, effective_chat=chat, message=message if query is None else None,
+               callback_query=query), message
+
+
+def view(n=1):
+    cards = [{"title": "<b>Synthetic</b>", "company": "Example",
+              "source_url": "https://example.org/job",
+              "callbacks": {a: "raf:" + a + ":" + f"{i:024x}" for a in ACTIONS}}
+             for i in range(n)]
+    return {"matching_state": "ready" if n else "no_current_matches", "cards": cards,
+            "matching_cycle": {"evaluated_at": 1700000000, "freshness": "stale",
+                               "feed_status": "all_failed"},
+            "automatic_matching_attempt": {"started_at": 1700000010, "state": "failed"}}
+
+
+class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
+    def handlers(self, bridge):
+        return TelegramFeedbackHandlers(bridge, lang="en", button=button, markup=list)
+
+    def test_disabled_and_scoped_registration(self):
+        app, bridge = Mock(), Mock()
+        app.handlers = {}
+        with patch.dict(sys.modules, {"telegram": None, "telegram.ext": None}):
+            self.assertIsNone(install(app, bridge))
+        app.add_handler.assert_not_called()
+        telegram = Obj(InlineKeyboardButton=button, InlineKeyboardMarkup=list)
+        ext = Obj(CommandHandler=Mock(return_value="command"),
+                  CallbackQueryHandler=Mock(return_value="callback"))
+        with patch.dict(sys.modules, {"telegram": telegram, "telegram.ext": ext}):
+            handlers = install(app, bridge, enabled=True)
+        ext.CommandHandler.assert_called_once_with("agent_matches", handlers.open)
+        ext.CallbackQueryHandler.assert_called_once_with(handlers.callback, pattern=r"^raf:")
+        self.assertEqual([c.kwargs for c in app.add_handler.call_args_list],
+                         [{"group": 0}, {"group": 0}])
+
+    def test_late_registration_rejected_before_mutation(self):
+        app, bridge = Mock(), Mock()
+        existing = object()
+        app.handlers = {0: [existing], 1: [object()]}
+        before = {group: list(routes) for group, routes in app.handlers.items()}
+        with patch.dict(sys.modules, {"telegram": None, "telegram.ext": None}):
+            self.assertIsNone(install(app, bridge))
+            with self.assertRaisesRegex(ValueError, "before any group 0 handlers"):
+                install(app, bridge, enabled=True)
+        self.assertEqual(app.handlers, before)
+        app.add_handler.assert_not_called()
+
+    def test_bounded_plain_view_and_feed_warnings(self):
+        text, rows = render_view(view(30), "en", button, list)
+        self.assertIn("Showing 1–5 of 30", text)
+        self.assertIn("All configured feed requests failed", text)
+        self.assertIn("latest automatic matching attempt failed", text)
+        self.assertIn("<b>Synthetic</b>", text)
+        self.assertEqual(len(rows), 17)
+        self.assertTrue(all(len(b["callback_data"].encode()) <= 64
+                            for row in rows for b in row if "callback_data" in b))
+        empty, keyboard = render_view(view(0), "en", button, list)
+        self.assertIn("No current recommendations", empty)
+        self.assertIn("check again later", empty.lower())
+        self.assertEqual(keyboard, [[{"text": "Rate the product", "callback_data": "raf:survey:open"}]])
+        bad = view(6)
+        bad["cards"][5]["callbacks"] = bad["cards"][0]["callbacks"]
+        with self.assertRaises(ValueError):
+            render_view(bad, "en", button, list)
+        unsafe = view()
+        unsafe["cards"][0]["source_url"] = "https://user:pass@example.org/job"
+        _, rows = render_view(unsafe, "en", button, list)
+        self.assertEqual(len(rows), 3)
+
+    def test_explanations_are_localized_bounded_and_plain_text(self):
+        cards = view(5)
+        for card in cards["cards"]:
+            card["title"] = card["company"] = "😀" * 200
+            card["explanation"] = {
+                "en": ["Matched roles: " + "😀" * 200,
+                       "Source-listed skills: 1/2 match your profile",
+                       "In your profile: <b>python</b>\x00\n" + "😀" * 200,
+                       "Not listed in your profile: " + "😀" * 200],
+                "ru": ["Совпадение ролей: продакт"],
+            }
+        message, rows = render_view(cards, "en", button, list)
+        self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+        self.assertEqual(message.count("Source-listed skills: 1/2"), 5)
+        self.assertIn("<b>python</b>", message)
+        self.assertNotIn("\x00", message)
+        self.assertIn("…", message)
+        self.assertEqual(len(rows), 16)
+        message, _ = render_view(cards, "ru", button, list)
+        self.assertIn("Совпадение ролей: продакт", message)
+        self.assertNotIn("Source-listed skills", message)
+        cards["cards"][0]["explanation"] = {"en": ["fabricated", None]}
+        message, _ = render_view(cards, "en", button, list)
+        self.assertIn("Match explanation unavailable.", message)
+        self.assertNotIn("fabricated", message)
+
+    def test_source_context_bounded_with_full_explanations(self):
+        cards = view(30)
+        for card in cards["cards"]:
+            card["title"] = card["company"] = "😀" * 200
+            card["source_context"] = {
+                "en": ["Source work mode: remote",
+                       "Source location label: " + "😀" * 200,
+                       "Remote locations listed by source: " + "😀" * 200,
+                       "Receipt only: 2023-11-14T22:13:20+00:00"],
+                "ru": ["Формат по данным источника: удалённо",
+                       "Актуальность по источнику неизвестна."],
+            }
+            card["explanation"] = {lang: ["😀" * 200] * 4 for lang in ("ru", "en")}
+        for page in range(1, 7):
+            message, rows = render_view(cards, "en", button, list, page=page)
+            self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+            self.assertEqual(message.count("Receipt only: 2023-11-14T22:13:20+00:00"), 5)
+            self.assertEqual(message.count("Source work mode: remote"), 5)
+            self.assertIn("…", message)
+            self.assertIn("not independently verified", message)
+            self.assertEqual(len(rows), 17)
+        message, _ = render_view(cards, "ru", button, list)
+        self.assertIn("Формат по данным источника: удалённо", message)
+        cards["cards"][0]["source_context"] = {"en": ["fabricated", None]}
+        message, _ = render_view(cards, "en", button, list)
+        self.assertIn("Source freshness unknown.", message)
+        self.assertNotIn("fabricated", message)
+
+    def test_every_page_and_invalid_page_rendering(self):
+        all_cards = view(30)
+        for i, card in enumerate(all_cards["cards"], 1):
+            card["title"] = f"Synthetic card {i:02d}"
+        for page in range(1, 7):
+            text, rows = render_view(all_cards, "en", button, list, page=page)
+            self.assertIn(f"Page {page}/6", text)
+            for i in range(1, 31):
+                self.assertEqual(f"Synthetic card {i:02d}" in text,
+                                 (page - 1) * 5 < i <= page * 5)
+            expected = ([f"raf:page:{page-1}"] if page > 1 else [])
+            expected += ([f"raf:page:{page+1}"] if page < 6 else [])
+            self.assertEqual([b["callback_data"] for b in rows[-1]], expected)
+            self.assertEqual(rows[-2], [{"text": "Rate the product", "callback_data": "raf:survey:open"}])
+        for invalid in (0, 7, True, "2"):
+            with self.assertRaises(ValueError):
+                render_view(all_cards, "en", button, list, page=invalid)
+        with self.assertRaises(ValueError):
+            render_view(view(0), "en", button, list, page=2)
+        with self.assertRaises(ValueError):
+            render_view(view(6), "en", button, list, page=3)
+        bad = view(6)
+        bad["cards"][0]["callbacks"] = {}
+        with self.assertRaises(ValueError):
+            render_view(bad, "en", button, list, page=2)
+
+    async def test_navigation_reloads_without_rating_and_rejects_invalid_pages(self):
+        bridge = Obj(open_private=AsyncMock(return_value={"status": "opened", "view": view(6)}),
+                     dispatch_callback=AsyncMock())
+        h = self.handlers(bridge)
+        u, m = update()
+        await h.open(u, Obj(args=["2"]))
+        self.assertIn("Showing 6–6 of 6", m.reply_text.call_args.args[0])
+        for args in (["0"], ["07"], ["2", "3"], ["-1"]):
+            u, m = update()
+            await h.open(u, Obj(args=args))
+            self.assertIn("Use /agent_matches", m.reply_text.call_args.args[0])
+        self.assertEqual(bridge.open_private.await_count, 1)
+        u, m = update(callback="raf:page:1")
+        async def fresh(**kwargs):
+            u.callback_query.answer.assert_awaited_once()
+            return {"status": "opened", "view": view(1)}
+        bridge.open_private.side_effect = fresh
+        await h.callback(u, None)
+        self.assertIn("Showing 1–1 of 1", m.reply_text.call_args.args[0])
+        bridge.open_private.side_effect = None
+        bridge.open_private.return_value = {"status": "opened", "view": view(1)}
+        u, m = update(callback="raf:page:2")
+        await h.callback(u, None)
+        self.assertIn("The shortlist changed", m.reply_text.call_args.args[0])
+        self.assertIn("Showing 1–1 of 1", m.reply_text.call_args.args[0])
+        self.assertIsNotNone(m.reply_text.call_args.kwargs["reply_markup"])
+        for data in ("raf:page:0", "raf:page:02", "raf:page:7", "raf:page:2:extra"):
+            u, m = update(callback=data)
+            await h.callback(u, None)
+            self.assertIn("Use /agent_matches", m.reply_text.call_args.args[0])
+        u, m = update(callback="raf:page:1", chat_type="group")
+        await h.callback(u, None)
+        m.reply_text.assert_not_awaited()
+        self.assertEqual(bridge.open_private.await_count, 3)
+        bridge.dispatch_callback.assert_not_awaited()
+
+    async def test_group_inaccessible_and_unrelated_routes_do_not_resolve(self):
+        bridge = Obj(open_private=AsyncMock(), dispatch_callback=AsyncMock())
+        h = self.handlers(bridge)
+        for kwargs in ({"chat_type": "group"}, {"chat_id": 2}, {"accessible": False}):
+            u, m = update(**kwargs)
+            await h.open(u, None)
+            m.reply_text.assert_not_awaited()
+            u, m = update(callback="raf:good:" + "a"*24, **kwargs)
+            await h.callback(u, None)
+            u.callback_query.answer.assert_awaited_once()
+            m.reply_text.assert_not_awaited()
+        u, m = update(callback="vf:good:legacy")
+        await h.callback(u, None)
+        u.callback_query.answer.assert_not_awaited()
+        u, m = update(callback="raf:good:" + "a"*24)
+        u.effective_user = Obj(id=2, is_bot=False)
+        await h.callback(u, None)
+        m.reply_text.assert_not_awaited()
+        bridge.open_private.assert_not_awaited()
+        bridge.dispatch_callback.assert_not_awaited()
+
+    async def test_acknowledgement_precedes_write_and_no_delivery_retry(self):
+        u, m = update(callback="raf:good:" + "a"*24)
+        async def dispatch(**kwargs):
+            u.callback_query.answer.assert_awaited_once()
+            return {"status": "saved"}
+        bridge = Obj(dispatch_callback=AsyncMock(side_effect=dispatch))
+        h = self.handlers(bridge)
+        m.reply_text.side_effect = OSError("synthetic lost Telegram response")
+        await h.callback(u, None)
+        bridge.dispatch_callback.assert_awaited_once()
+        m.reply_text.assert_awaited_once()
+        self.assertIsNone(m.reply_text.call_args.kwargs["parse_mode"])
+        u, m = update(callback="raf:good:" + "a"*24)
+        u.callback_query.answer.side_effect = OSError("synthetic acknowledgement failure")
+        await h.callback(u, None)
+        self.assertEqual(bridge.dispatch_callback.await_count, 1)
+        m.reply_text.assert_not_awaited()
+
+    async def test_real_http_private_route_rating_and_cross_actor_isolation(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        store.save_profile("a", {"roles": ["product manager"], "skills": ["python"]})
+        store.save_profile("b", {"roles": ["product manager"], "skills": ["sql"]})
+        store.ingest("demo", [{"id": "one", "title": "Product Manager", "company": "Synthetic",
+                              "skills": ["python", "sql"], "url": "https://example.org/job"}])
+        store.refresh()
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        grants = {1: BindingGrant(1, "a"*64, CandidateAPI(origin, "a"*32)),
+                  2: BindingGrant(2, "b"*64, CandidateAPI(origin, "b"*32))}
+        h = self.handlers(AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True))
+        u, m = update()
+        await h.open(u, None)
+        m.reply_text.assert_awaited_once()
+        message = m.reply_text.call_args.args[0]
+        self.assertIn("Source work mode: not specified", message)
+        self.assertIn("Receipt only:", message)
+        self.assertIn("Matched roles: product manager", message)
+        self.assertIn("Source-listed skills: 1/2 match your profile", message)
+        self.assertIn("In your profile: python", message)
+        self.assertIn("Not listed in your profile: sql", message)
+        kwargs = m.reply_text.call_args.kwargs
+        self.assertIsNone(kwargs["parse_mode"])
+        rows = kwargs["reply_markup"]
+        other, other_message = update(actor=2)
+        await h.open(other, None)
+        self.assertIn("In your profile: sql", other_message.reply_text.call_args.args[0])
+        self.assertNotIn("In your profile: python", other_message.reply_text.call_args.args[0])
+        self.assertEqual(rows[2][0]["url"], "https://example.org/job")
+        token = rows[1][0]["callback_data"]
+        u, m = update(actor=2, callback=token)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        u, m = update(callback=token)
+        await h.callback(u, None)
+        self.assertEqual(m.reply_text.call_args.args[0], "Rating saved.")
+        u, m = update(callback=token)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        with store.db() as db:
+            self.assertEqual([tuple(r) for r in db.execute("SELECT user,rating,reason FROM ratings")],
+                             [("a", 0, "wrong_role")])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
+        self.assertEqual(len(store.recommendations("b")), 1)
+
+    async def test_http_navigation_recovers_shrunk_page_and_invalidates_old_ratings(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["product manager"]})
+        jobs = [{"id": f"job{i}", "title": "Product Manager", "company": f"Synthetic {i}",
+                 "url": f"https://example.org/job{i}"} for i in range(6)]
+        store.ingest("demo", jobs)
+        store.refresh()
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        grants = {1: BindingGrant(1, "a"*64, CandidateAPI(origin, "a"*32)),
+                  2: BindingGrant(2, "b"*64, CandidateAPI(origin, "b"*32))}
+        h = self.handlers(AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True))
+        u, m = update()
+        await h.open(u, None)
+        self.assertIn("Showing 1–5 of 6", m.reply_text.call_args.args[0])
+        rows = m.reply_text.call_args.kwargs["reply_markup"]
+        old_rating = rows[0][0]["callback_data"]
+        next_page = rows[-1][0]["callback_data"]
+        self.assertEqual(next_page, "raf:page:2")
+        u, m = update(callback=next_page)
+        await h.callback(u, None)
+        self.assertIn("Showing 6–6 of 6", m.reply_text.call_args.args[0])
+        page_two_rating = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+        u, m = update(callback=old_rating)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        # The source withdraws five vacancies while the candidate is browsing.
+        store.ingest("demo", [dict(j, active=False) for j in jobs[1:]])
+        store.refresh()
+        u, m = update(callback=next_page)
+        await h.callback(u, None)
+        self.assertIn("The shortlist changed", m.reply_text.call_args.args[0])
+        self.assertIn("Showing 1–1 of 1", m.reply_text.call_args.args[0])
+        fresh_rating = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+        for actor, token in ((1, page_two_rating), (2, fresh_rating)):
+            u, m = update(actor=actor, callback=token)
+            await h.callback(u, None)
+            self.assertIn("stale", m.reply_text.call_args.args[0])
+        with store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+        u, m = update(callback=fresh_rating)
+        await h.callback(u, None)
+        self.assertEqual(m.reply_text.call_args.args[0], "Rating saved.")
+        with store.db() as db:
+            self.assertEqual([tuple(row) for row in db.execute("SELECT user,rating FROM ratings")],
+                             [("a", 1)])
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
+        self.assertEqual(len(store.recommendations("b")), 1)

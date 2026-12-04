@@ -229,6 +229,24 @@ def learn(rows, incumbent):
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS profiles(user TEXT PRIMARY KEY, payload TEXT NOT NULL, rev TEXT NOT NULL);
+-- Separate edit versions protect preferences without changing recommendation identity.
+CREATE TABLE IF NOT EXISTS profile_edit_versions(user TEXT PRIMARY KEY, token TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS profile_edit_version_insert AFTER INSERT ON profiles BEGIN
+  INSERT INTO profile_edit_versions VALUES(NEW.user,lower(hex(randomblob(32))))
+  ON CONFLICT(user) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS profile_edit_version_update AFTER UPDATE ON profiles
+  WHEN OLD.payload<>NEW.payload OR OLD.rev<>NEW.rev BEGIN
+  INSERT INTO profile_edit_versions VALUES(NEW.user,lower(hex(randomblob(32))))
+  ON CONFLICT(user) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS profile_edit_version_delete AFTER DELETE ON profiles BEGIN
+  DELETE FROM profile_edit_versions WHERE user=OLD.user;
+END;
+INSERT OR IGNORE INTO profile_edit_versions SELECT user,lower(hex(randomblob(32))) FROM profiles;
+-- A completed matching cycle is tied to the exact candidate profile edit version.
+-- No backfill: a legacy empty shortlist is not proof of a completed evaluation.
+CREATE TABLE IF NOT EXISTS matching_refresh_versions(user TEXT PRIMARY KEY, token TEXT NOT NULL);
 -- Legacy profiles intentionally have no generation until deleted and recreated.
 CREATE TABLE IF NOT EXISTS profile_generations(user TEXT PRIMARY KEY, token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
@@ -309,6 +327,10 @@ class OutcomeDateConflict(Exception):
 
 class CurrentRatingConflict(Exception):
     """The displayed recommendation is no longer eligible for current feedback."""
+
+
+class ProfileEditConflict(Exception):
+    """The displayed preferences no longer describe the candidate's current profile."""
 
 
 class Store:
@@ -394,16 +416,45 @@ class Store:
                 "ignored_stale": len(jobs) - accepted, "unchanged": unchanged,
                 "new_or_changed": accepted - unchanged}
 
-    def save_profile(self, user, raw):
+    @staticmethod
+    def _profile_snapshot(db, user):
+        row = db.execute(
+            "SELECT p.payload,v.token FROM profiles p JOIN profile_edit_versions v "
+            "ON v.user=p.user WHERE p.user=?", (user,)).fetchone()
+        if row is None:
+            raise LookupError("Profile not found")
+        return {"profile": json.loads(row["payload"]), "profile_version": row["token"]}
+
+    def get_profile(self, user):
+        with self.db(readonly=True) as db:
+            return self._profile_snapshot(db, user)
+
+    def edit_profile(self, user, data):
+        if (not isinstance(data, dict) or set(data) != {"profile", "expected_profile_version"}
+                or not isinstance(data["profile"], dict)
+                or set(data["profile"]) != {"roles", "skills", "locations", "mode", "paused"}
+                or not isinstance(data["expected_profile_version"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", data["expected_profile_version"])):
+            raise ValueError("Expected complete profile and displayed version")
+        return self.save_profile(user, data["profile"], expected_version=data["expected_profile_version"])
+
+    def save_profile(self, user, raw, *, expected_version=None):
         p = profile(raw)
         rev = revision(p)
         payload = dump(p)
         with self.db() as db:
             current = db.execute("SELECT payload,rev FROM profiles WHERE user=?", (user,)).fetchone()
+            if expected_version is not None:
+                try:
+                    existing = self._profile_snapshot(db, user)
+                except LookupError:
+                    raise ProfileEditConflict() from None
+                if existing["profile_version"] != expected_version:
+                    raise ProfileEditConflict()
             # A retry of an equivalent normalized profile must not empty the shortlist.
             # Check inside the same transaction as refresh and profile changes.
             if current and current["payload"] == payload and current["rev"] == rev:
-                return p
+                return self._profile_snapshot(db, user) if expected_version is not None else p
             if current is None:
                 db.execute("INSERT INTO profile_generations VALUES(?,?)",
                            (user, secrets.token_hex(32)))
@@ -414,7 +465,7 @@ class Store:
             if p["paused"]:
                 db.execute("DELETE FROM satisfaction_interactions WHERE user=?", (user,))
                 db.execute("DELETE FROM satisfaction_receipts WHERE user=?", (user,))
-        return p
+            return self._profile_snapshot(db, user) if expected_version is not None else p
 
     def delete_profile(self, user):
         with self.db() as db:
@@ -423,7 +474,7 @@ class Store:
             for table in ("shortlist", "ratings", "rating_versions", "outcomes", "recommendations", "models",
                           "model_history", "satisfaction", "satisfaction_reasons", "satisfaction_preferences",
                           "satisfaction_prompts", "satisfaction_prompt_requests", "satisfaction_interactions",
-                          "satisfaction_receipts", "profile_generations", "profiles"):
+                          "satisfaction_receipts", "matching_refresh_versions", "profile_generations", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
     def feedback(self, user, data, *, conditional_date=False, current_rating=False):
@@ -594,9 +645,45 @@ class Store:
             "WHERE f.user=? AND f.rating=0", (user,))
         return {r["job"]: json.loads(r["snapshot"])["job"] for r in rows}
 
-    def refresh(self):
+    @staticmethod
+    def _automatic_attempt(db):
+        row = db.execute("SELECT value FROM state WHERE key='automatic_matching_attempt'").fetchone()
+        return json.loads(row[0]) if row else None
+
+    @staticmethod
+    def _write_automatic_attempt(db, attempt):
+        db.execute("INSERT INTO state VALUES('automatic_matching_attempt',?) "
+                   "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (dump(attempt),))
+
+    def begin_automatic_attempt(self):
+        token = secrets.token_hex(32)
+        with self.db() as db:
+            self._write_automatic_attempt(db, {"token": token, "started": time.time(), "state": "running"})
+        return token
+
+    def fail_automatic_attempt(self, token):
+        with self.db() as db:
+            attempt = self._automatic_attempt(db)
+            if attempt and attempt["token"] == token and attempt["state"] == "running":
+                self._write_automatic_attempt(db, dict(attempt, state="failed"))
+
+    def refresh(self, *, feed_results=None, attempt_token=None):
+        # A manual refresh has no evidence of a configured feed request.
+        if feed_results is None:
+            feed_status = "unknown"
+        elif not feed_results:
+            feed_status = "no_configured_feeds"
+        else:
+            failures = sum("error" in result for result in feed_results.values())
+            feed_status = ("all_failed" if failures == len(feed_results) else
+                           "partial_failure" if failures else "all_requests_succeeded")
         now = time.time()
         with self.db() as db:
+            attempt = None
+            if attempt_token is not None:
+                attempt = self._automatic_attempt(db)
+                if not attempt or attempt["token"] != attempt_token or attempt["state"] != "running":
+                    raise RuntimeError("Automatic matching attempt superseded")
             jobs = [json.loads(r["payload"]) for r in db.execute(
                 "SELECT j.payload FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
                 "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))]
@@ -663,6 +750,11 @@ class Store:
                     db.execute("INSERT INTO outcome_attribution VALUES(?,?,?,?) "
                                "ON CONFLICT(id) DO UPDATE SET selected=excluded.selected",
                                (rid, user, jid, now))
+                # Record completion even when ranking produced zero results. This
+                # commits atomically with the shortlist, never on an aborted cycle.
+                db.execute("INSERT INTO matching_refresh_versions SELECT user,token "
+                           "FROM profile_edit_versions WHERE user=? "
+                           "ON CONFLICT(user) DO UPDATE SET token=excluded.token", (user,))
             # Before expiring full snapshots, preserve only the minimal outcome key.
             # For pre-upgrade rows the creation time is the conservative fallback:
             # do not invent a later selection or a candidate impression.
@@ -678,48 +770,106 @@ class Store:
             db.execute("DELETE FROM outcome_attribution WHERE selected<?", (attribution_cutoff,))
             db.execute("INSERT INTO state VALUES('last_cycle',?) ON CONFLICT(key) DO UPDATE "
                        "SET value=excluded.value", (str(now),))
+            # Bind source-request evidence to the committed ranking, not the
+            # separately reported admin feed attempt (which can precede a failure).
+            db.execute("INSERT INTO state VALUES('matching_cycle_evidence',?) "
+                       "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                       (dump({"cycle": now, "feed_status": feed_status}),))
+            if attempt is not None:
+                self._write_automatic_attempt(db, dict(attempt, state="completed"))
 
     def recommendations(self, user):
         with self.db(readonly=True) as db:
-            rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
-                              "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
-                              "JOIN recommendations r ON r.id=s.rec "
-                              "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
-                              "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
-                              "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
-                              "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
-                              (user, user, time.time()-FRESH_SECONDS))
-            dismissed = self.dismissed_jobs(db, user)
-            results = []
-            for r in rows:
-                snapshot = json.loads(r["snapshot"])
-                # A source edit can invalidate eligibility, scoring and the draft.
-                # Do not serve the old snapshot or mutate its historical feedback evidence.
-                if (snapshot["job"] != json.loads(r["current_job"]) or
-                        dismissed.get(r["job"]) == snapshot["job"]):
-                    continue
-                # Explain the evidence actually used for this stored recommendation.
-                # Do not recompute it against a newer profile or model.
-                matched_roles = [f[5:] for f in json.loads(r["features"]) if f.startswith("role:")]
-                listed = len(snapshot["job"]["skills"])
-                matched = len(snapshot["matched_skills"])
-                baseline = round(r["base"], 4)
-                final = round(r["score"], 4)
-                explanation = {"matched_role_phrases": matched_roles,
-                               "matched_skill_count": matched, "listed_skill_count": listed,
-                               "listed_skill_coverage": round(matched / listed, 4) if listed else None,
-                               "baseline_score": baseline,
-                               "personalization_adjustment": round(final - baseline, 4),
-                               "score_kind": "heuristic_relevance_not_probability"}
-                observed = r["source_observed_at"]
-                freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
-                             "timestamp": observed if observed is not None else r["received_at"],
-                             "independently_verified": False}
-                results.append({"recommendation_id": r["id"], "score": final,
-                                "model_version": r["version"], **snapshot,
-                                "rating_version": r["rating_version"],
-                                "match_explanation": explanation, "source_freshness": freshness})
-            return results
+            return self._recommendations(db, user)
+
+    def recommendation_view(self, user, interval=300):
+        """Candidate-scoped shortlist and readiness from one read transaction."""
+        with self.db(readonly=True) as db:
+            row = db.execute(
+                "SELECT p.payload,v.token AS current_version,m.token AS completed_version "
+                "FROM profiles p LEFT JOIN profile_edit_versions v ON v.user=p.user "
+                "LEFT JOIN matching_refresh_versions m ON m.user=p.user WHERE p.user=?",
+                (user,)).fetchone()
+            items = self._recommendations(db, user)
+            if row is None:
+                state = "profile_required"
+            elif json.loads(row["payload"])["paused"]:
+                state = "paused"
+            elif items:
+                state = "ready"
+            elif (row["current_version"] is None or
+                  row["current_version"] != row["completed_version"]):
+                state = "awaiting_refresh"
+            else:
+                state = "no_current_matches"
+            cycle = None
+            if (state in ("ready", "no_current_matches") and row["current_version"] is not None
+                    and row["current_version"] == row["completed_version"]):
+                evidence = {r["key"]: r["value"] for r in db.execute(
+                    "SELECT key,value FROM state WHERE key IN ('last_cycle','matching_cycle_evidence')")}
+                if "last_cycle" in evidence and "matching_cycle_evidence" in evidence:
+                    recorded = json.loads(evidence["matching_cycle_evidence"])
+                    stamp = float(evidence["last_cycle"])
+                    age = time.time() - stamp
+                    # Do not attribute evidence from a legacy writer or a future clock.
+                    if recorded["cycle"] == stamp and 0 < stamp <= 253402300799 and age >= 0:
+                        cycle = {"evaluated_at": int(stamp),
+                                 "freshness": "recent" if age < 3 * interval + 120 else "stale",
+                                 "feed_status": recorded["feed_status"]}
+            attempt_view = None
+            if state not in ("paused", "profile_required"):
+                attempt = self._automatic_attempt(db)
+                if attempt:
+                    stamp = attempt["started"]
+                    age = time.time() - stamp
+                    if 0 < stamp <= 253402300799 and age >= 0:
+                        phase = attempt["state"]
+                        if phase == "running" and age >= 3 * interval + 120:
+                            phase = "completion_unconfirmed"
+                        attempt_view = {"started_at": int(stamp), "state": phase}
+            return {"recommendations": items, "matching_state": state, "matching_cycle": cycle,
+                    "automatic_matching_attempt": attempt_view}
+
+    def _recommendations(self, db, user):
+        rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
+                          "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
+                          "JOIN recommendations r ON r.id=s.rec "
+                          "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
+                          "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
+                          "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
+                          "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
+                          (user, user, time.time()-FRESH_SECONDS))
+        dismissed = self.dismissed_jobs(db, user)
+        results = []
+        for r in rows:
+            snapshot = json.loads(r["snapshot"])
+            # A source edit can invalidate eligibility, scoring and the draft.
+            # Do not serve the old snapshot or mutate its historical feedback evidence.
+            if (snapshot["job"] != json.loads(r["current_job"]) or
+                    dismissed.get(r["job"]) == snapshot["job"]):
+                continue
+            # Explain the evidence actually used for this stored recommendation.
+            # Do not recompute it against a newer profile or model.
+            matched_roles = [f[5:] for f in json.loads(r["features"]) if f.startswith("role:")]
+            listed = len(snapshot["job"]["skills"])
+            matched = len(snapshot["matched_skills"])
+            baseline = round(r["base"], 4)
+            final = round(r["score"], 4)
+            explanation = {"matched_role_phrases": matched_roles,
+                           "matched_skill_count": matched, "listed_skill_count": listed,
+                           "listed_skill_coverage": round(matched / listed, 4) if listed else None,
+                           "baseline_score": baseline,
+                           "personalization_adjustment": round(final - baseline, 4),
+                           "score_kind": "heuristic_relevance_not_probability"}
+            observed = r["source_observed_at"]
+            freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
+                         "timestamp": observed if observed is not None else r["received_at"],
+                         "independently_verified": False}
+            results.append({"recommendation_id": r["id"], "score": final,
+                            "model_version": r["version"], **snapshot,
+                            "rating_version": r["rating_version"],
+                            "match_explanation": explanation, "source_freshness": freshness})
+        return results
 
     def recommendation_history(self, user, limit=50, after=None):
         """Bounded, candidate-scoped job history; not an active shortlist."""
@@ -1052,6 +1202,39 @@ class Store:
         return {"release": self.release, "target_positive_share": SATISFACTION_TARGET,
                 "min_respondents": SATISFACTION_MIN_RESPONDENTS, "areas": areas}
 
+    def satisfaction_comparison(self, data):
+        """Private paired repeat-rating evidence; never a causal release estimate."""
+        if not isinstance(data, dict) or set(data) != {"baseline_release"}:
+            raise ValueError("Expected baseline release")
+        baseline = identifier(data["baseline_release"])
+        if baseline == self.release:
+            raise ValueError("Baseline must differ from current release")
+        with self.db(readonly=True) as db:
+            rows = db.execute(
+                "SELECT c.area,COUNT(*) n,AVG(c.rating-b.rating) mean_change,"
+                "SUM(c.rating>=4) current_positive,SUM(b.rating>=4) baseline_positive "
+                "FROM satisfaction c JOIN satisfaction b ON c.user=b.user AND c.area=b.area "
+                "WHERE c.release=? AND b.release=? AND c.created>b.created GROUP BY c.area",
+                (self.release, baseline)).fetchall()
+        grouped = {row["area"]: row for row in rows}
+        areas = {}
+        for area in SATISFACTION_AREAS:
+            row = grouped.get(area)
+            if not row or row["n"] < SATISFACTION_MIN_RESPONDENTS:
+                areas[area] = {"state": "insufficient_evidence"}
+                continue
+            n = row["n"]
+            areas[area] = {
+                "state": "descriptive_only", "paired_respondents": n,
+                "mean_rating_change": round(row["mean_change"], 4),
+                "positive_share_change": round((row["current_positive"] -
+                                                row["baseline_positive"]) / n, 4),
+            }
+        return {"release": self.release, "baseline_release": baseline,
+                "basis": "same_candidate_area_later_reported_rating",
+                "causal_effect_established": False,
+                "min_respondents": SATISFACTION_MIN_RESPONDENTS, "areas": areas}
+
     def improvement_candidates(self):
         """Private, read-only triage; never create an issue or disclose individual answers."""
         report = self.satisfaction_report()
@@ -1189,22 +1372,34 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def poll(store, feeds):
-    results = {}
-    for source, url in feeds.items():
+    # Commit the start before network or ranking work. A crash leaves an
+    # unconfirmed attempt; success is committed with the shortlist.
+    token = store.begin_automatic_attempt()
+    try:
+        results = {}
+        for source, url in feeds.items():
+            try:
+                with build_opener(NoRedirect()).open(Request(url, headers={"Accept": "application/json"}),
+                                                      timeout=10) as response:
+                    raw = response.read(MAX_BODY + 1)
+                if len(raw) > MAX_BODY:
+                    raise ValueError("Feed too large")
+                results[source] = store.ingest_report(source, json.loads(raw))
+            except Exception as exc:
+                # Never log feed contents, URLs, or user data.
+                results[source] = {"error": type(exc).__name__}
+        with store.db() as db:
+            db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
+                       "SET value=excluded.value", (dump(results),))
+        store.refresh(feed_results=results, attempt_token=token)
+    except Exception:
         try:
-            with build_opener(NoRedirect()).open(Request(url, headers={"Accept": "application/json"}),
-                                                  timeout=10) as response:
-                raw = response.read(MAX_BODY + 1)
-            if len(raw) > MAX_BODY:
-                raise ValueError("Feed too large")
-            results[source] = store.ingest_report(source, json.loads(raw))
-        except Exception as exc:
-            # Never log feed contents, URLs, or user data.
-            results[source] = {"error": type(exc).__name__}
-    with store.db() as db:
-        db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
-                   "SET value=excluded.value", (dump(results),))
-    store.refresh()
+            store.fail_automatic_attempt(token)
+        except Exception:
+            # A DB outage may prevent recording failure; keep the original error
+            # and let the durable start age into unconfirmed completion.
+            pass
+        raise
 
 
 def configuration():
@@ -1266,6 +1461,8 @@ def handler(store, admin, users, interval):
                         return self.reply(200, store.health())
                     if (self.command, self.path) == ("GET", "/admin/satisfaction"):
                         return self.reply(200, store.satisfaction_report())
+                    if (self.command, self.path) == ("POST", "/admin/satisfaction-comparison"):
+                        return self.reply(200, store.satisfaction_comparison(self.body()))
                     if (self.command, self.path) == ("GET", "/admin/improvement-candidates"):
                         return self.reply(200, store.improvement_candidates())
                     return self.reply(404, {"error": "Not found"})
@@ -1273,13 +1470,17 @@ def handler(store, admin, users, interval):
                 if user is None:
                     return self.reply(401, {"error": "Unauthorized"})
                 route = (self.command, self.path)
+                if route == ("GET", "/profile"):
+                    return self.reply(200, store.get_profile(user))
+                if route == ("PUT", "/profile/preferences"):
+                    return self.reply(200, store.edit_profile(user, self.body()))
                 if route == ("PUT", "/profile"):
                     return self.reply(200, store.save_profile(user, self.body()))
                 if route == ("DELETE", "/profile"):
                     store.delete_profile(user)
                     return self.reply(200, {"deleted": True})
                 if route == ("GET", "/recommendations"):
-                    return self.reply(200, {"recommendations": store.recommendations(user)})
+                    return self.reply(200, store.recommendation_view(user, interval))
                 if self.command == "GET" and (self.path == "/recommendations/history" or
                                                self.path.startswith("/recommendations/history?")):
                     query = parse_qs(urlsplit(self.path).query, keep_blank_values=True,
@@ -1319,6 +1520,8 @@ def handler(store, admin, users, interval):
                 if route == ("GET", "/status"):
                     return self.reply(200, store.status(user))
                 return self.reply(404, {"error": "Not found"})
+            except ProfileEditConflict:
+                self.reply(409, {"error": "Profile changed; reload preferences"})
             except CurrentRatingConflict:
                 self.reply(409, {"error": "Recommendation changed; reopen shortlist"})
             except OutcomeDateConflict:

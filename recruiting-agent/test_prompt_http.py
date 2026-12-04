@@ -54,6 +54,274 @@ class PromptHTTPTests(unittest.TestCase):
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
 
+
+    def test_private_release_comparison_pairs_only_later_same_area_ratings(self):
+        # Synthetic cohorts: 10 matched, two unmatched and one reversed-time pair.
+        for i in range(13):
+            self.store.save_profile(f"fixture{i}", self.profile)
+        with patch("agent.time.time", return_value=1000):
+            for i in range(11):
+                self.store.satisfaction(f"fixture{i}", {"release": "release-1",
+                                                        "area": "overall", "rating": 2})
+            self.store.satisfaction("fixture0", {"release": "release-1",
+                                                  "area": "matching", "rating": 1})
+        self.store.release = "release-2"
+        with patch("agent.time.time", return_value=2000):
+            for i in range(10):
+                self.store.satisfaction(f"fixture{i}", {"release": "release-2",
+                                                        "area": "overall", "rating": 4 if i < 6 else 1})
+            self.store.satisfaction("fixture11", {"release": "release-2",
+                                                   "area": "overall", "rating": 5})
+            self.store.satisfaction("fixture0", {"release": "release-2",
+                                                  "area": "matching", "rating": 5})
+        with patch("agent.time.time", return_value=500):
+            self.store.satisfaction("fixture10", {"release": "release-2",
+                                                   "area": "overall", "rating": 5})
+        path = "/admin/satisfaction-comparison"
+        body = {"baseline_release": "release-1"}
+        status, report = self.request("POST", path, body, "admin")
+        self.assertEqual(status, 200)
+        self.assertFalse(report["causal_effect_established"])
+        self.assertEqual(report["areas"]["overall"], {
+            "state": "descriptive_only", "paired_respondents": 10,
+            "mean_rating_change": 0.8, "positive_share_change": 0.6})
+        self.assertEqual(report["areas"]["matching"], {"state": "insufficient_evidence"})
+        self.assertNotIn("fixture", json.dumps(report))
+        self.assertEqual(self.request("POST", path, body, "a")[0], 404)
+        self.assertEqual(self.request("POST", path, body, "unknown")[0], 401)
+        for invalid in ({"baseline_release": "release-2"}, {"baseline_release": []},
+                        {"baseline_release": "release-1", "user": "fixture0"}, {}):
+            self.assertEqual(self.request("POST", path, invalid, "admin")[0], 400)
+        self.assertEqual(self.request("POST", path, body, "admin"), (200, report))
+        self.store.delete_profile("fixture0")
+        status, report = self.request("POST", path, body, "admin")
+        self.assertEqual(status, 200)
+        self.assertEqual(report["areas"]["overall"], {"state": "insufficient_evidence"})
+
+    def test_matching_readiness_lifecycle_and_isolation(self):
+        def view(user="a"):
+            status, payload = self.request("GET", "/recommendations", user=user)
+            self.assertEqual(status, 200)
+            return payload["matching_state"], len(payload["recommendations"])
+
+        self.assertEqual(view(), ("awaiting_refresh", 0))
+        self.store.save_profile("b", {"roles": ["unrelated role"]})
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager", "company": "Synthetic",
+                                    "url": "https://example.org/job"}])
+        self.store.refresh()
+        self.assertEqual(view(), ("ready", 1))
+        self.assertEqual(view("b"), ("no_current_matches", 0))
+        first = self.store.get_profile("a")
+        self.store.edit_profile("a", {"profile": dict(first["profile"], paused=True),
+                                     "expected_profile_version": first["profile_version"]})
+        self.assertEqual(view(), ("paused", 0))
+        self.store.refresh()
+        self.assertEqual(view(), ("paused", 0))
+        self.store.save_profile("a", first["profile"])
+        self.assertEqual(view(), ("awaiting_refresh", 0))
+        self.assertEqual(view("b"), ("no_current_matches", 0))
+        self.store.refresh()
+        self.assertEqual(view(), ("ready", 1))
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager", "company": "Synthetic",
+                                    "url": "https://example.org/job", "active": False}])
+        self.assertEqual(view(), ("no_current_matches", 0))
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_view("a")["matching_state"], "no_current_matches")
+        reopened.delete_profile("a")
+        self.assertEqual(view(), ("profile_required", 0))
+        with reopened.db(readonly=True) as db:
+            self.assertIsNone(db.execute("SELECT token FROM matching_refresh_versions WHERE user='a'").fetchone())
+        reopened.save_profile("a", first["profile"])
+        self.assertEqual(view(), ("awaiting_refresh", 0))
+        self.assertEqual(view("b"), ("no_current_matches", 0))
+
+    def test_matching_cycle_evidence_tracks_feed_results_and_current_profile(self):
+        start = 1800000000
+        feeds = {"synthetic-source-a": "https://example.org/a",
+                 "synthetic-source-b": "https://example.org/b"}
+        def view(user="a"):
+            status, payload = self.request("GET", "/recommendations", user=user)
+            self.assertEqual(status, 200)
+            self.assertNotIn("synthetic-source", json.dumps(payload))
+            return payload["matching_cycle"]
+        self.assertIsNone(view())
+        with patch("agent.time.time", return_value=start):
+            self.store.refresh()
+            self.assertEqual(view(), {"evaluated_at": start, "freshness": "recent", "feed_status": "unknown"})
+            with patch("agent.build_opener") as opener:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.read.side_effect = [b"[]", OSError("synthetic-secret")]
+                poll(self.store, feeds)
+            partial = {"evaluated_at": start, "freshness": "recent", "feed_status": "partial_failure"}
+            self.assertEqual(view(), partial)
+            self.assertEqual(view("b"), partial)
+            self.assertNotIn("synthetic-secret", json.dumps(self.request("GET", "/recommendations")[1]))
+            self.assertEqual(Store(self.store.path, "release-1").recommendation_view("a")["matching_cycle"], partial)
+        with patch("agent.time.time", return_value=start + 1020):
+            self.assertEqual(view()["freshness"], "stale")
+            self.store.save_profile("a", {"roles": ["different role"]})
+            self.assertIsNone(view())
+            self.assertEqual(view("b")["freshness"], "stale")
+            with patch("agent.build_opener") as opener:
+                opener.return_value.open.side_effect = OSError("synthetic failure")
+                poll(self.store, feeds)
+            self.assertEqual(view()["feed_status"], "all_failed")
+            with patch("agent.build_opener") as opener:
+                opener.return_value.open.return_value.__enter__.return_value.read.return_value = b"[]"
+                poll(self.store, feeds)
+            self.assertEqual(view()["feed_status"], "all_requests_succeeded")
+            poll(self.store, {})
+            self.assertEqual(view()["feed_status"], "no_configured_feeds")
+            self.store.save_profile("a", {"roles": ["different role"], "paused": True})
+            self.assertIsNone(view())
+        with patch("agent.time.time", return_value=start):
+            self.assertIsNone(view("b"))
+
+    def test_failed_matching_cycle_does_not_replace_committed_feed_evidence(self):
+        import sqlite3
+        start = 1800000000
+        with patch("agent.time.time", return_value=start):
+            self.store.refresh()
+        with self.store.db() as db:
+            db.execute("CREATE TRIGGER abort_matching BEFORE INSERT ON matching_refresh_versions "
+                       "WHEN NEW.user='b' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")
+        with patch("agent.time.time", return_value=start + 10), patch("agent.build_opener") as opener:
+            opener.return_value.open.side_effect = OSError("synthetic failure")
+            with self.assertRaises(sqlite3.IntegrityError):
+                poll(self.store, {"demo": "https://example.org/feed"})
+            self.assertEqual(self.store.health()["feeds"], {"demo": {"error": "OSError"}})
+            for user in ("a", "b"):
+                attempt = Store(self.store.path, "release-1").recommendation_view(user)["automatic_matching_attempt"]
+                self.assertEqual(attempt, {"started_at": start + 10, "state": "failed"})
+                self.assertEqual(self.store.recommendation_view(user)["matching_cycle"],
+                                 {"evaluated_at": start, "freshness": "recent", "feed_status": "unknown"})
+            with self.store.db() as db:
+                db.execute("DROP TRIGGER abort_matching")
+                db.execute("DELETE FROM state WHERE key='matching_cycle_evidence'")
+            self.assertIsNone(self.store.recommendation_view("a")["matching_cycle"])
+
+    def test_automatic_attempt_survives_restart_and_recovers(self):
+        start = 1800000000
+        def view(user="a"):
+            status, result = self.request("GET", "/recommendations", user=user)
+            self.assertEqual(status, 200)
+            return result
+        self.assertIsNone(view()["automatic_matching_attempt"])
+        with patch("agent.time.time", return_value=start):
+            poll(self.store, {})
+            completed = view()["matching_cycle"]
+            self.assertEqual(view()["automatic_matching_attempt"],
+                             {"started_at": start, "state": "completed"})
+        with patch("agent.time.time", return_value=start + 1):
+            token = self.store.begin_automatic_attempt()
+            # Simulate a process that ended after the durable start, before commit.
+            reopened = Store(self.store.path, "release-1")
+            self.assertEqual(reopened.recommendation_view("a")["automatic_matching_attempt"],
+                             {"started_at": start + 1, "state": "running"})
+            self.assertEqual(view()["matching_cycle"], completed)
+            self.assertNotIn(token, json.dumps(view()))
+            self.store.save_profile("b", {"roles": ["product manager"], "paused": True})
+            self.assertIsNone(view("b")["automatic_matching_attempt"])
+        with patch("agent.time.time", return_value=start + 1021):
+            self.assertEqual(view()["automatic_matching_attempt"],
+                             {"started_at": start + 1, "state": "completion_unconfirmed"})
+            newer = reopened.begin_automatic_attempt()
+            # A superseded worker cannot mark the latest attempt failed or completed.
+            self.store.fail_automatic_attempt(token)
+            with self.assertRaises(RuntimeError):
+                self.store.refresh(attempt_token=token)
+            self.assertEqual(view()["automatic_matching_attempt"]["state"], "running")
+            reopened.refresh(attempt_token=newer, feed_results={})
+            self.assertEqual(view()["automatic_matching_attempt"]["state"], "completed")
+            self.assertEqual(view()["matching_cycle"]["evaluated_at"], start + 1021)
+            self.store.fail_automatic_attempt(newer)
+            self.assertEqual(view()["automatic_matching_attempt"]["state"], "completed")
+        with patch("agent.time.time", return_value=start):
+            self.assertIsNone(view()["automatic_matching_attempt"])
+
+    def test_matching_readiness_legacy_and_failed_refresh(self):
+        self.store.refresh()
+        with self.store.db() as db:
+            db.execute("DROP TABLE matching_refresh_versions")
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_view("a")["matching_state"], "awaiting_refresh")
+        with reopened.db() as db:
+            db.execute("CREATE TRIGGER fail_refresh BEFORE INSERT ON matching_refresh_versions "
+                       "WHEN NEW.user='b' BEGIN SELECT RAISE(ABORT,'synthetic failure'); END")
+        import sqlite3
+        with self.assertRaises(sqlite3.IntegrityError):
+            reopened.refresh()
+        for user in ("a", "b"):
+            self.assertEqual(reopened.recommendation_view(user)["matching_state"], "awaiting_refresh")
+        with reopened.db() as db:
+            db.execute("DROP TRIGGER fail_refresh")
+        reopened.refresh()
+        self.assertEqual(reopened.recommendation_view("a")["matching_state"], "no_current_matches")
+
+    def test_profile_edit_is_scoped_versioned_and_changes_matching(self):
+        self.store.ingest("demo", [
+            {"id": "remote", "title": "Product Manager", "company": "Synthetic",
+             "url": "https://example.org/remote", "mode": "remote"},
+            {"id": "office", "title": "Product Manager", "company": "Synthetic",
+             "url": "https://example.org/office", "mode": "onsite"}])
+        self.store.refresh()
+        status, first = self.request("GET", "/profile")
+        self.assertEqual(status, 200)
+        self.assertEqual(len(self.request("GET", "/recommendations")[1]["recommendations"]), 2)
+        self.assertEqual(self.request("GET", "/profile", user="admin")[0], 404)
+        self.assertEqual(self.request("GET", "/profile", user="missing")[0], 401)
+        self.assertEqual(self.request("GET", "/profile", user="b")[1]["profile"], first["profile"])
+        self.assertNotEqual(self.request("GET", "/profile", user="b")[1]["profile_version"],
+                            first["profile_version"])
+        data = {"profile": dict(first["profile"], mode="remote"),
+                "expected_profile_version": first["profile_version"]}
+        self.assertEqual(self.request("PUT", "/profile/preferences", data, user="b")[0], 409)
+        self.assertEqual(self.request("PUT", "/profile/preferences",
+                                      dict(data, profile={"roles": ["product manager"]}))[0], 400)
+        status, saved = self.request("PUT", "/profile/preferences", data)
+        self.assertEqual(status, 200)
+        self.assertNotEqual(saved["profile_version"], first["profile_version"])
+        self.assertEqual(self.request("GET", "/recommendations")[1]["recommendations"], [])
+        self.store.refresh()
+        current = self.request("GET", "/recommendations")[1]["recommendations"]
+        self.assertEqual([r["job"]["mode"] for r in current], ["remote"])
+        self.assertEqual(len(self.request("GET", "/recommendations", user="b")[1]["recommendations"]), 2)
+        self.assertEqual(self.request("PUT", "/profile/preferences", data)[0], 409)
+        noop = {"profile": saved["profile"], "expected_profile_version": saved["profile_version"]}
+        self.assertEqual(self.request("PUT", "/profile/preferences", noop), (200, saved))
+        self.assertEqual(self.request("GET", "/recommendations")[1]["recommendations"], current)
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.get_profile("a"), saved)
+        # Legacy writes rotate the edit version on actual changes, including ABA.
+        reopened.save_profile("a", first["profile"])
+        reopened.save_profile("a", saved["profile"])
+        self.assertEqual(self.request("PUT", "/profile/preferences", noop)[0], 409)
+        newest = reopened.get_profile("a")
+        reopened.delete_profile("a")
+        self.assertEqual(self.request("GET", "/profile")[0], 404)
+        reopened.save_profile("a", newest["profile"])
+        self.assertEqual(self.request("PUT", "/profile/preferences",
+                                      {"profile": newest["profile"],
+                                       "expected_profile_version": newest["profile_version"]})[0], 409)
+
+    def test_profile_edit_migration_and_concurrent_writers(self):
+        with self.store.db() as db:
+            for trigger in ("profile_edit_version_insert", "profile_edit_version_update",
+                            "profile_edit_version_delete"):
+                db.execute("DROP TRIGGER " + trigger)
+            db.execute("DROP TABLE profile_edit_versions")
+        migrated = Store(self.store.path, "release-1")
+        original = migrated.get_profile("a")
+        self.assertEqual(original["profile"]["roles"], ["product manager"])
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.request, "PUT", "/profile/preferences",
+                       {"profile": dict(original["profile"], mode=mode),
+                        "expected_profile_version": original["profile_version"]})
+                       for mode in ("remote", "onsite")]
+            self.assertEqual(sorted(f.result()[0] for f in futures), [200, 409])
+        self.assertIn(migrated.get_profile("a")["profile"]["mode"], ("remote", "onsite"))
+        self.assertEqual(migrated.get_profile("b")["profile"]["mode"], "any")
+
     def test_negative_rating_retraction_is_versioned_and_isolated(self):
         job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
                "url": "https://example.org/job"}

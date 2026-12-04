@@ -200,12 +200,77 @@ def rate_one(api, items, lang, ask, show):
     show("Оценка сохранена." if ru else "Rating saved.")
 
 
+def cycle_labels(cycle, state, lang):
+    """Report evaluation and feed-request evidence, not market coverage."""
+    ru = lang == "ru"
+    if cycle is None:
+        if state in ("ready", "no_current_matches"):
+            return ["Время последнего подбора неизвестно." if ru else
+                    "Last matching cycle time unknown."]
+        return []
+    if (not isinstance(cycle, dict) or set(cycle) != {"evaluated_at", "freshness", "feed_status"}
+            or state not in ("ready", "no_current_matches")
+            or type(cycle["evaluated_at"]) is not int
+            or not 0 < cycle["evaluated_at"] <= 253402300799
+            or cycle["freshness"] not in ("recent", "stale")
+            or cycle["feed_status"] not in ("unknown", "no_configured_feeds",
+                "all_failed", "partial_failure", "all_requests_succeeded")):
+        raise ValueError("Invalid matching cycle evidence")
+    stamp = datetime.fromtimestamp(cycle["evaluated_at"], timezone.utc).isoformat()
+    labels = [("Последний завершённый подбор: " if ru else "Last completed matching cycle: ") + stamp]
+    if cycle["freshness"] == "stale":
+        labels.append("Подбор давно не обновлялся; проверьте позже." if ru else
+                      "Matching cycle is stale; check again later.")
+    messages = {
+        "unknown": ("Состояние источников неизвестно.", "Feed request status unknown."),
+        "no_configured_feeds": ("В этом цикле нет настроенных автоматических источников.",
+                                "No configured automatic feeds in this cycle."),
+        "all_failed": ("Все запросы к настроенным источникам завершились ошибкой; подбор может быть неполным.",
+                       "All configured feed requests failed; matching may be incomplete."),
+        "partial_failure": ("Часть запросов к источникам завершилась ошибкой; подбор может быть неполным.",
+                            "Some configured feed requests failed; matching may be incomplete."),
+        "all_requests_succeeded": ("Запросы к настроенным источникам успешны; полнота и актуальность рынка не подтверждены.",
+                                   "Configured feed requests succeeded; market coverage and freshness are not verified."),
+    }
+    labels.append(messages[cycle["feed_status"]][0 if ru else 1])
+    return labels
+
+
+def attempt_labels(attempt, state, lang):
+    if attempt is None:
+        return []
+    if (not isinstance(attempt, dict) or set(attempt) != {"started_at", "state"}
+            or state not in ("ready", "awaiting_refresh", "no_current_matches")
+            or type(attempt["started_at"]) is not int
+            or not 0 < attempt["started_at"] <= 253402300799
+            or attempt["state"] not in ("running", "failed", "completion_unconfirmed", "completed")):
+        raise ValueError("Invalid automatic matching attempt")
+    messages = {
+        "running": ("Автоматический подбор начат; завершение пока не подтверждено.",
+                    "Automatic matching started; completion is not yet confirmed."),
+        "failed": ("Последняя автоматическая попытка подбора завершилась ошибкой. Проверьте позже.",
+                   "The latest automatic matching attempt failed. Check again later."),
+        "completion_unconfirmed": ("Завершение последней автоматической попытки давно не подтверждено. Проверьте позже.",
+                                   "The latest automatic matching attempt has no confirmed completion for an extended period. Check again later."),
+    }
+    return [messages[attempt["state"]][0 if lang == "ru" else 1]] if attempt["state"] in messages else []
+
+
 def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
     ru = lang == "ru"
     payload = api.request("GET", "/recommendations")
     items = payload.get("recommendations")
     if not isinstance(items, list) or len(items) > 30:
         raise ValueError("Invalid shortlist")
+    state = payload.get("matching_state")
+    if "matching_state" in payload:
+        if (not isinstance(state, str) or state not in (
+                "ready", "profile_required", "paused", "awaiting_refresh", "no_current_matches")
+                or (state == "ready") != bool(items)):
+            raise ValueError("Invalid shortlist readiness")
+    cycle_lines = cycle_labels(payload['matching_cycle'], state, lang) if 'matching_cycle' in payload else []
+    attempt = payload.get("automatic_matching_attempt")
+    attempt_lines = attempt_labels(attempt, state, lang)
     # Validate the complete response before displaying any recommendations.
     lines = []
     ids = set()
@@ -233,8 +298,30 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
             lines.append(("Ссылка источника: " if ru else "Source link: ") + link)
     show("Текущие рекомендации; открытость вакансий независимо не проверена." if ru else
          "Current recommendations; vacancy availability is not independently verified.")
+    for line in cycle_lines + attempt_lines:
+        show(line)
     if not lines:
         show("Пока нет рекомендаций." if ru else "No current recommendations.")
+        details = {
+            "profile_required": ("Сначала настройте профиль кандидата.", "Set up your candidate profile first."),
+            "paused": ("Подбор приостановлен. Его можно возобновить в настройках.",
+                       "Matching is paused. Resume it in preferences."),
+            "awaiting_refresh": ("Для текущих настроек ещё не подтверждён завершённый цикл подбора.",
+                                 "No completed matching cycle is confirmed for the current preferences yet."),
+            "no_current_matches": ("Цикл для текущих настроек завершён, но сейчас нет доступных рекомендаций. "
+                                   "Попробуйте изменить настройки или проверить позже.",
+                                   "A cycle completed for current preferences, but no recommendations are available now. "
+                                   "Adjust preferences or check again later."),
+        }
+        if state in details:
+            cycle = payload.get("matching_cycle")
+            if state == "no_current_matches" and (
+                    attempt_lines or (isinstance(cycle, dict) and
+                    (cycle["freshness"] == "stale" or cycle["feed_status"] in ("all_failed", "partial_failure")))):
+                show("Сейчас нет доступных рекомендаций. Проверьте позже: обновление могло быть неполным." if ru else
+                     "No recommendations available now. Check again later: the update may be incomplete.")
+            else:
+                show(details[state][0 if ru else 1])
     for line in lines:
         show(line)
     if feedback and items:

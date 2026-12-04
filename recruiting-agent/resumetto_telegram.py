@@ -1,0 +1,312 @@
+"""Optional python-telegram-bot v22 host wiring for the candidate-only agent.
+
+Install once before any handlers in the existing default handler group.
+No token provisioning, unsolicited delivery, employer features or live bot startup.
+The host supplies a trusted bridge and its authoritative consent-aware resolver.
+"""
+import re
+
+from resumetto_feedback_adapter import ACTIONS, CALLBACK, STATES
+from shortlist_client import attempt_labels, cycle_labels, display_url
+from history_client import safe_text
+from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
+
+COMMAND = "agent_matches"
+PREFIX = "raf:"
+MAX_VISIBLE = 5
+MAX_PAGES = 6  # Agent contract: at most 30 recommendations.
+PAGE = re.compile(r"[1-6]")
+
+
+class PageOutOfRange(ValueError):
+    pass
+
+STATUS = {
+    "saved": ("Оценка сохранена.", "Rating saved."),
+    "invalid_page": ("Используйте /agent_matches или /agent_matches 1–6.",
+                     "Use /agent_matches or /agent_matches 1–6."),
+    "page_missing": ("Список изменился. Показана первая страница.",
+                     "The shortlist changed. Showing the first page."),
+    "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
+               "This button is stale. Reopen /agent_matches."),
+    "unconfirmed": ("Сохранение не подтверждено. Не отправляйте оценку повторно автоматически.",
+                    "Save unconfirmed. Do not automatically resubmit the rating."),
+    "invalid": ("Кнопка недействительна.", "Invalid button."),
+    "disabled": ("Подбор агента отключён.", "Agent matching is disabled."),
+    "not_linked": ("Нет подтверждённой связи аккаунта с агентом.",
+                   "No authorized link to the agent."),
+    "busy": ("Предыдущее действие ещё выполняется. Проверьте позже.",
+             "A previous action is still running. Check again later."),
+    "unavailable": ("Подбор временно недоступен. Проверьте позже.",
+                    "Matching is temporarily unavailable. Check again later."),
+}
+EMPTY = {
+    "profile_required": ("Сначала настройте профиль кандидата.", "Set up your candidate profile first."),
+    "paused": ("Подбор приостановлен.", "Matching is paused."),
+    "awaiting_refresh": ("Обновление для текущих настроек ещё не подтверждено.",
+                         "No completed update for current preferences is confirmed."),
+    "no_current_matches": ("Сейчас нет доступных рекомендаций. Проверьте позже.",
+                           "No current recommendations are available. Check again later."),
+}
+LABELS = {
+    "good": ("Подходит", "Fits"),
+    "not_fit": ("Не подходит", "Does not fit"),
+    "wrong_role": ("Другая роль", "Wrong role"),
+    "location": ("Локация", "Location"),
+    "other": ("Другое", "Other"),
+}
+
+
+def private_identity(user, chat, message):
+    """Only accept actual accessible private-chat messages from verified updates."""
+    actor, chat_id = getattr(user, "id", None), getattr(chat, "id", None)
+    message_chat = getattr(message, "chat", None)
+    if (type(actor) is not int or actor <= 0 or getattr(user, "is_bot", True) is not False
+            or type(chat_id) is not int or chat_id != actor
+            or getattr(chat, "type", None) != "private"
+            or message is None or getattr(message, "is_accessible", False) is not True
+            or getattr(message_chat, "id", None) != chat_id
+            or getattr(message_chat, "type", None) != "private"):
+        return None
+    return {"actor_id": actor, "chat_id": chat_id, "chat_type": "private"}
+
+
+def bounded_text(value, units=65):
+    """Bound plain text by UTF-16 units, including supplementary characters."""
+    value = safe_text(value)
+    data = value.encode("utf-16-le")
+    if len(data) <= units * 2:
+        return value
+    return data[:(units - 1) * 2].decode("utf-16-le", errors="ignore") + "…"
+
+
+def card_explanation(card, lang):
+    evidence = card.get("explanation")
+    labels = evidence.get(lang) if isinstance(evidence, dict) else None
+    if (not isinstance(labels, list) or not 1 <= len(labels) <= 4
+            or any(not isinstance(label, str) or not label.strip() for label in labels)):
+        labels = ["Причина подбора недоступна." if lang == "ru"
+                  else "Match explanation unavailable."]
+    return [bounded_text(label) for label in labels]
+
+
+def card_source_context(card, lang):
+    evidence = card.get("source_context")
+    labels = evidence.get(lang) if isinstance(evidence, dict) else None
+    if (not isinstance(labels, list) or not 2 <= len(labels) <= 4
+            or any(not isinstance(label, str) or not label.strip() for label in labels)):
+        labels = (["Условия работы по источнику недоступны.",
+                   "Актуальность по источнику неизвестна."] if lang == "ru" else
+                  ["Source work conditions unavailable.", "Source freshness unknown."])
+    return [bounded_text(label, 75) for label in labels]
+
+
+def render_view(view, lang, button, markup, *, page=1):
+    """Validate the view and render a bounded page from the current shortlist."""
+    if type(page) is not int or not 1 <= page <= MAX_PAGES:
+        raise ValueError("Invalid page")
+    if not isinstance(view, dict):
+        raise ValueError("Invalid shortlist view")
+    state, cards = view.get("matching_state"), view.get("cards")
+    if (state not in STATES or not isinstance(cards, list) or len(cards) > 30
+            or (state == "ready") != bool(cards)):
+        raise ValueError("Invalid shortlist view")
+    idx = 0 if lang == "ru" else 1
+    lines = [("Подбор агента. Открытость вакансий независимо не проверена.",
+              "Agent shortlist. Vacancy availability is not independently verified.")[idx]]
+    lines.extend(cycle_labels(view.get("matching_cycle"), state, lang))
+    lines.extend(attempt_labels(view.get("automatic_matching_attempt"), state, lang))
+    pages = max(1, (len(cards) + MAX_VISIBLE - 1) // MAX_VISIBLE)
+    if page > pages:
+        raise PageOutOfRange("Page no longer available")
+    survey_row = [button(("Оценить сервис", "Rate the product")[idx], callback_data=SURVEY_OPEN)]
+    if not cards:
+        lines.append(EMPTY[state][idx])
+        return "\n".join(lines), markup([survey_row])
+    seen = set()
+    rows = []
+    start = (page - 1) * MAX_VISIBLE + 1
+    end = min(len(cards), page * MAX_VISIBLE)
+    lines.append((f"Страница {page}/{pages}. Показано {start}–{end} из {len(cards)} рекомендаций.",
+                  f"Page {page}/{pages}. Showing {start}–{end} of {len(cards)} recommendations.")[idx])
+    for i, card in enumerate(cards, 1):
+        if not isinstance(card, dict):
+            raise ValueError("Invalid shortlist card")
+        callbacks = card.get("callbacks")
+        if not isinstance(callbacks, dict) or set(callbacks) != set(ACTIONS):
+            raise ValueError("Invalid shortlist actions")
+        keys = set()
+        for action, data in callbacks.items():
+            match = CALLBACK.fullmatch(data) if isinstance(data, str) and len(data) <= 64 else None
+            if not match or match[1] != action:
+                raise ValueError("Invalid callback")
+            keys.add(match[2])
+        if len(keys) != 1 or seen.intersection(keys):
+            raise ValueError("Duplicated or inconsistent card callbacks")
+        seen.update(keys)
+        if not start <= i <= end:
+            continue
+        lines.append(f"{i}. {bounded_text(card.get('title'))} / {bounded_text(card.get('company'))}")
+        lines.extend(card_source_context(card, lang))
+        lines.extend(card_explanation(card, lang))
+        for actions in (("good", "not_fit"), ("wrong_role", "location", "other")):
+            rows.append([button(f"{i}. {LABELS[action][idx]}", callback_data=callbacks[action])
+                         for action in actions])
+        url = display_url(card.get("source_url"))
+        if url is not None:
+            rows.append([button(f"{i}. " + ("Источник" if idx == 0 else "Source"), url=url)])
+    rows.append(survey_row)
+    if pages > 1:
+        nav = []
+        if page > 1:
+            nav.append(button(("Назад", "Previous")[idx], callback_data=f"raf:page:{page - 1}"))
+        if page < pages:
+            nav.append(button(("Далее", "Next")[idx], callback_data=f"raf:page:{page + 1}"))
+        rows.append(nav)
+        lines.append(("Переход загружает актуальный список; прежние кнопки оценок устареют.",
+                      "Navigation reloads the current list; previous rating buttons expire.")[idx])
+    message = "\n".join(lines)
+    if len(message.encode("utf-16-le")) // 2 > 4096:
+        raise ValueError("Shortlist message exceeds Telegram limit")
+    return message, markup(rows)
+
+
+class TelegramFeedbackHandlers:
+    """Explicit private-chat actions only; no delivery retries or parse mode."""
+    def __init__(self, bridge, *, lang, button, markup):
+        if lang not in ("ru", "en"):
+            raise ValueError("Invalid language")
+        self.bridge = bridge
+        self.lang = lang
+        self.button = button
+        self.markup = markup
+
+    async def _reply(self, message, text, keyboard=None):
+        try:
+            await message.reply_text(text, reply_markup=keyboard, parse_mode=None,
+                                     disable_web_page_preview=True)
+        except Exception:
+            # A lost Telegram response is not a reason to replay an agent write.
+            # Do not log the message, exception, callback or credential.
+            return
+
+    async def _status(self, message, result):
+        state = result.get("status") if isinstance(result, dict) else None
+        if state == "forbidden":
+            return
+        labels = STATUS.get(state, STATUS["unavailable"]) if isinstance(state, str) else STATUS["unavailable"]
+        await self._reply(message, labels[0 if self.lang == "ru" else 1])
+
+    async def open(self, update, context):
+        # Only a new command message: never edited messages, callbacks or channels.
+        message = getattr(update, "message", None)
+        identity = private_identity(getattr(update, "effective_user", None),
+                                    getattr(update, "effective_chat", None), message)
+        if identity is None or getattr(update, "callback_query", None) is not None:
+            return
+        args = getattr(context, "args", None)
+        if args == ["survey"]:
+            await self._survey_result(message, await self.bridge.open_survey(**identity))
+            return
+        if args is None or args == []:
+            page = 1
+        elif (isinstance(args, list) and len(args) == 1 and isinstance(args[0], str)
+              and PAGE.fullmatch(args[0])):
+            page = int(args[0])
+        else:
+            await self._status(message, {"status": "invalid_page"})
+            return
+        await self._open_page(message, identity, page)
+
+    async def _survey_result(self, message, result):
+        if not isinstance(result, dict) or result.get("status") != "survey":
+            await self._status(message, result)
+            return
+        try:
+            text, keyboard = render_survey(result, self.lang, self.button, self.markup)
+        except (ValueError, KeyError, TypeError, AttributeError):
+            await self._status(message, {"status": "unavailable"})
+            return
+        await self._reply(message, text, keyboard)
+
+    async def _open_page(self, message, identity, page):
+        result = await self.bridge.open_private(**identity)
+        if not isinstance(result, dict) or result.get("status") != "opened":
+            await self._status(message, result)
+            return
+        try:
+            text, keyboard = render_view(result.get("view"), self.lang, self.button, self.markup, page=page)
+        except PageOutOfRange:
+            # The fresh read already superseded the old rating buttons. Render
+            # its first page instead of forcing another read or leaving no cards.
+            try:
+                text, keyboard = render_view(result.get("view"), self.lang, self.button,
+                                             self.markup, page=1)
+                text = STATUS["page_missing"][0 if self.lang == "ru" else 1] + "\n" + text
+            except (ValueError, TypeError, KeyError, OverflowError):
+                await self._status(message, {"status": "unavailable"})
+                return
+        except (ValueError, TypeError, KeyError, OverflowError):
+            await self._status(message, {"status": "unavailable"})
+            return
+        await self._reply(message, text, keyboard)
+
+    async def callback(self, update, context):
+        query = getattr(update, "callback_query", None)
+        data = getattr(query, "data", None)
+        if not isinstance(data, str) or not data.startswith(PREFIX):
+            return
+        # Acknowledge owned callbacks before potentially slow authorization or I/O.
+        # On failed acknowledgement do not perform a new write.
+        try:
+            await query.answer()
+        except Exception:
+            return
+        message = getattr(query, "message", None)
+        user = getattr(query, "from_user", None)
+        identity = private_identity(user, getattr(update, "effective_chat", None), message)
+        if (identity is None or getattr(getattr(update, "effective_user", None), "id", None)
+                != identity["actor_id"]):
+            return
+        if data == SURVEY_OPEN:
+            # Explicit navigation only: reauthorize, no implicit consent or rating.
+            await self._survey_result(message, await self.bridge.open_survey(**identity))
+            return
+        if data.startswith("raf:page:"):
+            page = data[len("raf:page:"):]
+            if not PAGE.fullmatch(page):
+                await self._status(message, {"status": "invalid_page"})
+                return
+            # Navigation is a fresh authorized read, never a feedback write.
+            await self._open_page(message, identity, int(page))
+            return
+        result = await self.bridge.dispatch_callback(**identity, data=data)
+        if data.startswith("raf:survey:"):
+            await self._survey_result(message, result)
+        else:
+            await self._status(message, result)
+
+
+def install(application, bridge, *, enabled=False, lang="ru"):
+    """Optional PTB adapter; disabled does not import Telegram or register routes.
+
+    Host must explicitly opt in here AND enable the bridge. Install at startup
+    before any group 0 handlers, not in a separate group. Reject a late or
+    duplicate installation without modifying the host's existing routes.
+    Other groups remain the host's responsibility (e.g. activity observers).
+    """
+    if type(enabled) is not bool:
+        raise ValueError("Invalid enable flag")
+    if not enabled:
+        return None
+    # PTB dispatches the first matching handler per group. Appending after
+    # existing routes could silently shadow agent commands or callbacks.
+    if application.handlers.get(0):
+        raise ValueError("Install agent routes before any group 0 handlers")
+    from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram.ext import CallbackQueryHandler, CommandHandler
+    handlers = TelegramFeedbackHandlers(bridge, lang=lang, button=InlineKeyboardButton,
+                                        markup=InlineKeyboardMarkup)
+    application.add_handler(CommandHandler(COMMAND, handlers.open), group=0)
+    application.add_handler(CallbackQueryHandler(handlers.callback, pattern=r"^raf:"), group=0)
+    return handlers
