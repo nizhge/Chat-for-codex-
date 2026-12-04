@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -171,9 +172,10 @@ EXTENDED_ROLE_ALIASES = {role: tuple(other for other in group if other != role)
                          for group in EXTENDED_ROLE_ALIAS_GROUPS for role in group}
 
 
-def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True):
+def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True, canonical=True):
     title = j["title"].casefold()
     normalized_title = role_phrase_text(title) if normalize else title
+    canonical_title = role_phrase_text(unicodedata.normalize("NFC", title)) if normalize and canonical else None
 
     def contains(phrase, text):
         return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
@@ -187,8 +189,12 @@ def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True):
         candidates = ROLE_ALIASES.get(phrase, ())
         if extended_aliases:
             candidates += EXTENDED_ROLE_ALIASES.get(phrase, ())
-        return contains(phrase, normalized_title) or (aliases and any(
-            contains(other, normalized_title) for other in candidates))
+        if contains(phrase, normalized_title) or (aliases and any(
+                contains(other, normalized_title) for other in candidates)):
+            return True
+        # Canonical equivalence only; do not strip accents or expand compatibility characters.
+        return canonical_title is not None and contains(
+            role_phrase_text(unicodedata.normalize("NFC", role)), canonical_title)
 
     return [r for r in p["roles"] if matches(r)]
 
@@ -762,14 +768,17 @@ class Store:
                     # Only changed evidence needs a new ID on upgrade. Preserve
                     # previous snapshots and their ratings; never overwrite a
                     # skill-only explanation with newly recognized role evidence.
-                    hyphen_roles = matched_roles(p, j, aliases=False)
-                    if hyphen_roles != matched_roles(p, j, normalize=False):
+                    hyphen_roles = matched_roles(p, j, aliases=False, canonical=False)
+                    if hyphen_roles != matched_roles(p, j, normalize=False, canonical=False):
                         identity.append("role-hyphen-equivalence-v1")
-                    original_alias_roles = matched_roles(p, j, extended_aliases=False)
+                    original_alias_roles = matched_roles(p, j, extended_aliases=False, canonical=False)
                     if original_alias_roles != hyphen_roles:
                         identity.append("role-alias-equivalence-v1")
-                    if [x[5:] for x in f if x.startswith("role:")] != original_alias_roles:
+                    legacy_roles = matched_roles(p, j, canonical=False)
+                    if legacy_roles != original_alias_roles:
                         identity.append("role-alias-equivalence-v2")
+                    if [x[5:] for x in f if x.startswith("role:")] != legacy_roles:
+                        identity.append("role-canonical-equivalence-v1")
                     rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))

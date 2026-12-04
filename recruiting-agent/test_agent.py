@@ -495,6 +495,66 @@ class RecruitingTests(unittest.TestCase):
         restarted.refresh()
         self.assertEqual(by_job(restarted), after)
 
+    def test_canonical_role_equivalence_is_accent_sensitive_and_bounded(self):
+        cases = (
+            ("développeur logiciel", "De\u0301veloppeur logiciel senior", True),
+            ("de\u0301veloppeur logiciel", "Développeur logiciel", True),
+            ("engenheiro de automação", "Engenheiro de automac\u0327a\u0303o", True),
+            ("développeur logiciel", "Développeur logiciel", True),
+            ("développeur logiciel", "Developpeur logiciel", False),
+            ("développeur logiciel", "xDe\u0301veloppeur logiciel", False),
+            ("développeur logiciel", "De\u0301veloppeur logiciels", False),
+            ("machine learning engineer", "ML Engineer", True),
+            ("product manager", "Product-Manager", True),
+            ("product manager", "Product Managers", False),
+            ("développeur logiciel", "UX Designer", False),
+        )
+        for role, title, expected in cases:
+            with self.subTest(role=role, title=title):
+                p = profile(dict(self.p, roles=[role], skills=[]))
+                j = job(dict(self.j, title=title, skills=[]), "demo")
+                self.assertEqual(bool(features(p, j)), expected)
+                self.assertEqual(matched_roles(p, j), [role] if expected else [])
+                self.assertIsNone(features(p, dict(j, mode="onsite")))
+                restricted = profile(dict(self.p, roles=[role], skills=[], locations=["Germany"]))
+                self.assertIsNone(features(restricted, dict(j, remote_locations=["Canada"])))
+
+    def test_canonical_role_upgrade_preserves_old_rating_and_unaffected_identity(self):
+        role = "développeur logiciel"
+        self.s.save_profile("alice", dict(self.p, roles=["product manager", role]))
+        self.s.ingest("demo", [
+            self.j,
+            dict(self.j, id="skill", title="De\u0301veloppeur logiciel", skills=["python"]),
+            dict(self.j, id="new", title="De\u0301veloppeur logiciel", skills=[]),
+        ])
+        # Reproduce the pre-upgrade matcher, including its identity flags.
+        with patch("agent.matched_roles", side_effect=lambda p, j, **kw:
+                   matched_roles(p, j, normalize=kw.get("normalize", True),
+                                 aliases=kw.get("aliases", True),
+                                 extended_aliases=kw.get("extended_aliases", True), canonical=False)):
+            self.s.refresh()
+        def by_job(store):
+            return {r["job"]["id"]: r for r in store.recommendations("alice")}
+        before = by_job(self.s)
+        self.assertEqual(set(before), {"demo:one", "demo:skill"})
+        old = before["demo:skill"]["recommendation_id"]
+        self.assertEqual(before["demo:skill"]["score"], .58)
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted)
+        self.assertEqual(set(after), set(before) | {"demo:new"})
+        self.assertEqual(after["demo:one"], before["demo:one"])
+        self.assertNotEqual(after["demo:skill"]["recommendation_id"], old)
+        self.assertEqual(after["demo:skill"]["score"], .98)
+        self.assertEqual(after["demo:skill"]["match_explanation"]["matched_role_phrases"], [role])
+        with restarted.db() as db:
+            self.assertEqual(json.loads(db.execute("SELECT features FROM recommendations WHERE id=?",
+                                                  (old,)).fetchone()[0]), ["skill:python"])
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?", ("alice",)).fetchone()[0], old)
+        restarted.refresh()
+        self.assertEqual(by_job(restarted), after)
+
     def test_explicit_remote_locations_filter_without_inventing_eligibility(self):
         p = profile(dict(self.p, locations=[" Germany ", "FRANCE"]))
         for allowed, expected in ((["Germany"], True), (["France", "Spain"], True),
