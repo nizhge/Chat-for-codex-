@@ -218,6 +218,42 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             render_view(bad, "en", button, list, page=2)
 
+    async def test_terms_command_preview_confirmation_and_private_isolation(self):
+        from resumetto_bot_bridge import CandidateBinding
+        from resumetto_feedback_adapter import ShortlistFeedbackSession
+        profile = dict(roles=["analyst"], skills=["python"], locations=["example"],
+                       mode="remote", paused=False)
+        api = Mock()
+        api.request.return_value = {"profile": profile, "profile_version": "a" * 64}
+        resolver = Mock(return_value=CandidateBinding(1, ShortlistFeedbackSession(api)))
+        bridge = AsyncFeedbackBridge(resolver, enabled=True)
+        h = self.handlers(bridge)
+        u, m = update(chat_type="group")
+        await h.open(u, Obj(args=["skills", "sql"]))
+        m.reply_text.assert_not_awaited()
+        resolver.assert_not_called()
+        u, m = update()
+        await h.open(u, Obj(args=["skills", "Python,", "SQL"]))
+        reply = m.reply_text.call_args
+        self.assertIn("replace entire list (1 → 2)", reply.args[0])
+        self.assertIn("• python", reply.args[0])
+        self.assertIn("• sql", reply.args[0])
+        self.assertIsNone(reply.kwargs["parse_mode"])
+        data = reply.kwargs["reply_markup"][0][0]["callback_data"]
+        api.request.assert_called_once_with("GET", "/profile")
+        u, m = update(actor=2, callback=data)
+        await h.callback(u, None)
+        self.assertEqual(api.request.call_count, 1)
+        saved = dict(profile, skills=["python", "sql"])
+        api.request.return_value = {"profile": saved, "profile_version": "b" * 64}
+        u, m = update(callback=data)
+        await h.callback(u, None)
+        self.assertIn("Settings saved", m.reply_text.call_args.args[0])
+        api.request.assert_called_with("PUT", "/profile/preferences", {
+            "profile": saved, "expected_profile_version": "a" * 64})
+        await h.callback(u, None)
+        self.assertEqual(api.request.call_count, 2)
+
     async def test_navigation_reloads_without_rating_and_rejects_invalid_pages(self):
         bridge = Obj(open_private=AsyncMock(return_value={"status": "opened", "view": view(6)}),
                      dispatch_callback=AsyncMock())

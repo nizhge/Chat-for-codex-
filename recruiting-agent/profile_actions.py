@@ -5,9 +5,10 @@ import threading
 import time
 from urllib.error import HTTPError
 
-from profile_client import MODES, snapshot
+from profile_client import MODES, snapshot, read_terms
 
 CALLBACK = re.compile(r"raf:profile:([0-9a-f]{24})")
+TERM_FIELDS = ("roles", "skills", "locations")
 
 
 class ProfileActions:
@@ -45,6 +46,42 @@ class ProfileActions:
             self._pending = pending
             self._expires = self._clock() + 600
             return {"status": "settings", "profile": current, "buttons": buttons}
+
+    def preview_terms(self, field, raw):
+        """Replace one list only after explicit confirmation of the entire normalized list."""
+        with self._lock:
+            self._pending.clear()
+            try:
+                if field not in TERM_FIELDS or not isinstance(raw, str) or len(raw) > 3000:
+                    raise ValueError("Invalid replacement")
+                raw = raw.strip()
+                if raw == "-" and field != "roles":
+                    values = []
+                else:
+                    if not raw or raw == "-" or any(not part.strip() for part in raw.split(",")):
+                        raise ValueError("Explicit nonempty terms or clear required")
+                    values = read_terms(raw, False)
+                # No abbreviated or invisible proposed terms in a confirmation view.
+                if (any(not value.isprintable() for value in values)
+                        or len("\n".join(values).encode("utf-16-le")) // 2 > 3000):
+                    raise ValueError("Replacement cannot be previewed in full")
+            except ValueError:
+                return {"status": "invalid_terms"}
+            try:
+                current, version = snapshot(self._api.request("GET", "/profile"))
+            except HTTPError as exc:
+                status = exc.code
+                exc.close()
+                if status == 404:
+                    return {"status": "profile_required"}
+                raise
+            if current[field] == values:
+                return {"status": "terms_unchanged"}
+            token = secrets.token_hex(12)
+            self._pending[token] = (dict(current, **{field: list(values)}), version)
+            self._expires = self._clock() + 600
+            return {"status": "terms_preview", "field": field, "terms": values,
+                    "previous_count": len(current[field]), "callback": "raf:profile:" + token}
 
     def submit(self, data):
         match = CALLBACK.fullmatch(data) if isinstance(data, str) else None

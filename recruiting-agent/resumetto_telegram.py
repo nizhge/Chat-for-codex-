@@ -10,7 +10,7 @@ from resumetto_feedback_adapter import ACTIONS, CALLBACK, RETRACT, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
-from profile_actions import CALLBACK as PROFILE_CALLBACK
+from profile_actions import CALLBACK as PROFILE_CALLBACK, TERM_FIELDS
 
 COMMAND = "agent_matches"
 PREFIX = "raf:"
@@ -26,8 +26,11 @@ STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
     "retracted": ("Оценка удалена. Вакансия может вернуться после обновления, если актуальна и подходит.",
                   "Rating removed. The vacancy may return after refresh if eligible and fresh."),
-    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, undo или survey.",
-                     "Use /agent_matches, /agent_matches 1–6, profile, settings, undo or survey."),
+    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, undo или survey.",
+                     "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, undo or survey."),
+    "invalid_terms": ("Укажите список через запятую без пустых элементов; - очищает навыки или локации. Слишком длинный список измените в терминале.",
+                      "Enter comma-separated terms without empty items; - clears skills or locations. Use the terminal for very long lists."),
+    "terms_unchanged": ("Изменений нет. Ничего не сохранено.", "No changes. Nothing was saved."),
     "settings_saved": ("Настройки сохранены. Проверьте /agent_matches settings; подбор обновится в следующем цикле.",
                        "Settings saved. Check /agent_matches settings; matching will update on the next cycle."),
     "settings_unconfirmed": ("Сохранение не подтверждено. Откройте /agent_matches settings для проверки.",
@@ -212,8 +215,8 @@ def render_profile(profile, lang, *, editable=False):
     lines.append(("Формат: " + modes[profile["mode"]]) if ru else "Mode: " + profile["mode"])
     lines.append(("Подбор приостановлен: " + ("да" if profile["paused"] else "нет")) if ru else
                  "Matching paused: " + ("yes" if profile["paused"] else "no"))
-    lines.append("Длинные значения сокращены. Изменить формат или паузу: /agent_matches settings. Остальное — через терминал." if ru else
-                 "Long values are abbreviated. Change mode or pause: /agent_matches settings. Other edits use the terminal client.")
+    lines.append("Длинные значения сокращены. Формат и пауза: /agent_matches settings. Замена списка: /agent_matches roles, skills или locations с новыми значениями через запятую." if ru else
+                 "Long values are abbreviated. Mode and pause: /agent_matches settings. Replace a list: /agent_matches roles, skills or locations followed by comma-separated values.")
     return "\n".join(lines)
 
 
@@ -240,6 +243,30 @@ def render_settings(view, lang, button, markup):
         "Choose one change. Pressing a button saves it; other fields remain unchanged.")[idx]
     rows = [[button(labels[action][idx], callback_data=data)] for action, data in buttons.items()]
     return text, markup(rows)
+
+
+def render_terms_preview(view, lang, button, markup):
+    field, terms = view["field"], view["terms"]
+    count, token = view["previous_count"], view["callback"]
+    if (field not in TERM_FIELDS or not isinstance(terms, list) or len(terms) > 50
+            or (field == "roles" and not terms)
+            or any(not isinstance(v, str) or not v or len(v) > 100 or not v.isprintable()
+                   for v in terms)
+            or type(count) is not int or not 0 <= count <= 50
+            or not isinstance(token, str) or not PROFILE_CALLBACK.fullmatch(token)):
+        raise ValueError("Invalid terms preview")
+    ru = lang == "ru"
+    label = dict(zip(TERM_FIELDS, ("Должности", "Навыки", "Локации") if ru else
+                     ("Roles", "Skills", "Locations")))[field]
+    lines = [(f"{label}: полная замена ({count} → {len(terms)})." if ru else
+              f"{label}: replace entire list ({count} → {len(terms)}).")]
+    lines.extend([f"• {v}" for v in terms] or ["Пустой список" if ru else "Empty list"])
+    lines.append("Остальные поля не меняются. Не нажимайте для отмены. Кнопка действует 10 минут." if ru else
+                 "Other fields stay unchanged. Ignore to cancel. Button expires in 10 minutes.")
+    text = "\n".join(lines)
+    if len(text.encode("utf-16-le")) // 2 > 4096:
+        raise ValueError("Terms preview exceeds Telegram limit")
+    return text, markup([[button("Сохранить замену" if ru else "Save replacement", callback_data=token)]])
 
 
 def render_dismissed(cards, lang, button, markup):
@@ -319,6 +346,19 @@ class TelegramFeedbackHandlers:
             try:
                 text, keyboard = render_settings(result, self.lang, self.button, self.markup)
             except (ValueError, TypeError, KeyError, AttributeError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text, keyboard)
+            return
+        if (isinstance(args, list) and args and args[0] in TERM_FIELDS
+                and all(isinstance(arg, str) for arg in args)):
+            result = await self.bridge.preview_terms(**identity, field=args[0], raw=" ".join(args[1:]))
+            if not isinstance(result, dict) or result.get("status") != "terms_preview":
+                await self._status(message, result)
+                return
+            try:
+                text, keyboard = render_terms_preview(result, self.lang, self.button, self.markup)
+            except (ValueError, TypeError, KeyError):
                 await self._status(message, {"status": "unavailable"})
                 return
             await self._reply(message, text, keyboard)

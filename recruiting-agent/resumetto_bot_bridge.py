@@ -56,6 +56,9 @@ class AsyncFeedbackBridge:
                 return binding.session.load_profile()
             if callback == SETTINGS_OPEN:
                 return binding.session.profile_actions.open()
+            if isinstance(callback, tuple):
+                field, raw = callback
+                return binding.session.profile_actions.preview_terms(field, raw)
             if PROFILE_CALLBACK.fullmatch(callback):
                 return {"status": binding.session.profile_actions.submit(callback)}
             if callback == DISMISSED_OPEN:
@@ -69,7 +72,7 @@ class AsyncFeedbackBridge:
             return {"status": binding.session.submit(callback)}
         except Exception:
             # No exception details, IDs, or credentials in user-visible output.
-            return {"status": "unavailable" if callback in (None, DISMISSED_OPEN, PROFILE_OPEN, SETTINGS_OPEN)
+            return {"status": "unavailable" if isinstance(callback, tuple) or callback in (None, DISMISSED_OPEN, PROFILE_OPEN, SETTINGS_OPEN)
                     else "unconfirmed"}
 
     async def _run(self, actor_id, chat_id, chat_type, callback):
@@ -103,6 +106,10 @@ class AsyncFeedbackBridge:
 
     async def open_settings(self, *, actor_id, chat_id, chat_type):
         return await self._run(actor_id, chat_id, chat_type, SETTINGS_OPEN)
+
+    async def preview_terms(self, *, actor_id, chat_id, chat_type, field, raw):
+        """Explicit private command, read-only until a version-bound confirmation."""
+        return await self._run(actor_id, chat_id, chat_type, (field, raw))
 
     async def open_dismissed(self, *, actor_id, chat_id, chat_type):
         """Explicit read of the candidate's own negative ratings."""

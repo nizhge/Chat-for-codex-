@@ -66,3 +66,32 @@ class ProfileActionsTests(unittest.TestCase):
                 self.assertEqual(self.actions.submit(token), "settings_unconfirmed")
                 self.assertEqual(self.actions.submit(token), "reopen_settings")
         self.assertEqual(self.api.request.call_count, 4)
+
+    def test_terms_preview_is_read_only_and_confirmed_once(self):
+        view = self.actions.preview_terms("skills", " SQL, Python, sql ")
+        self.assertEqual(view["terms"], ["python", "sql"])
+        self.assertEqual(view["previous_count"], 1)
+        self.assertNotIn("profile_version", view)
+        self.api.request.assert_called_once_with("GET", "/profile")
+        proposed = dict(self.profile, skills=["python", "sql"])
+        self.api.request.return_value = {"profile": proposed, "profile_version": "b" * 64}
+        self.assertEqual(self.actions.submit(view["callback"]), "settings_saved")
+        self.api.request.assert_called_with("PUT", "/profile/preferences", {
+            "profile": proposed, "expected_profile_version": "a" * 64})
+        self.assertEqual(self.actions.submit(view["callback"]), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 2)
+
+    def test_terms_validation_noop_and_supersession(self):
+        for field, raw in (("roles", "-"), ("skills", ","), ("skills", ""),
+                           ("skills", "ß" * 51), ("skills", "\u202eabc"),
+                           ("skills", ",".join(chr(65+i)*100 for i in range(31)))):
+            self.assertEqual(self.actions.preview_terms(field, raw), {"status": "invalid_terms"})
+        self.api.request.assert_not_called()
+        self.assertEqual(self.actions.preview_terms("skills", "PYTHON"), {"status": "terms_unchanged"})
+        old = self.actions.open()["buttons"]["pause"]
+        view = self.actions.preview_terms("locations", "-")
+        self.assertEqual(view["terms"], [])
+        self.assertEqual(self.actions.submit(old), "reopen_settings")
+        self.actions.preview_terms("roles", "-")
+        self.assertEqual(self.actions.submit(view["callback"]), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 3)
