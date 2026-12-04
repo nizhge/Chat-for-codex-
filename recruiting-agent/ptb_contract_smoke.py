@@ -172,6 +172,49 @@ class InstalledPTBContract(unittest.IsolatedAsyncioTestCase):
                 await app.shutdown()
 
 
+    async def test_real_dispatch_opens_survey_only_on_explicit_private_click(self):
+        app = Application.builder().token("123:synthetic").updater(None).build()
+        token = "raf:survey:" + "a" * 24 + ":enable"
+        bridge = SimpleNamespace(
+            open_private=AsyncMock(return_value={"status": "opened", "view": view(0)}),
+            open_survey=AsyncMock(return_value={"status": "survey", "phase": "consent",
+                                               "buttons": {"enable": token}}),
+            dispatch_callback=AsyncMock(return_value={"status": "survey", "phase": "none",
+                                                      "buttons": {}}),
+        )
+        install(app, bridge, enabled=True, lang="en")
+        identity = User(id=123, is_bot=True, first_name="Synthetic bot", username="synthetic_bot")
+        errors = AsyncMock()
+        app.add_error_handler(errors)
+        bot_type = type(app.bot)
+        with patch.object(bot_type, "initialize", new_callable=AsyncMock), \
+                patch.object(bot_type, "shutdown", new_callable=AsyncMock), \
+                patch.object(bot_type, "bot", new_callable=PropertyMock, return_value=identity), \
+                patch.object(bot_type, "send_message", new_callable=AsyncMock) as send, \
+                patch.object(bot_type, "answer_callback_query", new_callable=AsyncMock) as ack:
+            await app.initialize()
+            try:
+                await app.process_update(synthetic_update(app.bot))
+                entry = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+                self.assertEqual(entry.callback_data, "raf:survey:open")
+                bridge.open_survey.assert_not_awaited()
+                bridge.dispatch_callback.assert_not_awaited()
+                await app.process_update(synthetic_update(app.bot, data=entry.callback_data, inaccessible=True))
+                bridge.open_survey.assert_not_awaited()
+                await app.process_update(synthetic_update(app.bot, data=entry.callback_data))
+                bridge.open_survey.assert_awaited_once_with(actor_id=42, chat_id=42, chat_type="private")
+                bridge.dispatch_callback.assert_not_awaited()
+                consent = send.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+                self.assertEqual(consent.callback_data, token)
+                await app.process_update(synthetic_update(app.bot, data=consent.callback_data))
+                bridge.dispatch_callback.assert_awaited_once_with(
+                    actor_id=42, chat_id=42, chat_type="private", data=token)
+                self.assertEqual(ack.await_count, 3)
+                self.assertEqual(send.await_count, 3)
+                errors.assert_not_awaited()
+            finally:
+                await app.shutdown()
+
     async def test_real_host_composition_revokes_consent_before_feedback(self):
         from unittest.mock import Mock
         from resumetto_binding import BindingGrant

@@ -54,6 +54,27 @@ class SurveyTelegramTests(unittest.IsolatedAsyncioTestCase):
         u.callback_query.answer.assert_awaited_once()
         return self.read(m)
 
+    async def test_shortlist_entry_is_explicit_and_reauthorizes(self):
+        # Empty results still offer a way to report dissatisfaction.
+        u, m = update()
+        await self.h.open(u, Obj(args=[]))
+        _, entry = self.read(m)
+        self.assertEqual(entry["Rate the product"], "raf:survey:open")
+        self.assertFalse(self.store.satisfaction_preferences("a")["enabled"])
+        text, consent = await self.click(entry["Rate the product"])
+        self.assertIn("optional", text)
+        self.assertFalse(self.store.satisfaction_preferences("a")["enabled"])
+        text, _ = await self.click(consent["Allow"], actor=2)
+        self.assertIn("stale", text)
+        self.assertFalse(self.store.satisfaction_preferences("b")["enabled"])
+        self.grants.pop(1)
+        text, _ = await self.click(entry["Rate the product"])
+        self.assertIn("No authorized link", text)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+        self.assertFalse(self.store.satisfaction_preferences("a")["enabled"])
+
     async def test_explicit_consent_rating_reason_and_isolation(self):
         _, consent = await self.open()
         self.assertFalse(self.store.satisfaction_preferences("a")["enabled"])

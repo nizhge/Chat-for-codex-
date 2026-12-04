@@ -79,13 +79,13 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("All configured feed requests failed", text)
         self.assertIn("latest automatic matching attempt failed", text)
         self.assertIn("<b>Synthetic</b>", text)
-        self.assertEqual(len(rows), 16)
+        self.assertEqual(len(rows), 17)
         self.assertTrue(all(len(b["callback_data"].encode()) <= 64
                             for row in rows for b in row if "callback_data" in b))
         empty, keyboard = render_view(view(0), "en", button, list)
         self.assertIn("No current recommendations", empty)
         self.assertIn("check again later", empty.lower())
-        self.assertIsNone(keyboard)
+        self.assertEqual(keyboard, [[{"text": "Rate the product", "callback_data": "raf:survey:open"}]])
         bad = view(6)
         bad["cards"][5]["callbacks"] = bad["cards"][0]["callbacks"]
         with self.assertRaises(ValueError):
@@ -93,7 +93,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         unsafe = view()
         unsafe["cards"][0]["source_url"] = "https://user:pass@example.org/job"
         _, rows = render_view(unsafe, "en", button, list)
-        self.assertEqual(len(rows), 2)
+        self.assertEqual(len(rows), 3)
 
     def test_explanations_are_localized_bounded_and_plain_text(self):
         cards = view(5)
@@ -112,7 +112,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>python</b>", message)
         self.assertNotIn("\x00", message)
         self.assertIn("…", message)
-        self.assertEqual(len(rows), 15)
+        self.assertEqual(len(rows), 16)
         message, _ = render_view(cards, "ru", button, list)
         self.assertIn("Совпадение ролей: продакт", message)
         self.assertNotIn("Source-listed skills", message)
@@ -141,7 +141,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(message.count("Source work mode: remote"), 5)
             self.assertIn("…", message)
             self.assertIn("not independently verified", message)
-            self.assertEqual(len(rows), 16)
+            self.assertEqual(len(rows), 17)
         message, _ = render_view(cards, "ru", button, list)
         self.assertIn("Формат по данным источника: удалённо", message)
         cards["cards"][0]["source_context"] = {"en": ["fabricated", None]}
@@ -162,6 +162,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             expected = ([f"raf:page:{page-1}"] if page > 1 else [])
             expected += ([f"raf:page:{page+1}"] if page < 6 else [])
             self.assertEqual([b["callback_data"] for b in rows[-1]], expected)
+            self.assertEqual(rows[-2], [{"text": "Rate the product", "callback_data": "raf:survey:open"}])
         for invalid in (0, 7, True, "2"):
             with self.assertRaises(ValueError):
                 render_view(all_cards, "en", button, list, page=invalid)

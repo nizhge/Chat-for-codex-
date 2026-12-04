@@ -9,7 +9,7 @@ import re
 from resumetto_feedback_adapter import ACTIONS, CALLBACK, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
-from resumetto_survey import render_survey
+from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
 
 COMMAND = "agent_matches"
 PREFIX = "raf:"
@@ -119,9 +119,10 @@ def render_view(view, lang, button, markup, *, page=1):
     pages = max(1, (len(cards) + MAX_VISIBLE - 1) // MAX_VISIBLE)
     if page > pages:
         raise PageOutOfRange("Page no longer available")
+    survey_row = [button(("Оценить сервис", "Rate the product")[idx], callback_data=SURVEY_OPEN)]
     if not cards:
         lines.append(EMPTY[state][idx])
-        return "\n".join(lines), None
+        return "\n".join(lines), markup([survey_row])
     seen = set()
     rows = []
     start = (page - 1) * MAX_VISIBLE + 1
@@ -154,6 +155,7 @@ def render_view(view, lang, button, markup, *, page=1):
         url = display_url(card.get("source_url"))
         if url is not None:
             rows.append([button(f"{i}. " + ("Источник" if idx == 0 else "Source"), url=url)])
+    rows.append(survey_row)
     if pages > 1:
         nav = []
         if page > 1:
@@ -265,6 +267,10 @@ class TelegramFeedbackHandlers:
         identity = private_identity(user, getattr(update, "effective_chat", None), message)
         if (identity is None or getattr(getattr(update, "effective_user", None), "id", None)
                 != identity["actor_id"]):
+            return
+        if data == SURVEY_OPEN:
+            # Explicit navigation only: reauthorize, no implicit consent or rating.
+            await self._survey_result(message, await self.bridge.open_survey(**identity))
             return
         if data.startswith("raf:page:"):
             page = data[len("raf:page:"):]
