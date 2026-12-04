@@ -55,6 +55,31 @@ class PromptHTTPTests(unittest.TestCase):
                          (200, {"enabled": enabled}))
 
 
+    def test_health_rejects_future_cycle_after_clock_rollback_and_recovers(self):
+        path = "/health"
+        start = 1700000000
+        unhealthy = (503, {"healthy": False})
+        healthy = (200, {"healthy": True})
+        self.assertEqual(self.request("GET", path, user="missing"), unhealthy)
+        with patch("agent.time.time", return_value=start):
+            self.store.refresh()
+        for now, expected in ((start - 1, unhealthy), (start, healthy),
+                              (start + 1019, healthy), (start + 1020, unhealthy)):
+            with self.subTest(now=now), patch("agent.time.time", return_value=now):
+                self.assertEqual(self.request("GET", path, user="missing"), expected)
+        # The persisted state must not report readiness for invalid numeric
+        # timestamps either. No real user data is involved.
+        for value, now in (("0", 1), ("inf", start)):
+            with self.store.db() as db:
+                db.execute("UPDATE state SET value=? WHERE key='last_cycle'", (value,))
+            with self.subTest(value=value), patch("agent.time.time", return_value=now):
+                self.assertEqual(self.request("GET", path, user="missing"), unhealthy)
+        # A newly committed cycle at the corrected clock restores readiness.
+        with patch("agent.time.time", return_value=start - 1):
+            self.store.refresh()
+            self.assertEqual(self.request("GET", path, user="missing"), healthy)
+        self.assertEqual(Store(self.store.path, "release-1").health()["last_cycle"], start - 1)
+
     def test_private_release_comparison_pairs_only_later_same_area_ratings(self):
         # Synthetic cohorts: 10 matched, two unmatched and one reversed-time pair.
         for i in range(13):

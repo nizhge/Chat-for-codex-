@@ -1470,7 +1470,9 @@ def handler(store, admin, users, interval):
             try:
                 if self.path == "/health" and self.command == "GET":
                     last = store.health()["last_cycle"]
-                    fresh = last is not None and time.time() - last < 3 * interval + 120
+                    now = time.time()
+                    # A future cycle after a clock rollback is not proof of readiness.
+                    fresh = last is not None and 0 < last <= now and now - last < 3 * interval + 120
                     return self.reply(200 if fresh else 503, {"healthy": fresh})
                 token = self.headers.get("Authorization", "").removeprefix("Bearer ")
                 if not self.headers.get("Authorization", "").startswith("Bearer ") or not token.isascii():
