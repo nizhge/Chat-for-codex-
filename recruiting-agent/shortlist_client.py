@@ -135,11 +135,18 @@ def display_url(value):
         return None
     try:
         p = urlsplit(value)
-        if p.scheme == "https" and p.hostname and p.username is None and p.password is None:
-            return value
+        # urlsplit is a parser, not a validator; accessing port rejects invalid
+        # ports. Ambiguous authority escapes and backslashes are not portable.
+        if (p.scheme != "https" or not p.hostname or p.username is not None
+                or p.password is not None or "\\" in value or "%" in p.netloc
+                or p.netloc.endswith(":") or p.port == 0):
+            return None
+        if ("[" in p.netloc or "]" in p.netloc) and not re.fullmatch(
+                r"\[[^\[\]]+\](?::[0-9]+)?", p.netloc):
+            return None
+        return value
     except ValueError:
-        pass
-    return None
+        return None
 
 
 REASONS = (

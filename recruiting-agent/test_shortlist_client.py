@@ -291,6 +291,31 @@ class ShortlistRenderTests(unittest.TestCase):
             self.assertIsNone(display_url(value))
         self.assertEqual(display_url("https://example.org/job?a=1&b=2"), "https://example.org/job?a=1&b=2")
 
+    def test_source_link_authority_validation_preserves_shortlist(self):
+        malformed = (
+            "https://example.org:bad/job", "https://example.org:65536/job",
+            "https://example.org:/job", "https://example.org:0/job",
+            "https://example.org\\other/job", "https://example.org/a\\b",
+            "https://example%2eorg/job", "https://[::1]example.org/job",
+        )
+        valid = (
+            "https://example.org/job?a=1&b=2",
+            "https://example.org:8443/jobs/a%20b#details",
+            "https://[2001:db8::1]:443/job", "https://пример.рф/job",
+        )
+        for url in malformed:
+            with self.subTest(url=url):
+                self.assertIsNone(display_url(url))
+                item = rec("receipt_only", 1700000000)
+                item["job"]["url"] = url
+                out = []
+                run_shortlist(FakeAPI([item]), "en", out.append)
+                self.assertTrue(any("Synthetic" in line for line in out))
+                self.assertFalse(any(line.startswith("Source link:") for line in out))
+        for url in valid:
+            with self.subTest(url=url):
+                self.assertEqual(display_url(url), url)
+
     def test_empty_and_oversized(self):
         out = []
         run_shortlist(FakeAPI([]), "en", out.append)
