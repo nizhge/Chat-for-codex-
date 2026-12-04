@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, RETRACT, ShortlistFeedbackSession
 from resumetto_survey import CALLBACK as SURVEY_CALLBACK, OPEN as SURVEY_OPEN, SurveyButtons
 
+PROFILE_OPEN = "raf:profile:open"
+
 
 @dataclass(frozen=True)
 class CandidateBinding:
@@ -47,6 +49,8 @@ class AsyncFeedbackBridge:
                 return {"status": "not_linked"}
             if callback is None:
                 return {"status": "opened", "view": binding.session.load()}
+            if callback == PROFILE_OPEN:
+                return binding.session.load_profile()
             if callback == DISMISSED_OPEN:
                 return {"status": "dismissed", "cards": binding.session.load_dismissed()}
             if callback == SURVEY_OPEN or callback.startswith("raf:survey:"):
@@ -58,7 +62,8 @@ class AsyncFeedbackBridge:
             return {"status": binding.session.submit(callback)}
         except Exception:
             # No exception details, IDs, or credentials in user-visible output.
-            return {"status": "unavailable" if callback is None or callback == DISMISSED_OPEN else "unconfirmed"}
+            return {"status": "unavailable" if callback in (None, DISMISSED_OPEN, PROFILE_OPEN)
+                    else "unconfirmed"}
 
     async def _run(self, actor_id, chat_id, chat_type, callback):
         if not self._enabled:
@@ -84,6 +89,10 @@ class AsyncFeedbackBridge:
     async def open_private(self, *, actor_id, chat_id, chat_type):
         """Call only after explicit selection of the agent shortlist."""
         return await self._run(actor_id, chat_id, chat_type, None)
+
+    async def open_profile(self, *, actor_id, chat_id, chat_type):
+        """Explicit candidate-scoped profile read under the shared authorization gate."""
+        return await self._run(actor_id, chat_id, chat_type, PROFILE_OPEN)
 
     async def open_dismissed(self, *, actor_id, chat_id, chat_type):
         """Explicit read of the candidate's own negative ratings."""

@@ -3,6 +3,7 @@ import asyncio
 import threading
 import unittest
 from unittest.mock import Mock
+from urllib.error import HTTPError
 
 from resumetto_bot_bridge import AsyncFeedbackBridge, CandidateBinding
 from resumetto_feedback_adapter import ShortlistFeedbackSession
@@ -40,6 +41,36 @@ class AsyncBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await bridge.dispatch_callback(
             **update(), data="raf:" + "x" * 1000), {"status": "invalid"})
         resolver.assert_not_called()
+
+    async def test_profile_read_only_and_authorization(self):
+        api = Mock()
+        profile = {"roles": ["product manager"], "skills": ["python"], "locations": [],
+                   "mode": "remote", "paused": True}
+        api.request.return_value = {"profile": profile, "profile_version": "a" * 64}
+        binding = CandidateBinding(1, ShortlistFeedbackSession(api))
+        resolver = Mock(return_value=binding)
+        bridge = AsyncFeedbackBridge(resolver, enabled=True)
+        self.assertEqual(await AsyncFeedbackBridge(resolver).open_profile(**update()),
+                         {"status": "disabled"})
+        self.assertEqual(await bridge.open_profile(**update(chat_type="group")),
+                         {"status": "forbidden"})
+        resolver.assert_not_called()
+        self.assertEqual(await bridge.open_profile(**update()),
+                         {"status": "profile", "profile": profile})
+        api.request.assert_called_once_with("GET", "/profile")
+        self.assertEqual(await bridge.open_profile(**update(2)), {"status": "not_linked"})
+        resolver.return_value = None
+        self.assertEqual(await bridge.open_profile(**update()), {"status": "not_linked"})
+        api.request.assert_called_once_with("GET", "/profile")
+        resolver.return_value = binding
+        api.request.side_effect = HTTPError("https://example.org", 404, "missing", {}, None)
+        self.assertEqual(await bridge.open_profile(**update()), {"status": "profile_required"})
+        api.request.side_effect = HTTPError("https://example.org", 403, "denied", {}, None)
+        self.assertEqual(await bridge.open_profile(**update()), {"status": "unavailable"})
+        api.request.side_effect = None
+        api.request.return_value = {"profile": {}, "profile_version": "a" * 64}
+        self.assertEqual(await bridge.open_profile(**update()), {"status": "unavailable"})
+        self.assertTrue(all(c.args == ("GET", "/profile") for c in api.request.call_args_list))
 
     async def test_private_binding_and_one_shot_isolation(self):
         a, b = fake_api(), fake_api()

@@ -25,8 +25,10 @@ STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
     "retracted": ("Оценка удалена. Вакансия может вернуться после обновления, если актуальна и подходит.",
                   "Rating removed. The vacancy may return after refresh if eligible and fresh."),
-    "invalid_page": ("Используйте /agent_matches или /agent_matches 1–6.",
-                     "Use /agent_matches or /agent_matches 1–6."),
+    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, undo или survey.",
+                     "Use /agent_matches, /agent_matches 1–6, profile, undo or survey."),
+    "profile_required": ("Профиль ещё не создан. Сначала настройте его.",
+                         "No profile exists yet. Set up your profile first."),
     "page_missing": ("Список изменился. Показана первая страница.",
                      "The shortlist changed. Showing the first page."),
     "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
@@ -123,6 +125,8 @@ def render_view(view, lang, button, markup, *, page=1):
               "Agent shortlist. Vacancy availability is not independently verified.")[idx]]
     lines.append(("Отменить отрицательную оценку: /agent_matches undo.",
                   "Remove a negative rating: /agent_matches undo.")[idx])
+    lines.append(("Текущие предпочтения: /agent_matches profile.",
+                  "Current preferences: /agent_matches profile.")[idx])
     lines.extend(cycle_labels(view.get("matching_cycle"), state, lang))
     lines.extend(attempt_labels(view.get("automatic_matching_attempt"), state, lang))
     pages = max(1, (len(cards) + MAX_VISIBLE - 1) // MAX_VISIBLE)
@@ -179,6 +183,28 @@ def render_view(view, lang, button, markup, *, page=1):
     if len(message.encode("utf-16-le")) // 2 > 4096:
         raise ValueError("Shortlist message exceeds Telegram limit")
     return message, markup(rows)
+
+
+def render_profile(profile, lang):
+    """Bound the preview; disclose omitted terms and never imply a full list."""
+    ru = lang == "ru"
+    lines = ["Текущие предпочтения (только просмотр)." if ru else
+             "Current preferences (read-only)."]
+    labels = ("Должности", "Навыки", "Локации") if ru else ("Roles", "Skills", "Locations")
+    for key, label in zip(("roles", "skills", "locations"), labels):
+        values = profile[key]
+        preview = ", ".join(bounded_text(v, 100) for v in values[:5]) or "—"
+        lines.append(f"{label} ({len(values)}): {preview}")
+        if len(values) > 5:
+            lines.append((f"Ещё {len(values) - 5} не показано." if ru else
+                          f"{len(values) - 5} more not shown."))
+    modes = {"any": "любой", "remote": "удалённый", "hybrid": "гибридный", "onsite": "офис"}
+    lines.append(("Формат: " + modes[profile["mode"]]) if ru else "Mode: " + profile["mode"])
+    lines.append(("Подбор приостановлен: " + ("да" if profile["paused"] else "нет")) if ru else
+                 "Matching paused: " + ("yes" if profile["paused"] else "no"))
+    lines.append("Длинные значения сокращены. Изменение настроек пока доступно через терминал." if ru else
+                 "Long values are abbreviated. Editing is currently available through the terminal client.")
+    return "\n".join(lines)
 
 
 def render_dismissed(cards, lang, button, markup):
@@ -238,6 +264,18 @@ class TelegramFeedbackHandlers:
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
         args = getattr(context, "args", None)
+        if args == ["profile"]:
+            result = await self.bridge.open_profile(**identity)
+            if not isinstance(result, dict) or result.get("status") != "profile":
+                await self._status(message, result)
+                return
+            try:
+                text = render_profile(result["profile"], self.lang)
+            except (ValueError, TypeError, KeyError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text)
+            return
         if args == ["undo"]:
             result = await self.bridge.open_dismissed(**identity)
             if not isinstance(result, dict) or result.get("status") != "dismissed":

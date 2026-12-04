@@ -12,7 +12,7 @@ from agent import Store, handler
 from resumetto_binding import BindingGrant, LinkedCandidateResolver
 from resumetto_bot_bridge import AsyncFeedbackBridge
 from resumetto_feedback_adapter import ACTIONS
-from resumetto_telegram import TelegramFeedbackHandlers, install, render_view, render_dismissed
+from resumetto_telegram import TelegramFeedbackHandlers, install, render_view, render_dismissed, render_profile
 from survey_client import CandidateAPI
 
 
@@ -109,6 +109,20 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(b["text"].endswith(label) for b in displayed))
                 self.assertTrue(all(len(row) <= 2 for row in rows))
                 self.assertTrue(all(len(b["callback_data"].encode()) <= 64 for b in displayed))
+
+    def test_profile_preview_is_localized_and_bounded(self):
+        profile = {key: ["😀" * 100] * 50 for key in ("roles", "skills", "locations")}
+        profile.update(mode="remote", paused=True)
+        for lang in ("ru", "en"):
+            text = render_profile(profile, lang)
+            self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+            self.assertEqual(text.count("…"), 15)
+            self.assertEqual(text.count("45"), 3)
+            self.assertIn("Подбор приостановлен: да" if lang == "ru" else "Matching paused: yes", text)
+        profile["roles"] = ["<b>synthetic</b>\u001b"]
+        text = render_profile(profile, "en")
+        self.assertNotIn("\u001b", text)
+        self.assertIn("<b>synthetic</b>", text)
 
     def test_dismissed_render_is_bounded_and_rejects_forged_actions(self):
         cards = [{"title": "😀" * 200, "company": "😀" * 200,
@@ -301,6 +315,22 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         grants = {1: BindingGrant(1, "a"*64, CandidateAPI(origin, "a"*32)),
                   2: BindingGrant(2, "b"*64, CandidateAPI(origin, "b"*32))}
         h = self.handlers(AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True))
+        before = {candidate: store.get_profile(candidate) for candidate in ("a", "b")}
+        for actor, own, other in ((1, "python", "sql"), (2, "sql", "python")):
+            u, m = update(actor=actor)
+            await h.open(u, Obj(args=["profile"]))
+            profile_text = m.reply_text.call_args.args[0]
+            self.assertIn("Current preferences (read-only).", profile_text)
+            self.assertIn(own, profile_text)
+            self.assertNotIn(other, profile_text)
+            self.assertNotIn(before["a"]["profile_version"], profile_text)
+            self.assertNotIn(before["b"]["profile_version"], profile_text)
+            self.assertIsNone(m.reply_text.call_args.kwargs["reply_markup"])
+            self.assertIsNone(m.reply_text.call_args.kwargs["parse_mode"])
+        self.assertEqual(before, {candidate: store.get_profile(candidate) for candidate in ("a", "b")})
+        u, m = update(actor=3)
+        await h.open(u, Obj(args=["profile"]))
+        self.assertIn("No authorized link", m.reply_text.call_args.args[0])
         u, m = update()
         await h.open(u, None)
         m.reply_text.assert_awaited_once()

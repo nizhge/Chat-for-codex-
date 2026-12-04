@@ -11,6 +11,7 @@ import time
 from urllib.error import HTTPError
 
 from history_client import safe_text
+from profile_client import snapshot
 from shortlist_client import display_url, freshness_label, match_labels, skill_detail_labels, work_labels
 
 # Separate namespace: never consume Resumetto's existing vf:/va: callbacks.
@@ -117,6 +118,19 @@ class ShortlistFeedbackSession:
             return {"matching_state": state, "cards": cards,
                     "matching_cycle": raw.get("matching_cycle"),
                     "automatic_matching_attempt": raw.get("automatic_matching_attempt")}
+
+    def load_profile(self):
+        """Explicit read only; never expose the version or candidate credential."""
+        try:
+            raw = self._api.request("GET", "/profile")
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status == 404:
+                return {"status": "profile_required"}
+            raise
+        current, _ = snapshot(raw)
+        return {"status": "profile", "profile": current}
 
     def load_dismissed(self):
         """Review negative ratings, not a list of currently open vacancies."""
