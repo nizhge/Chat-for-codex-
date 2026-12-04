@@ -382,6 +382,42 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         with store.db() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
 
+        # Settings are a separate, explicit, version-bound action.
+        u, m = update()
+        await h.open(u, Obj(args=["settings"]))
+        self.assertIn("Current matching settings.", m.reply_text.call_args.args[0])
+        buttons = {row[0]["text"]: row[0]["callback_data"]
+                   for row in m.reply_text.call_args.kwargs["reply_markup"]}
+        self.assertIn("Save: pause matching", buttons)
+        self.assertNotIn(before["a"]["profile_version"], m.reply_text.call_args.args[0])
+        token = buttons["Save: remote"]
+        u, m = update(actor=2, callback=token)
+        await h.callback(u, None)
+        self.assertIn("button expired", m.reply_text.call_args.args[0])
+        self.assertEqual(store.get_profile("b"), before["b"])
+        self.assertEqual(store.get_profile("a"), before["a"])
+        # A concurrent profile write must invalidate this old screen.
+        store.save_profile("a", dict(before["a"]["profile"], mode="hybrid"))
+        concurrent = store.get_profile("a")
+        u, m = update(callback=token)
+        await h.callback(u, None)
+        self.assertIn("Settings changed", m.reply_text.call_args.args[0])
+        self.assertEqual(store.get_profile("a"), concurrent)
+        u, m = update()
+        await h.open(u, Obj(args=["settings"]))
+        buttons = {row[0]["text"]: row[0]["callback_data"]
+                   for row in m.reply_text.call_args.kwargs["reply_markup"]}
+        u, m = update(callback=buttons["Save: pause matching"])
+        await h.callback(u, None)
+        self.assertIn("Settings saved", m.reply_text.call_args.args[0])
+        self.assertEqual(store.get_profile("a")["profile"],
+                         dict(concurrent["profile"], paused=True))
+        self.assertEqual(store.get_profile("b"), before["b"])
+        u, m = update(callback=buttons["Save: remote"])
+        await h.callback(u, None)
+        self.assertIn("button expired", m.reply_text.call_args.args[0])
+        self.assertEqual(store.get_profile("a")["profile"]["mode"], "hybrid")
+
     async def test_http_navigation_recovers_shrunk_page_and_invalidates_old_ratings(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

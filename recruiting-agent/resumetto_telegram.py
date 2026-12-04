@@ -192,11 +192,14 @@ def render_view(view, lang, button, markup, *, page=1):
     return message, markup(rows)
 
 
-def render_profile(profile, lang):
+def render_profile(profile, lang, *, editable=False):
     """Bound the preview; disclose omitted terms and never imply a full list."""
     ru = lang == "ru"
-    lines = ["Текущие предпочтения (только просмотр)." if ru else
-             "Current preferences (read-only)."]
+    if editable:
+        lines = ["Текущие настройки подбора." if ru else "Current matching settings."]
+    else:
+        lines = ["Текущие предпочтения (только просмотр)." if ru else
+                 "Current preferences (read-only)."]
     labels = ("Должности", "Навыки", "Локации") if ru else ("Roles", "Skills", "Locations")
     for key, label in zip(("roles", "skills", "locations"), labels):
         values = profile[key]
@@ -232,7 +235,7 @@ def render_settings(view, lang, button, markup):
         "onsite": ("Сохранить: офис", "Save: onsite"),
     }
     idx = 0 if lang == "ru" else 1
-    text = render_profile(profile, lang) + "\n" + (
+    text = render_profile(profile, lang, editable=True) + "\n" + (
         "Выберите одно изменение. Нажатие сохранит его; остальные поля останутся прежними.",
         "Choose one change. Pressing a button saves it; other fields remain unchanged.")[idx]
     rows = [[button(labels[action][idx], callback_data=data)] for action, data in buttons.items()]
