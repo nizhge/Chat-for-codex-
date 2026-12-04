@@ -26,12 +26,18 @@ TEXT = {
     "off": ("Опросы отключены.", "Optional surveys disabled."),
     "saved": ("Спасибо, оценка сохранена.", "Thanks, rating saved."),
     "reason_saved": ("Спасибо, причина сохранена.", "Thanks, reason saved."),
+    "uncertain": ("Сохранение не подтверждено. Можно проверить его без повторной отправки.",
+                  "Save unconfirmed. You can check it without resending the answer."),
+    "closed_unknown": ("Проверка закрыта. Сохранение не подтверждено.",
+                       "Check closed. Save remains unconfirmed."),
 }
 LABELS = {
     "enable": ("Разрешить", "Allow"),
     "decline": ("Не сейчас", "Not now"),
     "skip": ("Пропустить", "Skip"),
     "off": ("Отключить опросы", "Disable surveys"),
+    "check": ("Проверить сохранение", "Check save"),
+    "close": ("Закрыть проверку", "Close check"),
 }
 for code in REASONS:
     LABELS[code] = (REASONS_RU[code], code.replace("_", " ").capitalize())
@@ -59,6 +65,8 @@ class SurveyButtons:
         if not self.session.preferences():
             self.session.clear()
             return self._view("consent", ("enable", "decline"))
+        if self.session.uncertain is not None:
+            return self._uncertain()
         pending = self.session.pending
         if (previous and self.clock() < previous[4] and pending
                 and pending[:2] == (previous[0], previous[3])
@@ -71,6 +79,35 @@ class SurveyButtons:
         if prompt.get("area") != "overall" or prompt.get("question_key") != "satisfaction.overall":
             raise ValueError("Unexpected question")
         return self._view("rating", ("1", "2", "3", "4", "5", "skip", "off"), generation)
+
+    def _uncertain(self):
+        return self._view("uncertain", ("check", "close", "off"))
+
+    def _rating_saved(self, item):
+        if item:
+            generation, follow = item
+            codes = follow.get("reason_codes")
+            if (isinstance(codes, list) and codes
+                    and all(isinstance(code, str) and code in REASONS for code in codes)
+                    and len(codes) == len(set(codes))):
+                return self._view("reason", tuple(codes) + ("skip", "off"), generation)
+        return self._view("saved", ("off",))
+
+    def _recover(self):
+        data = self.session.uncertain
+        if data is None:
+            return {"status": "reopen"}
+        is_reason = "reason" in data
+        try:
+            # POST receipt is a lookup, never a replay of the answer.
+            confirmed, follow = self.session.recover_answer()
+        except Exception:
+            return self._uncertain()
+        if not confirmed:
+            return self._uncertain()
+        if is_reason:
+            return self._view("reason_saved", ("off",))
+        return self._rating_saved(follow)
 
     def submit(self, data):
         match = CALLBACK.fullmatch(data) if isinstance(data, str) and len(data) <= 64 else None
@@ -94,20 +131,30 @@ class SurveyButtons:
             if self.session.consent(False).get("enabled") is not False:
                 return {"status": "unconfirmed"}
             return self._view("off")
+        if phase == "uncertain":
+            if action == "check":
+                return self._recover()
+            if action == "close":
+                self.session.clear()
+                return self._view("closed_unknown")
         if action == "skip":
             self.session.skip()
             return self._view("skipped")
         if phase == "rating":
-            item = self.session.rate(generation, int(action))
-            if item:
-                next_generation, follow = item
-                codes = follow.get("reason_codes")
-                if (isinstance(codes, list) and codes and len(codes) == len(set(codes))
-                        and all(code in REASONS for code in codes)):
-                    return self._view("reason", tuple(codes) + ("skip", "off"), next_generation)
-            return self._view("saved", ("off",))
+            try:
+                item = self.session.rate(generation, int(action))
+            except Exception:
+                if self.session.uncertain is not None:
+                    return self._uncertain()
+                raise
+            return self._rating_saved(item)
         if phase == "reason":
-            self.session.reason(generation, action)
+            try:
+                self.session.reason(generation, action)
+            except Exception:
+                if self.session.uncertain is not None:
+                    return self._uncertain()
+                raise
             return self._view("reason_saved", ("off",))
         return {"status": "invalid"}
 

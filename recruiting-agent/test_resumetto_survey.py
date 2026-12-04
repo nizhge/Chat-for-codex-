@@ -101,3 +101,64 @@ class SurveyTelegramTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Disable surveys", choices)
         with self.store.db() as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 0)
+
+    async def test_lost_rating_and_reason_responses_recover_without_replay(self):
+        api = self.grants[1].api
+        request = api.request
+        writes, receipts = [], []
+        def flaky(method, path, data=None):
+            if path == "/satisfaction":
+                writes.append(dict(data))
+                request(method, path, data)
+                raise TimeoutError("synthetic lost answer response")
+            if path == "/satisfaction/receipt":
+                receipts.append(dict(data))
+                if len(receipts) == 1:
+                    raise TimeoutError("synthetic lost receipt response")
+            return request(method, path, data)
+        api.request = flaky
+        _, consent = await self.open()
+        _, rating = await self.click(consent["Allow"])
+        text, check = await self.click(rating["2"])
+        self.assertIn("unconfirmed", text)
+        text, _ = await self.click(check["Check save"], actor=2)
+        self.assertIn("stale", text)
+        self.assertEqual(len(receipts), 0)
+        _, reopened = await self.open()
+        text, _ = await self.click(check["Check save"])
+        self.assertIn("stale", text)
+        text, retry = await self.click(reopened["Check save"])
+        self.assertIn("unconfirmed", text)
+        self.assertEqual(len(writes), 1)
+        text, reason = await self.click(retry["Check save"])
+        self.assertIn("rating saved", text)
+        text, check = await self.click(reason["Missing feature"])
+        self.assertIn("unconfirmed", text)
+        text, _ = await self.click(check["Check save"])
+        self.assertIn("reason saved", text)
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(len(receipts), 3)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_reasons").fetchone()[0], 1)
+
+    async def test_missing_receipt_stays_unknown_and_close_does_not_replay(self):
+        api = self.grants[1].api
+        request = api.request
+        writes = []
+        def lost(method, path, data=None):
+            if path == "/satisfaction":
+                writes.append(dict(data))
+                raise TimeoutError("synthetic request not delivered")
+            return request(method, path, data)
+        api.request = lost
+        _, consent = await self.open()
+        _, rating = await self.click(consent["Allow"])
+        _, check = await self.click(rating["5"])
+        text, retry = await self.click(check["Check save"])
+        self.assertIn("unconfirmed", text)
+        text, _ = await self.click(retry["Close check"])
+        self.assertIn("remains unconfirmed", text)
+        self.assertEqual(len(writes), 1)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 0)
