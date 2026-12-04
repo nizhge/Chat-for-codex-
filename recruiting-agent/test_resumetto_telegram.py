@@ -454,6 +454,58 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("button expired", m.reply_text.call_args.args[0])
         self.assertEqual(store.get_profile("a")["profile"]["mode"], "hybrid")
 
+    async def test_http_terms_cancel_conflict_and_save(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["analyst"], "skills": ["python"]})
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        grants = {1: BindingGrant(1, "a"*64, CandidateAPI(origin, "a"*32)),
+                  2: BindingGrant(2, "b"*64, CandidateAPI(origin, "b"*32))}
+        h = self.handlers(AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True))
+        before = {a: store.get_profile(a) for a in ("a", "b")}
+
+        async def preview():
+            u, m = update()
+            await h.open(u, Obj(args=["skills", "SQL"]))
+            self.assertIn("replace entire list", m.reply_text.call_args.args[0])
+            return {row[0]["text"]: row[0]["callback_data"]
+                    for row in m.reply_text.call_args.kwargs["reply_markup"]}
+
+        async def press(token, actor=1):
+            u, m = update(actor=actor, callback=token)
+            await h.callback(u, None)
+            return m.reply_text.call_args.args[0]
+
+        buttons = await preview()
+        self.assertIn("button expired", await press(buttons["Cancel"], actor=2))
+        self.assertIn("Change cancelled", await press(buttons["Cancel"]))
+        self.assertIn("button expired", await press(buttons["Save replacement"]))
+        self.assertEqual(before, {a: store.get_profile(a) for a in ("a", "b")})
+        buttons = await preview()
+        store.save_profile("a", dict(before["a"]["profile"], mode="hybrid"))
+        concurrent = store.get_profile("a")
+        self.assertIn("Settings changed", await press(buttons["Save replacement"]))
+        self.assertEqual(store.get_profile("a"), concurrent)
+        buttons = await preview()
+        self.assertIn("Settings saved", await press(buttons["Save replacement"]))
+        saved = store.get_profile("a")
+        self.assertEqual(saved["profile"], dict(concurrent["profile"], skills=["sql"]))
+        self.assertNotEqual(saved["profile_version"], concurrent["profile_version"])
+        self.assertIn("button expired", await press(buttons["Cancel"]))
+        self.assertEqual(store.get_profile("a"), saved)
+        self.assertEqual(store.get_profile("b"), before["b"])
+
     async def test_http_navigation_recovers_shrunk_page_and_invalidates_old_ratings(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

@@ -95,3 +95,22 @@ class ProfileActionsTests(unittest.TestCase):
         self.actions.preview_terms("roles", "-")
         self.assertEqual(self.actions.submit(view["callback"]), "reopen_settings")
         self.assertEqual(self.api.request.call_count, 3)
+
+    def test_terms_cancel_consumes_preview_without_write(self):
+        view = self.actions.preview_terms("skills", "sql")
+        self.assertNotEqual(view["callback"], view["cancel_callback"])
+        self.assertEqual(self.actions.submit(view["cancel_callback"]), "settings_cancelled")
+        self.assertEqual(self.actions.submit(view["callback"]), "reopen_settings")
+        self.assertEqual(self.actions.submit(view["cancel_callback"]), "reopen_settings")
+        self.api.request.assert_called_once_with("GET", "/profile")
+
+    def test_cancel_is_version_of_view_bound_and_expires(self):
+        old = self.actions.preview_terms("skills", "sql")
+        new = self.actions.preview_terms("skills", "analytics")
+        self.assertEqual(self.actions.submit(old["cancel_callback"]), "reopen_settings")
+        self.assertEqual(self.actions.submit(new["cancel_callback"]), "settings_cancelled")
+        expired = self.actions.preview_terms("skills", "sql")
+        self.now += 600
+        self.assertEqual(self.actions.submit(expired["cancel_callback"]), "reopen_settings")
+        self.assertEqual(self.actions.submit(expired["callback"]), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 3)

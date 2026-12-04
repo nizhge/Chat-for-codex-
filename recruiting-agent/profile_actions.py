@@ -78,10 +78,15 @@ class ProfileActions:
             if current[field] == values:
                 return {"status": "terms_unchanged"}
             token = secrets.token_hex(12)
-            self._pending[token] = (dict(current, **{field: list(values)}), version)
+            cancel = secrets.token_hex(12)
+            if cancel == token:
+                raise ValueError("Callback collision")
+            self._pending = {token: (dict(current, **{field: list(values)}), version),
+                             cancel: (None, version)}
             self._expires = self._clock() + 600
             return {"status": "terms_preview", "field": field, "terms": values,
-                    "previous_count": len(current[field]), "callback": "raf:profile:" + token}
+                    "previous_count": len(current[field]), "callback": "raf:profile:" + token,
+                    "cancel_callback": "raf:profile:" + cancel}
 
     def submit(self, data):
         match = CALLBACK.fullmatch(data) if isinstance(data, str) else None
@@ -96,6 +101,8 @@ class ProfileActions:
             # Any selected change consumes the entire view, including on failure.
             self._pending.clear()
             proposed, version = item
+            if proposed is None:
+                return "settings_cancelled"
             try:
                 saved, saved_version = snapshot(self._api.request("PUT", "/profile/preferences", {
                     "profile": proposed, "expected_profile_version": version}))

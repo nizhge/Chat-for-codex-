@@ -30,6 +30,8 @@ STATUS = {
                      "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, undo or survey."),
     "invalid_terms": ("Укажите список через запятую без пустых элементов; - очищает навыки или локации. Слишком длинный список измените в терминале.",
                       "Enter comma-separated terms without empty items; - clears skills or locations. Use the terminal for very long lists."),
+    "settings_cancelled": ("Изменение отменено. Ничего не сохранено.",
+                           "Change cancelled. Nothing was saved."),
     "terms_unchanged": ("Изменений нет. Ничего не сохранено.", "No changes. Nothing was saved."),
     "settings_saved": ("Настройки сохранены. Проверьте /agent_matches settings; подбор обновится в следующем цикле.",
                        "Settings saved. Check /agent_matches settings; matching will update on the next cycle."),
@@ -248,12 +250,15 @@ def render_settings(view, lang, button, markup):
 def render_terms_preview(view, lang, button, markup):
     field, terms = view["field"], view["terms"]
     count, token = view["previous_count"], view["callback"]
+    cancel = view["cancel_callback"]
     if (field not in TERM_FIELDS or not isinstance(terms, list) or len(terms) > 50
             or (field == "roles" and not terms)
             or any(not isinstance(v, str) or not v or len(v) > 100 or not v.isprintable()
                    for v in terms)
             or type(count) is not int or not 0 <= count <= 50
-            or not isinstance(token, str) or not PROFILE_CALLBACK.fullmatch(token)):
+            or not isinstance(token, str) or not PROFILE_CALLBACK.fullmatch(token)
+            or not isinstance(cancel, str) or not PROFILE_CALLBACK.fullmatch(cancel)
+            or cancel == token):
         raise ValueError("Invalid terms preview")
     ru = lang == "ru"
     label = dict(zip(TERM_FIELDS, ("Должности", "Навыки", "Локации") if ru else
@@ -261,12 +266,13 @@ def render_terms_preview(view, lang, button, markup):
     lines = [(f"{label}: полная замена ({count} → {len(terms)})." if ru else
               f"{label}: replace entire list ({count} → {len(terms)}).")]
     lines.extend([f"• {v}" for v in terms] or ["Пустой список" if ru else "Empty list"])
-    lines.append("Остальные поля не меняются. Не нажимайте для отмены. Кнопка действует 10 минут." if ru else
-                 "Other fields stay unchanged. Ignore to cancel. Button expires in 10 minutes.")
+    lines.append("Остальные поля не меняются. Кнопки действуют 10 минут." if ru else
+                 "Other fields stay unchanged. Buttons expire in 10 minutes.")
     text = "\n".join(lines)
     if len(text.encode("utf-16-le")) // 2 > 4096:
         raise ValueError("Terms preview exceeds Telegram limit")
-    return text, markup([[button("Сохранить замену" if ru else "Save replacement", callback_data=token)]])
+    return text, markup([[button("Сохранить замену" if ru else "Save replacement", callback_data=token)],
+                         [button("Отменить" if ru else "Cancel", callback_data=cancel)]])
 
 
 def render_dismissed(cards, lang, button, markup):
