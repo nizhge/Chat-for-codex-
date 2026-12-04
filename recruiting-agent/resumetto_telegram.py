@@ -31,6 +31,8 @@ STATUS = {
                      "The shortlist changed. Showing the first page."),
     "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
                "This button is stale. Reopen /agent_matches."),
+    "reopen_survey": ("Кнопка опроса устарела. Откройте /agent_matches survey заново.",
+                      "This survey button is stale. Reopen /agent_matches survey."),
     "reopen_dismissed": ("Кнопка устарела. Откройте /agent_matches undo заново.",
                          "This button is stale. Reopen /agent_matches undo."),
     "unconfirmed": ("Сохранение не подтверждено. Не отправляйте оценку повторно автоматически.",
@@ -263,6 +265,8 @@ class TelegramFeedbackHandlers:
 
     async def _survey_result(self, message, result):
         if not isinstance(result, dict) or result.get("status") != "survey":
+            if isinstance(result, dict) and result.get("status") == "reopen":
+                result = {"status": "reopen_survey"}
             await self._status(message, result)
             return
         try:
