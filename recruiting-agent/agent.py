@@ -199,15 +199,22 @@ def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True, 
     return [r for r in p["roles"] if matches(r)]
 
 
+def location_keys(values):
+    # Canonical equivalence only: no accent stripping, aliases or prefix matching.
+    # Keep stored terms and snapshots unchanged.
+    return {unicodedata.normalize("NFC", value) for value in values}
+
+
 def features(p, j):
     if p["mode"] != "any" and j["mode"] != p["mode"]:
         return None
     if p["locations"]:
+        locations = location_keys(p["locations"])
         if j["mode"] == "remote":
             allowed = j.get("remote_locations")
-            if allowed is not None and not set(p["locations"]).intersection(allowed):
+            if allowed is not None and not locations.intersection(location_keys(allowed)):
                 return None
-        elif j["location"] not in p["locations"]:
+        elif not locations.intersection(location_keys([j["location"]])):
             return None
     roles = matched_roles(p, j)
     matched = sorted(set(p["skills"]) & set(j["skills"]))

@@ -578,6 +578,68 @@ class RecruitingTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             job(dict(self.j, mode="hybrid", remote_locations=["Germany"]), "demo")
 
+    def test_canonical_locations_keep_explicit_eligibility_and_mode_filters(self):
+        cases = (
+            (["São Paulo"], "onsite", "Sa\u0303o Paulo", None, True),
+            (["Sa\u0303o Paulo"], "hybrid", "São Paulo", None, True),
+            (["Québec"], "remote", "Canada", ["Que\u0301bec"], True),
+            (["Que\u0301bec"], "remote", "Canada", ["Québec"], True),
+            (["Québec"], "remote", "Québec", ["France"], False),
+            (["Québec"], "remote", "France", None, True),
+            (["Québec"], "remote", "Canada", ["Quebec"], False),
+            (["São Paulo"], "onsite", "Sao Paulo", None, False),
+            (["São Paulo"], "onsite", "São Paulo State", None, False),
+            (["Paris"], "onsite", "Ｐａｒｉｓ", None, False),
+            (["France", "Québec"], "remote", "Canada", ["France", "Ontario"], True),
+            ([], "remote", "Canada", ["France"], True),
+            (["São Paulo"], "onsite", "São Paulo", None, True),
+            (["Québec"], "remote", "Canada", ["Québec"], True),
+        )
+        for locations, mode, location, allowed, expected in cases:
+            with self.subTest(locations=locations, mode=mode, location=location, allowed=allowed):
+                p = profile(dict(self.p, mode="any", locations=locations))
+                raw = dict(self.j, mode=mode, location=location)
+                if allowed is not None:
+                    raw["remote_locations"] = allowed
+                j = job(raw, "demo")
+                result = features(p, j)
+                self.assertEqual(result is not None, expected)
+                if expected:
+                    self.assertEqual(result[0], ["role:product manager", "skill:python"])
+                    self.assertAlmostEqual(result[1], .815)
+                    self.assertEqual(result[2], ["python"])
+                wrong_mode = "remote" if mode == "onsite" else "onsite"
+                self.assertIsNone(features(dict(p, mode=wrong_mode), j))
+
+    def test_canonical_location_upgrade_preserves_existing_identity_and_rating(self):
+        self.s.save_profile("alice", dict(self.p, mode="any", locations=["Québec"]))
+        self.s.save_profile("bob", dict(self.p, mode="any", locations=["France"]))
+        self.s.ingest("demo", [
+            dict(self.j, remote_locations=["Québec"]),
+            dict(self.j, id="remote", remote_locations=["Que\u0301bec"]),
+            dict(self.j, id="onsite", mode="onsite", location="Que\u0301bec"),
+            dict(self.j, id="excluded", location="Québec", remote_locations=["France"]),
+        ])
+        def by_job(store, user):
+            return {r["job"]["id"]: r["recommendation_id"] for r in store.recommendations(user)}
+        # Exact pre-upgrade geography keys; all other ranking inputs unchanged.
+        with patch("agent.location_keys", side_effect=set):
+            self.s.refresh()
+        before = by_job(self.s, "alice")
+        self.assertEqual(set(before), {"demo:one"})
+        self.s.feedback("alice", {"recommendation_id": before["demo:one"], "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted, "alice")
+        self.assertEqual(set(after), {"demo:one", "demo:remote", "demo:onsite"})
+        self.assertEqual(after["demo:one"], before["demo:one"])
+        self.assertEqual(set(by_job(restarted, "bob")), {"demo:excluded"})
+        with restarted.db() as db:
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?",
+                                        ("alice",)).fetchone()[0], before["demo:one"])
+        restarted.refresh()
+        self.assertEqual(by_job(restarted, "alice"), after)
+
     def test_remote_restriction_source_edit_invalidates_and_preserves_history(self):
         self.s.save_profile("alice", dict(self.p, locations=["Germany"]))
         self.s.save_profile("bob", dict(self.p, locations=["Canada"]))
