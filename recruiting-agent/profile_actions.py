@@ -60,9 +60,11 @@ class ProfileActions:
             self._pending.clear()
             proposed, version = item
             try:
-                saved, _ = snapshot(self._api.request("PUT", "/profile/preferences", {
+                saved, saved_version = snapshot(self._api.request("PUT", "/profile/preferences", {
                     "profile": proposed, "expected_profile_version": version}))
-                return "settings_saved" if saved == proposed else "settings_unconfirmed"
+                # Every button changes a field, so a confirmed save must rotate the version.
+                return ("settings_saved" if saved == proposed and saved_version != version
+                        else "settings_unconfirmed")
             except HTTPError as exc:
                 status = exc.code
                 exc.close()

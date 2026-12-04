@@ -55,3 +55,14 @@ class ProfileActionsTests(unittest.TestCase):
         self.actions.clear()
         self.assertEqual(self.actions.submit(view["buttons"]["pause"]), "reopen_settings")
         self.assertEqual(self.api.request.call_count, 3)
+
+    def test_changed_profile_requires_rotated_receipt_version(self):
+        for action, proposed in (("pause", dict(self.profile, paused=True)),
+                                 ("hybrid", dict(self.profile, mode="hybrid"))):
+            with self.subTest(action=action):
+                self.api.request.return_value = {"profile": self.profile, "profile_version": "a" * 64}
+                token = self.actions.open()["buttons"][action]
+                self.api.request.return_value = {"profile": proposed, "profile_version": "a" * 64}
+                self.assertEqual(self.actions.submit(token), "settings_unconfirmed")
+                self.assertEqual(self.actions.submit(token), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 4)
