@@ -6,7 +6,7 @@ The host supplies a trusted bridge and its authoritative consent-aware resolver.
 """
 import re
 
-from resumetto_feedback_adapter import ACTIONS, CALLBACK, STATES
+from resumetto_feedback_adapter import ACTIONS, CALLBACK, RETRACT, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
@@ -23,12 +23,16 @@ class PageOutOfRange(ValueError):
 
 STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
+    "retracted": ("Оценка удалена. Вакансия может вернуться после обновления, если актуальна и подходит.",
+                  "Rating removed. The vacancy may return after refresh if eligible and fresh."),
     "invalid_page": ("Используйте /agent_matches или /agent_matches 1–6.",
                      "Use /agent_matches or /agent_matches 1–6."),
     "page_missing": ("Список изменился. Показана первая страница.",
                      "The shortlist changed. Showing the first page."),
     "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
                "This button is stale. Reopen /agent_matches."),
+    "reopen_dismissed": ("Кнопка устарела. Откройте /agent_matches undo заново.",
+                         "This button is stale. Reopen /agent_matches undo."),
     "unconfirmed": ("Сохранение не подтверждено. Не отправляйте оценку повторно автоматически.",
                     "Save unconfirmed. Do not automatically resubmit the rating."),
     "invalid": ("Кнопка недействительна.", "Invalid button."),
@@ -115,6 +119,8 @@ def render_view(view, lang, button, markup, *, page=1):
     idx = 0 if lang == "ru" else 1
     lines = [("Подбор агента. Открытость вакансий независимо не проверена.",
               "Agent shortlist. Vacancy availability is not independently verified.")[idx]]
+    lines.append(("Отменить отрицательную оценку: /agent_matches undo.",
+                  "Remove a negative rating: /agent_matches undo.")[idx])
     lines.extend(cycle_labels(view.get("matching_cycle"), state, lang))
     lines.extend(attempt_labels(view.get("automatic_matching_attempt"), state, lang))
     pages = max(1, (len(cards) + MAX_VISIBLE - 1) // MAX_VISIBLE)
@@ -173,6 +179,29 @@ def render_view(view, lang, button, markup, *, page=1):
     return message, markup(rows)
 
 
+def render_dismissed(cards, lang, button, markup):
+    if not isinstance(cards, list) or len(cards) > 30:
+        raise ValueError("Invalid dismissed ratings")
+    ru = lang == "ru"
+    lines = ["Последние отрицательные оценки, не список открытых вакансий." if ru else
+             "Recent negative ratings, not a list of open vacancies."]
+    rows, seen = [], set()
+    for i, card in enumerate(cards, 1):
+        if not isinstance(card, dict):
+            raise ValueError("Invalid rating card")
+        data = card.get("callback")
+        match = CALLBACK.fullmatch(data) if isinstance(data, str) and len(data) <= 64 else None
+        if not match or match[1] != RETRACT or match[2] in seen:
+            raise ValueError("Invalid retraction callback")
+        seen.add(match[2])
+        lines.append(f"{i}. {bounded_text(card.get('title'), 45)} / {bounded_text(card.get('company'), 45)}")
+        rows.append([button(f"{i}. " + ("Удалить оценку" if ru else "Remove rating"),
+                            callback_data=data)])
+    if not cards:
+        lines.append("Нет отрицательных оценок." if ru else "No negative ratings.")
+    return "\n".join(lines), markup(rows) if rows else None
+
+
 class TelegramFeedbackHandlers:
     """Explicit private-chat actions only; no delivery retries or parse mode."""
     def __init__(self, bridge, *, lang, button, markup):
@@ -207,6 +236,18 @@ class TelegramFeedbackHandlers:
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
         args = getattr(context, "args", None)
+        if args == ["undo"]:
+            result = await self.bridge.open_dismissed(**identity)
+            if not isinstance(result, dict) or result.get("status") != "dismissed":
+                await self._status(message, result)
+                return
+            try:
+                text, keyboard = render_dismissed(result.get("cards"), self.lang, self.button, self.markup)
+            except (ValueError, TypeError, KeyError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text, keyboard)
+            return
         if args == ["survey"]:
             await self._survey_result(message, await self.bridge.open_survey(**identity))
             return
@@ -286,6 +327,9 @@ class TelegramFeedbackHandlers:
         if data.startswith("raf:survey:"):
             await self._survey_result(message, result)
         else:
+            if (data.startswith("raf:retract:") and isinstance(result, dict)
+                    and result.get("status") == "reopen"):
+                result = {"status": "reopen_dismissed"}
             await self._status(message, result)
 
 

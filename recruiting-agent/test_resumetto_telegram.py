@@ -12,7 +12,7 @@ from agent import Store, handler
 from resumetto_binding import BindingGrant, LinkedCandidateResolver
 from resumetto_bot_bridge import AsyncFeedbackBridge
 from resumetto_feedback_adapter import ACTIONS
-from resumetto_telegram import TelegramFeedbackHandlers, install, render_view
+from resumetto_telegram import TelegramFeedbackHandlers, install, render_view, render_dismissed
 from survey_client import CandidateAPI
 
 
@@ -109,6 +109,20 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(all(b["text"].endswith(label) for b in displayed))
                 self.assertTrue(all(len(row) <= 2 for row in rows))
                 self.assertTrue(all(len(b["callback_data"].encode()) <= 64 for b in displayed))
+
+    def test_dismissed_render_is_bounded_and_rejects_forged_actions(self):
+        cards = [{"title": "😀" * 200, "company": "😀" * 200,
+                  "callback": "raf:retract:" + f"{i:024x}"} for i in range(30)]
+        for lang in ("en", "ru"):
+            message, rows = render_dismissed(cards, lang, button, list)
+            self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+            self.assertEqual(len(rows), 30)
+            self.assertTrue(all(len(row[0]["callback_data"].encode()) <= 64 for row in rows))
+        self.assertIsNone(render_dismissed([], "en", button, list)[1])
+        with self.assertRaises(ValueError):
+            render_dismissed(cards + cards[:1], "en", button, list)
+        with self.assertRaises(ValueError):
+            render_dismissed([dict(cards[0], callback="raf:good:" + "a" * 24)], "en", button, list)
 
     def test_explanations_are_localized_bounded_and_plain_text(self):
         cards = view(5)
@@ -321,6 +335,22 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
                              [("a", 0, "wrong_skills")])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
         self.assertEqual(len(store.recommendations("b")), 1)
+        # The dismissed view and explicit removal use the same authorized bridge.
+        u, m = update()
+        await h.open(u, Obj(args=["undo"]))
+        self.assertIn("not a list of open vacancies", m.reply_text.call_args.args[0])
+        undo = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+        u, m = update(actor=2, callback=undo)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        u, m = update(callback=undo)
+        await h.callback(u, None)
+        self.assertIn("Rating removed", m.reply_text.call_args.args[0])
+        u, m = update(callback=undo)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        with store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
 
     async def test_http_navigation_recovers_shrunk_page_and_invalidates_old_ratings(self):
         tmp = tempfile.TemporaryDirectory()

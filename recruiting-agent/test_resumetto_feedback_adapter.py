@@ -86,6 +86,40 @@ class FeedbackAdapterTests(unittest.TestCase):
                              ("a", 0, "wrong_skills"))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
 
+    def test_dismissed_retraction_is_scoped_versioned_and_one_shot(self):
+        a, b = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.b)
+        old = a.load()["cards"][0]["callbacks"]
+        self.assertEqual(a.submit(old["good"].replace("raf:good:", "raf:retract:")), "invalid")
+        self.assertEqual(a.submit(old["wrong_skills"]), "saved")
+        self.assertEqual(b.load_dismissed(), [])
+        card = a.load_dismissed()[0]
+        token = card["callback"]
+        self.assertEqual(b.submit(token), "reopen")
+        self.assertEqual(a.submit(token.replace("raf:retract:", "raf:good:")), "invalid")
+        self.assertEqual(a.submit(token), "retracted")
+        self.assertEqual(a.submit(token), "reopen")
+        self.assertEqual(a.load_dismissed(), [])
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
+
+    def test_dismissed_stale_version_and_uncertain_write(self):
+        a, competing = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.a)
+        self.assertEqual(a.submit(a.load()["cards"][0]["callbacks"]["not_fit"]), "saved")
+        old = a.load_dismissed()[0]["callback"]
+        self.assertEqual(competing.submit(competing.load_dismissed()[0]["callback"]), "retracted")
+        self.store.refresh()
+        self.assertEqual(competing.submit(competing.load()["cards"][0]["callbacks"]["other"]), "saved")
+        self.assertEqual(a.submit(old), "reopen")
+        api = Mock()
+        api.request.side_effect = [self.a.request("GET", "/feedback/dismissed"), OSError("lost reply")]
+        session = ShortlistFeedbackSession(api)
+        token = session.load_dismissed()[0]["callback"]
+        self.assertEqual(session.submit(token), "unconfirmed")
+        self.assertEqual(session.submit(token), "reopen")
+        self.assertEqual(api.request.call_count, 2)
+        self.assertEqual(api.request.call_args.args[:2], ("POST", "/feedback/retract-rating"))
+
     def test_expiry_refresh_and_restart_do_not_reuse_callbacks(self):
         stamp = [100]
         a = ShortlistFeedbackSession(self.a, clock=lambda: stamp[0])

@@ -7,7 +7,7 @@ candidate resolver. No identity or credential is accepted from callback data.
 import asyncio
 from dataclasses import dataclass
 
-from resumetto_feedback_adapter import ACTIONS, CALLBACK, ShortlistFeedbackSession
+from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, RETRACT, ShortlistFeedbackSession
 from resumetto_survey import CALLBACK as SURVEY_CALLBACK, OPEN as SURVEY_OPEN, SurveyButtons
 
 
@@ -47,6 +47,8 @@ class AsyncFeedbackBridge:
                 return {"status": "not_linked"}
             if callback is None:
                 return {"status": "opened", "view": binding.session.load()}
+            if callback == DISMISSED_OPEN:
+                return {"status": "dismissed", "cards": binding.session.load_dismissed()}
             if callback == SURVEY_OPEN or callback.startswith("raf:survey:"):
                 if not isinstance(binding.survey, SurveyButtons):
                     return {"status": "unavailable"}
@@ -56,7 +58,7 @@ class AsyncFeedbackBridge:
             return {"status": binding.session.submit(callback)}
         except Exception:
             # No exception details, IDs, or credentials in user-visible output.
-            return {"status": "unavailable" if callback is None else "unconfirmed"}
+            return {"status": "unavailable" if callback is None or callback == DISMISSED_OPEN else "unconfirmed"}
 
     async def _run(self, actor_id, chat_id, chat_type, callback):
         if not self._enabled:
@@ -83,6 +85,10 @@ class AsyncFeedbackBridge:
         """Call only after explicit selection of the agent shortlist."""
         return await self._run(actor_id, chat_id, chat_type, None)
 
+    async def open_dismissed(self, *, actor_id, chat_id, chat_type):
+        """Explicit read of the candidate's own negative ratings."""
+        return await self._run(actor_id, chat_id, chat_type, DISMISSED_OPEN)
+
     async def open_survey(self, *, actor_id, chat_id, chat_type):
         """Only after explicit candidate command; uses shared admission and authorization."""
         return await self._run(actor_id, chat_id, chat_type, SURVEY_OPEN)
@@ -100,6 +106,6 @@ class AsyncFeedbackBridge:
                 return {"status": "invalid"}
             return await self._run(actor_id, chat_id, chat_type, data)
         match = CALLBACK.fullmatch(data) if len(data) <= 64 else None
-        if not match or match[1] not in ACTIONS:
+        if not match or (match[1] not in ACTIONS and match[1] != RETRACT):
             return {"status": "invalid"}
         return await self._run(actor_id, chat_id, chat_type, data)
