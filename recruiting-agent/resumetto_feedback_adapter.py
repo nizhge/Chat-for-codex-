@@ -12,6 +12,7 @@ from urllib.error import HTTPError
 
 from history_client import safe_text
 from profile_client import snapshot
+from profile_actions import ProfileActions
 from shortlist_client import display_url, freshness_label, match_labels, skill_detail_labels, work_labels
 
 # Separate namespace: never consume Resumetto's existing vf:/va: callbacks.
@@ -75,8 +76,10 @@ class ShortlistFeedbackSession:
         self._lock = threading.Lock()
         self._pending = {}
         self._expires = 0
+        self.profile_actions = ProfileActions(api, clock=clock)
 
     def clear(self):
+        self.profile_actions.clear()
         with self._lock:
             self._pending.clear()
 

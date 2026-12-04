@@ -72,6 +72,33 @@ class AsyncBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await bridge.open_profile(**update()), {"status": "unavailable"})
         self.assertTrue(all(c.args == ("GET", "/profile") for c in api.request.call_args_list))
 
+    async def test_settings_reauthorize_and_do_not_cross_sessions(self):
+        api = Mock()
+        p = {"roles": ["analyst"], "skills": [], "locations": [], "mode": "remote", "paused": False}
+        api.request.return_value = {"profile": p, "profile_version": "a" * 64}
+        other = Mock()
+        bindings = {1: CandidateBinding(1, ShortlistFeedbackSession(api)),
+                    2: CandidateBinding(2, ShortlistFeedbackSession(other))}
+        bridge = AsyncFeedbackBridge(bindings.get, enabled=True)
+        view = await bridge.open_settings(**update())
+        token = view["buttons"]["hybrid"]
+        self.assertEqual(await bridge.dispatch_callback(**update(2), data=token),
+                         {"status": "reopen_settings"})
+        other.request.assert_not_called()
+        binding = bindings.pop(1)
+        self.assertEqual(await bridge.dispatch_callback(**update(), data=token),
+                         {"status": "not_linked"})
+        bindings[1] = binding
+        saved = dict(p, mode="hybrid")
+        api.request.return_value = {"profile": saved, "profile_version": "b" * 64}
+        self.assertEqual(await bridge.dispatch_callback(**update(), data=token),
+                         {"status": "settings_saved"})
+        api.request.assert_called_with("PUT", "/profile/preferences", {
+            "profile": saved, "expected_profile_version": "a" * 64})
+        self.assertEqual(await bridge.dispatch_callback(**update(), data=token),
+                         {"status": "reopen_settings"})
+        self.assertEqual(api.request.call_count, 2)
+
     async def test_private_binding_and_one_shot_isolation(self):
         a, b = fake_api(), fake_api()
         bindings = {1: CandidateBinding(1, ShortlistFeedbackSession(a)),

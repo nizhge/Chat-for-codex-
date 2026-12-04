@@ -1,0 +1,57 @@
+"""Synthetic settings actions; no Telegram service or candidate records."""
+import unittest
+from unittest.mock import Mock
+from urllib.error import HTTPError
+
+from profile_actions import ProfileActions
+
+
+class ProfileActionsTests(unittest.TestCase):
+    def setUp(self):
+        self.profile = {"roles": ["analyst"], "skills": ["python"], "locations": ["example"],
+                        "mode": "remote", "paused": False}
+        self.api = Mock()
+        self.api.request.return_value = {"profile": self.profile, "profile_version": "a" * 64}
+        self.now = 10
+        self.actions = ProfileActions(self.api, clock=lambda: self.now)
+
+    def test_explicit_single_change_preserves_other_fields_and_version(self):
+        view = self.actions.open()
+        self.api.request.assert_called_once_with("GET", "/profile")
+        self.assertEqual(set(view["buttons"]), {"pause", "any", "hybrid", "onsite"})
+        self.assertNotIn("profile_version", view)
+        proposed = dict(self.profile, paused=True)
+        self.api.request.return_value = {"profile": proposed, "profile_version": "b" * 64}
+        self.assertEqual(self.actions.submit(view["buttons"]["pause"]), "settings_saved")
+        self.api.request.assert_called_with("PUT", "/profile/preferences", {
+            "profile": proposed, "expected_profile_version": "a" * 64})
+        self.assertEqual(self.actions.submit(view["buttons"]["hybrid"]), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 2)
+
+    def test_expiry_supersession_restart_and_other_session(self):
+        first = self.actions.open()["buttons"]["pause"]
+        second = self.actions.open()["buttons"]["pause"]
+        self.assertEqual(self.actions.submit(first), "reopen_settings")
+        other = ProfileActions(self.api)
+        self.assertEqual(other.submit(second), "reopen_settings")
+        self.now += 600
+        self.assertEqual(self.actions.submit(second), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 2)
+
+    def test_conflict_and_uncertain_receipt_never_retry(self):
+        for error, expected in ((HTTPError("https://example.org", 409, "conflict", {}, None),
+                                  "reopen_settings"), (TimeoutError(), "settings_unconfirmed")):
+            self.api.request.side_effect = None
+            view = self.actions.open()
+            self.api.request.side_effect = error
+            self.assertEqual(self.actions.submit(view["buttons"]["hybrid"]), expected)
+            self.assertEqual(self.actions.submit(view["buttons"]["hybrid"]), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 4)
+
+    def test_mismatched_receipt_and_clear(self):
+        view = self.actions.open()
+        self.assertEqual(self.actions.submit(view["buttons"]["pause"]), "settings_unconfirmed")
+        view = self.actions.open()
+        self.actions.clear()
+        self.assertEqual(self.actions.submit(view["buttons"]["pause"]), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 3)

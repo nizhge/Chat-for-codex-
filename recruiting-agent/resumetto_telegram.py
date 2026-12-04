@@ -10,6 +10,7 @@ from resumetto_feedback_adapter import ACTIONS, CALLBACK, RETRACT, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
+from profile_actions import CALLBACK as PROFILE_CALLBACK
 
 COMMAND = "agent_matches"
 PREFIX = "raf:"
@@ -25,8 +26,14 @@ STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
     "retracted": ("Оценка удалена. Вакансия может вернуться после обновления, если актуальна и подходит.",
                   "Rating removed. The vacancy may return after refresh if eligible and fresh."),
-    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, undo или survey.",
-                     "Use /agent_matches, /agent_matches 1–6, profile, undo or survey."),
+    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, undo или survey.",
+                     "Use /agent_matches, /agent_matches 1–6, profile, settings, undo or survey."),
+    "settings_saved": ("Настройки сохранены. Проверьте /agent_matches settings; подбор обновится в следующем цикле.",
+                       "Settings saved. Check /agent_matches settings; matching will update on the next cycle."),
+    "settings_unconfirmed": ("Сохранение не подтверждено. Откройте /agent_matches settings для проверки.",
+                             "Save unconfirmed. Reopen /agent_matches settings to check."),
+    "reopen_settings": ("Настройки изменились или кнопка устарела. Откройте /agent_matches settings.",
+                        "Settings changed or the button expired. Reopen /agent_matches settings."),
     "profile_required": ("Профиль ещё не создан. Сначала настройте его.",
                          "No profile exists yet. Set up your profile first."),
     "page_missing": ("Список изменился. Показана первая страница.",
@@ -202,9 +209,34 @@ def render_profile(profile, lang):
     lines.append(("Формат: " + modes[profile["mode"]]) if ru else "Mode: " + profile["mode"])
     lines.append(("Подбор приостановлен: " + ("да" if profile["paused"] else "нет")) if ru else
                  "Matching paused: " + ("yes" if profile["paused"] else "no"))
-    lines.append("Длинные значения сокращены. Изменение настроек пока доступно через терминал." if ru else
-                 "Long values are abbreviated. Editing is currently available through the terminal client.")
+    lines.append("Длинные значения сокращены. Изменить формат или паузу: /agent_matches settings. Остальное — через терминал." if ru else
+                 "Long values are abbreviated. Change mode or pause: /agent_matches settings. Other edits use the terminal client.")
     return "\n".join(lines)
+
+
+def render_settings(view, lang, button, markup):
+    profile, buttons = view["profile"], view["buttons"]
+    expected = {"resume" if profile["paused"] else "pause"}
+    expected.update(mode for mode in ("any", "remote", "hybrid", "onsite") if mode != profile["mode"])
+    if (not isinstance(buttons, dict) or set(buttons) != expected
+            or any(not isinstance(v, str) or not PROFILE_CALLBACK.fullmatch(v)
+                   for v in buttons.values())
+            or len(set(buttons.values())) != len(buttons)):
+        raise ValueError("Invalid settings buttons")
+    labels = {
+        "pause": ("Сохранить: пауза", "Save: pause matching"),
+        "resume": ("Сохранить: возобновить", "Save: resume matching"),
+        "any": ("Сохранить: любой формат", "Save: any mode"),
+        "remote": ("Сохранить: удалённый", "Save: remote"),
+        "hybrid": ("Сохранить: гибридный", "Save: hybrid"),
+        "onsite": ("Сохранить: офис", "Save: onsite"),
+    }
+    idx = 0 if lang == "ru" else 1
+    text = render_profile(profile, lang) + "\n" + (
+        "Выберите одно изменение. Нажатие сохранит его; остальные поля останутся прежними.",
+        "Choose one change. Pressing a button saves it; other fields remain unchanged.")[idx]
+    rows = [[button(labels[action][idx], callback_data=data)] for action, data in buttons.items()]
+    return text, markup(rows)
 
 
 def render_dismissed(cards, lang, button, markup):
@@ -275,6 +307,18 @@ class TelegramFeedbackHandlers:
                 await self._status(message, {"status": "unavailable"})
                 return
             await self._reply(message, text)
+            return
+        if args == ["settings"]:
+            result = await self.bridge.open_settings(**identity)
+            if not isinstance(result, dict) or result.get("status") != "settings":
+                await self._status(message, result)
+                return
+            try:
+                text, keyboard = render_settings(result, self.lang, self.button, self.markup)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text, keyboard)
             return
         if args == ["undo"]:
             result = await self.bridge.open_dismissed(**identity)
