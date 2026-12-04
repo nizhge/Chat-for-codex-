@@ -38,3 +38,16 @@ class ProfileClientTests(unittest.TestCase):
             out = self.run_case(["y", "", "", "", "remote", "", "y"], api, "ru")
             self.assertEqual(api.request.call_count, 2)
             self.assertNotIn("Предпочтения сохранены. Подбор обновится в следующем цикле.", out)
+
+    def test_changed_preferences_require_rotated_receipt_version(self):
+        for lang, expected in (("en", "Save unconfirmed. Reopen preferences to check."),
+                               ("ru", "Сохранение не подтверждено. Проверьте настройки заново.")):
+            with self.subTest(lang=lang):
+                api = Mock()
+                api.request.side_effect = [
+                    {"profile": PROFILE, "profile_version": "a" * 64},
+                    {"profile": dict(PROFILE, mode="remote"), "profile_version": "a" * 64},
+                ]
+                out = self.run_case(["y", "", "", "", "remote", "", "y"], api, lang)
+                self.assertEqual(api.request.call_count, 2)
+                self.assertEqual(out[-1], expected)
