@@ -428,6 +428,73 @@ class RecruitingTests(unittest.TestCase):
         restarted.refresh()
         self.assertEqual(by_job(restarted), after)
 
+    def test_extended_role_aliases_are_precise_bidirectional_and_keep_filters(self):
+        pairs = (
+            ("user experience designer", "UX Designer"),
+            ("user interface designer", "UI Designer"),
+            ("natural language processing engineer", "NLP Engineer"),
+            ("search engine optimization specialist", "SEO Specialist"),
+        )
+        for long_role, short_title in pairs:
+            for role, title in ((long_role, "Senior " + short_title),
+                                (short_title.casefold(), long_role.title())):
+                with self.subTest(role=role, title=title):
+                    p = profile(dict(self.p, roles=[role], skills=[]))
+                    j = job(dict(self.j, title=title, skills=[]), "demo")
+                    self.assertEqual(matched_roles(p, j, extended_aliases=False), [])
+                    self.assertEqual(features(p, j), (["role:" + role], .65, []))
+                    self.assertIsNone(features(p, dict(j, mode="onsite")))
+                    restricted = profile(dict(self.p, roles=[role], skills=[], locations=["Germany"]))
+                    self.assertIsNone(features(restricted, dict(j, remote_locations=["Canada"])))
+        for role, title in (("user experience designer", "UX Researcher"),
+                            ("user interface designer", "UI Developer"),
+                            ("natural language processing engineer", "NLP Engineering Manager"),
+                            ("search engine optimization specialist", "SEO"),
+                            ("user experience designer", "UI Designer"),
+                            ("ux designer", "UX Designers"),
+                            ("seo specialist", "XSEO Specialist")):
+            with self.subTest(role=role, title=title):
+                p = profile(dict(self.p, roles=[role], skills=[]))
+                self.assertIsNone(features(p, job(dict(self.j, title=title, skills=[]), "demo")))
+
+    def test_extended_role_alias_upgrade_keeps_unaffected_ids_and_old_evidence(self):
+        self.s.save_profile("alice", dict(self.p, roles=["product manager", "user experience designer",
+                                                      "machine learning engineer"]))
+        self.s.ingest("demo", [self.j,
+                               dict(self.j, id="old", title="ML Engineer", skills=[]),
+                               dict(self.j, id="mixed", title="ML Engineer / UX Designer", skills=[]),
+                               dict(self.j, id="skill", title="UX Designer", skills=["python"]),
+                               dict(self.j, id="new", title="UX Designer", skills=[])])
+        # Baseline: the original aliases remain active, extended aliases disabled.
+        with patch("agent.matched_roles", side_effect=lambda p, j, **kw:
+                   matched_roles(p, j, normalize=kw.get("normalize", True),
+                                 aliases=kw.get("aliases", True), extended_aliases=False)):
+            self.s.refresh()
+        def by_job(store):
+            return {r["job"]["id"]: r for r in store.recommendations("alice")}
+        before = by_job(self.s)
+        self.assertEqual(set(before), {"demo:one", "demo:old", "demo:mixed", "demo:skill"})
+        self.assertEqual(before["demo:skill"]["score"], .58)
+        old = before["demo:mixed"]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted)
+        self.assertEqual(set(after), set(before) | {"demo:new"})
+        for jid in ("demo:one", "demo:old"):
+            self.assertEqual(after[jid], before[jid])
+        self.assertNotEqual(after["demo:mixed"]["recommendation_id"], old)
+        self.assertEqual(after["demo:mixed"]["match_explanation"]["matched_role_phrases"],
+                         ["machine learning engineer", "user experience designer"])
+        self.assertEqual(after["demo:skill"]["score"], .98)
+        self.assertNotEqual(after["demo:skill"]["recommendation_id"], before["demo:skill"]["recommendation_id"])
+        with restarted.db() as db:
+            self.assertEqual(json.loads(db.execute("SELECT features FROM recommendations WHERE id=?",
+                                                  (old,)).fetchone()[0]), ["role:machine learning engineer"])
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?", ("alice",)).fetchone()[0], old)
+        restarted.refresh()
+        self.assertEqual(by_job(restarted), after)
+
     def test_explicit_remote_locations_filter_without_inventing_eligibility(self):
         p = profile(dict(self.p, locations=[" Germany ", "FRANCE"]))
         for allowed, expected in ((["Germany"], True), (["France", "Spain"], True),

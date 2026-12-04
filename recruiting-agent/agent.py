@@ -154,7 +154,19 @@ ROLE_ALIASES = {role: tuple(other for other in group if other != role)
                 for group in ROLE_ALIAS_GROUPS for role in group}
 
 
-def matched_roles(p, j, *, normalize=True, aliases=True):
+# A separate version lets refresh preserve snapshots made with the original
+# alias set, even when a title already contained another recognized alias.
+EXTENDED_ROLE_ALIAS_GROUPS = (
+    ("user experience designer", "ux designer"),
+    ("user interface designer", "ui designer"),
+    ("natural language processing engineer", "nlp engineer"),
+    ("search engine optimization specialist", "seo specialist"),
+)
+EXTENDED_ROLE_ALIASES = {role: tuple(other for other in group if other != role)
+                         for group in EXTENDED_ROLE_ALIAS_GROUPS for role in group}
+
+
+def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True):
     title = j["title"].casefold()
     normalized_title = role_phrase_text(title) if normalize else title
 
@@ -167,8 +179,11 @@ def matched_roles(p, j, *, normalize=True, aliases=True):
         if not normalize:
             return False
         phrase = role_phrase_text(role)
+        candidates = ROLE_ALIASES.get(phrase, ())
+        if extended_aliases:
+            candidates += EXTENDED_ROLE_ALIASES.get(phrase, ())
         return contains(phrase, normalized_title) or (aliases and any(
-            contains(other, normalized_title) for other in ROLE_ALIASES.get(phrase, ())))
+            contains(other, normalized_title) for other in candidates))
 
     return [r for r in p["roles"] if matches(r)]
 
@@ -741,8 +756,11 @@ class Store:
                     hyphen_roles = matched_roles(p, j, aliases=False)
                     if hyphen_roles != matched_roles(p, j, normalize=False):
                         identity.append("role-hyphen-equivalence-v1")
-                    if [x[5:] for x in f if x.startswith("role:")] != hyphen_roles:
+                    original_alias_roles = matched_roles(p, j, extended_aliases=False)
+                    if original_alias_roles != hyphen_roles:
                         identity.append("role-alias-equivalence-v1")
+                    if [x[5:] for x in f if x.startswith("role:")] != original_alias_roles:
+                        identity.append("role-alias-equivalence-v2")
                     rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
