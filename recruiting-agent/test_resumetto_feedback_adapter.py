@@ -61,10 +61,30 @@ class FeedbackAdapterTests(unittest.TestCase):
         old = a.load()["cards"][0]["callbacks"]
         new = competing.load()["cards"][0]["callbacks"]
         self.assertEqual(competing.submit(new["good"]), "saved")
-        self.assertEqual(a.submit(old["location"]), "reopen")
+        self.assertEqual(a.submit(old["wrong_skills"]), "reopen")
         with self.store.db() as db:
             self.assertEqual(tuple(db.execute("SELECT rating,reason FROM ratings").fetchone()),
                              (1, None))
+
+    def test_wrong_skills_carries_current_version_and_is_one_shot(self):
+        api = Mock(wraps=self.a)
+        session = ShortlistFeedbackSession(api)
+        # First establish a positive rating so the next card has a real version.
+        self.assertEqual(session.submit(session.load()["cards"][0]["callbacks"]["good"]), "saved")
+        rec = self.a.request("GET", "/recommendations")["recommendations"][0]
+        self.assertIsNotNone(rec["rating_version"])
+        buttons = session.load()["cards"][0]["callbacks"]
+        api.reset_mock()
+        self.assertEqual(session.submit(buttons["wrong_skills"]), "saved")
+        self.assertEqual(session.submit(buttons["other"]), "reopen")
+        api.request.assert_called_once_with("POST", "/feedback/current-rating", {
+            "recommendation_id": rec["recommendation_id"],
+            "expected_rating_version": rec["rating_version"],
+            "rating": 0, "reason": "wrong_skills"})
+        with self.store.db() as db:
+            self.assertEqual(tuple(db.execute("SELECT user,rating,reason FROM ratings").fetchone()),
+                             ("a", 0, "wrong_skills"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
 
     def test_expiry_refresh_and_restart_do_not_reuse_callbacks(self):
         stamp = [100]

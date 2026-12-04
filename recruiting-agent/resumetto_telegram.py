@@ -52,6 +52,7 @@ LABELS = {
     "good": ("Подходит", "Fits"),
     "not_fit": ("Не подходит", "Does not fit"),
     "wrong_role": ("Другая роль", "Wrong role"),
+    "wrong_skills": ("Не те навыки", "Wrong skills"),
     "location": ("Локация", "Location"),
     "other": ("Другое", "Other"),
 }
@@ -149,7 +150,8 @@ def render_view(view, lang, button, markup, *, page=1):
         lines.append(f"{i}. {bounded_text(card.get('title'))} / {bounded_text(card.get('company'))}")
         lines.extend(card_source_context(card, lang))
         lines.extend(card_explanation(card, lang))
-        for actions in (("good", "not_fit"), ("wrong_role", "location", "other")):
+        for actions in (("good", "not_fit"), ("wrong_role", "wrong_skills"),
+                        ("location", "other")):
             rows.append([button(f"{i}. {LABELS[action][idx]}", callback_data=callbacks[action])
                          for action in actions])
         url = display_url(card.get("source_url"))

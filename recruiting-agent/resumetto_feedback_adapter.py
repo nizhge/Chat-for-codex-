@@ -19,6 +19,7 @@ ACTIONS = {
     "good": (1, None),
     "not_fit": (0, None),
     "wrong_role": (0, "wrong_role"),
+    "wrong_skills": (0, "wrong_skills"),
     "location": (0, "wrong_location"),
     "other": (0, "other"),
 }

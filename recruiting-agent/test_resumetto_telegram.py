@@ -79,7 +79,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("All configured feed requests failed", text)
         self.assertIn("latest automatic matching attempt failed", text)
         self.assertIn("<b>Synthetic</b>", text)
-        self.assertEqual(len(rows), 17)
+        self.assertEqual(len(rows), 22)
         self.assertTrue(all(len(b["callback_data"].encode()) <= 64
                             for row in rows for b in row if "callback_data" in b))
         empty, keyboard = render_view(view(0), "en", button, list)
@@ -93,7 +93,22 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         unsafe = view()
         unsafe["cards"][0]["source_url"] = "https://user:pass@example.org/job"
         _, rows = render_view(unsafe, "en", button, list)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
+
+    def test_skill_reason_is_visible_on_every_page_in_both_languages(self):
+        shortlist = view(30)
+        for lang, label in (("en", "Wrong skills"), ("ru", "Не те навыки")):
+            for page in range(1, 7):
+                _, rows = render_view(shortlist, lang, button, list, page=page)
+                displayed = [b for row in rows for b in row
+                             if b.get("callback_data", "").startswith("raf:wrong_skills:")]
+                expected = shortlist["cards"][(page - 1) * 5:page * 5]
+                self.assertEqual(len(displayed), 5)
+                self.assertEqual([b["callback_data"] for b in displayed],
+                                 [card["callbacks"]["wrong_skills"] for card in expected])
+                self.assertTrue(all(b["text"].endswith(label) for b in displayed))
+                self.assertTrue(all(len(row) <= 2 for row in rows))
+                self.assertTrue(all(len(b["callback_data"].encode()) <= 64 for b in displayed))
 
     def test_explanations_are_localized_bounded_and_plain_text(self):
         cards = view(5)
@@ -112,7 +127,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>python</b>", message)
         self.assertNotIn("\x00", message)
         self.assertIn("…", message)
-        self.assertEqual(len(rows), 16)
+        self.assertEqual(len(rows), 21)
         message, _ = render_view(cards, "ru", button, list)
         self.assertIn("Совпадение ролей: продакт", message)
         self.assertNotIn("Source-listed skills", message)
@@ -141,7 +156,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(message.count("Source work mode: remote"), 5)
             self.assertIn("…", message)
             self.assertIn("not independently verified", message)
-            self.assertEqual(len(rows), 17)
+            self.assertEqual(len(rows), 22)
         message, _ = render_view(cards, "ru", button, list)
         self.assertIn("Формат по данным источника: удалённо", message)
         cards["cards"][0]["source_context"] = {"en": ["fabricated", None]}
@@ -289,8 +304,9 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         await h.open(other, None)
         self.assertIn("In your profile: sql", other_message.reply_text.call_args.args[0])
         self.assertNotIn("In your profile: python", other_message.reply_text.call_args.args[0])
-        self.assertEqual(rows[2][0]["url"], "https://example.org/job")
-        token = rows[1][0]["callback_data"]
+        self.assertEqual(rows[3][0]["url"], "https://example.org/job")
+        token = rows[1][1]["callback_data"]
+        self.assertTrue(token.startswith("raf:wrong_skills:"))
         u, m = update(actor=2, callback=token)
         await h.callback(u, None)
         self.assertIn("stale", m.reply_text.call_args.args[0])
@@ -302,7 +318,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("stale", m.reply_text.call_args.args[0])
         with store.db() as db:
             self.assertEqual([tuple(r) for r in db.execute("SELECT user,rating,reason FROM ratings")],
-                             [("a", 0, "wrong_role")])
+                             [("a", 0, "wrong_skills")])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
         self.assertEqual(len(store.recommendations("b")), 1)
 
