@@ -699,10 +699,11 @@ class Store:
                 attempt = self._automatic_attempt(db)
                 if not attempt or attempt["token"] != attempt_token or attempt["state"] != "running":
                     raise RuntimeError("Automatic matching attempt superseded")
-            jobs = [json.loads(r["payload"]) for r in db.execute(
-                "SELECT j.payload FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
-                "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))]
-            jobs = [j for j in jobs if j["active"]]
+            job_rows = db.execute(
+                "SELECT j.payload,o.observed_at FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
+                "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))
+            jobs = [(json.loads(r["payload"]), r["observed_at"]) for r in job_rows]
+            jobs = [(j, observed) for j, observed in jobs if j["active"]]
             for row in db.execute("SELECT * FROM profiles").fetchall():
                 user, rev, p = row["user"], row["rev"], json.loads(row["payload"])
                 db.execute("DELETE FROM shortlist WHERE user=?", (user,))
@@ -731,15 +732,18 @@ class Store:
                                         (user,)).fetchone()
                 ranked = []
                 dismissed = self.dismissed_jobs(db, user)
-                for j in jobs:
+                for j, observed in jobs:
                     if dismissed.get(j["id"]) == j:
                         continue
                     match = features(p, j)
                     if match:
                         f, base, matched = match
-                        ranked.append((score(base, f, weights), j["id"], j, f, base, matched))
-                ranked.sort(key=lambda x: (-x[0], x[1]))
-                for pos, (s, jid, j, f, base, matched) in enumerate(ranked[:30]):
+                        ranked.append((score(base, f, weights), j["id"], j, f, base, matched, observed))
+                # Only break exact relevance ties. Source observations are not
+                # independently verified; receipt-only timestamps are not comparable.
+                ranked.sort(key=lambda x: (-x[0], x[6] is None,
+                                           -(x[6] or 0), x[1]))
+                for pos, (s, jid, j, f, base, matched, _) in enumerate(ranked[:30]):
                     snapshot = {"job": j, "matched_skills": matched,
                                 "missing_or_unlisted_skills": sorted(set(j["skills"]) - set(p["skills"])),
                                 "draft": ("Hello, I'm interested in the " + j["title"] + " position at " +

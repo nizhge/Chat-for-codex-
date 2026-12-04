@@ -864,6 +864,42 @@ class RecruitingTests(unittest.TestCase):
                          {"received": 1, "ingested": 1, "ignored_stale": 0,
                           "unchanged": 0, "new_or_changed": 1})
 
+    def test_equal_relevance_prefers_explicit_recent_observations_not_receipts(self):
+        start = 1700000000
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [
+                dict(self.j, id=f"a{i:02d}") for i in range(30)
+            ] + [
+                dict(self.j, id="z-old", source_observed_at=start - 100),
+                dict(self.j, id="z-new", source_observed_at=start - 10),
+                dict(self.j, id="z-same", source_observed_at=start - 10),
+                dict(self.j, id="zz-strong", skills=["python"]),
+                dict(self.j, id="zz-wrong-mode", mode="onsite"),
+                dict(self.j, id="zz-stale", source_observed_at=start - 16 * 86400),
+            ])
+            self.s.refresh()
+            current = self.s.recommendations("alice")
+            ids = [r["job"]["id"] for r in current]
+            self.assertEqual(len(ids), 30)
+            self.assertEqual(ids[:4], ["demo:zz-strong", "demo:z-new",
+                                      "demo:z-same", "demo:z-old"])
+            self.assertEqual(ids[4:], [f"demo:a{i:02d}" for i in range(26)])
+            self.assertEqual(len({r["score"] for r in current[1:]}), 1)
+            original = {r["job"]["id"]: r["recommendation_id"] for r in current}
+        restarted = Store(self.s.path)
+        with patch("agent.time.time", return_value=start + 200):
+            restarted.ingest("demo", [dict(self.j, id="a29"),
+                                     dict(self.j, id="z-old", source_observed_at=start + 100)])
+            restarted.refresh()
+            new = restarted.recommendations("alice")
+            self.assertEqual([r["job"]["id"] for r in new[:4]],
+                             ["demo:zz-strong", "demo:z-old", "demo:z-new", "demo:z-same"])
+            self.assertEqual({r["job"]["id"]: r["recommendation_id"] for r in new}, original)
+            restarted.feedback("alice", {"recommendation_id": original["demo:z-old"], "rating": 0})
+            restarted.refresh()
+            self.assertNotIn("demo:z-old", [r["job"]["id"] for r in restarted.recommendations("alice")])
+
     def test_source_observation_replay_cannot_renew_freshness(self):
         start = 1700000000
         late = start + 16 * 86400
