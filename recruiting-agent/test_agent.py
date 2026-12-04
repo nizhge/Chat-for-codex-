@@ -633,6 +633,38 @@ class RecruitingTests(unittest.TestCase):
         self.s.refresh()
         self.assertEqual(len(self.s.recommendations("alice")), 1)
 
+    def test_profile_normalized_unicode_terms_respect_candidate_contract(self):
+        for field in ("roles", "skills", "locations"):
+            for term, valid in (("ß" * 50, True), ("ß" * 51, False),
+                                ("ﬃ" * 33, True), ("ﬃ" * 34, False),
+                                ("a" * 100, True), ("a" * 101, False)):
+                with self.subTest(field=field, size=len(term), prefix=term[0]):
+                    raw = dict(self.p, **{field: [term]})
+                    if not valid:
+                        with self.assertRaises(ValueError):
+                            profile(raw)
+                        continue
+                    normalized = profile(raw)
+                    self.assertLessEqual(len(normalized[field][0]), 100)
+                    self.assertEqual(profile(normalized), normalized)
+
+    def test_expanding_unicode_profile_edit_preserves_current_shortlist(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        before = self.s.get_profile("alice")
+        shortlist = self.s.recommendations("alice")
+        self.assertTrue(shortlist)
+        for field in ("roles", "skills", "locations"):
+            with self.subTest(field=field):
+                invalid = dict(before["profile"], **{field: ["ß" * 51]})
+                with self.assertRaises(ValueError):
+                    self.s.edit_profile("alice", {
+                        "profile": invalid,
+                        "expected_profile_version": before["profile_version"]})
+                self.assertEqual(self.s.get_profile("alice"), before)
+                self.assertEqual(self.s.recommendations("alice"), shortlist)
+
     def test_profile_retry_preserves_shortlist_without_refresh(self):
         self.s.save_profile("alice", self.p)
         self.s.save_profile("bob", self.p)

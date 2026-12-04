@@ -106,6 +106,11 @@ def profile(raw):
          "locations": terms(raw.get("locations", [])),
          "mode": raw.get("mode", "any"),
          "paused": flag(raw.get("paused", False))}
+    # Case folding can expand Unicode (e.g. ß -> ss). Keep stored profiles
+    # readable and resubmittable by the candidate preference contract.
+    if any(len(term) > 100 for field in ("roles", "skills", "locations")
+           for term in p[field]):
+        raise ValueError("Normalized profile term exceeds 100 characters")
     if not p["roles"] or p["mode"] not in MODES:
         raise ValueError("Specify roles and a valid mode")
     return p
