@@ -599,6 +599,40 @@ class SurveyClientTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 event_timestamp(value)
 
+    def test_history_client_rejects_normalized_invalid_offsets(self):
+        invalid = ("2025-01-01T12:00+02:60", "2025-01-01T12:00-02:60",
+                   "2025-01-01T12:00+00:99", "2025-01-01T12:00-00:60",
+                   "2025-01-01T12:00+24:00")
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                event_timestamp(value)
+        for value in ("2025-01-01T12:00+03:00", "2025-01-01T09:00Z",
+                      "2025-01-01T04:00-05:00", "2025-01-01T14:30+05:30"):
+            with self.subTest(value=value):
+                self.assertEqual(event_timestamp(value), 1735722000)
+
+    def test_history_client_invalid_offset_never_writes_outcome_or_correction(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        original = self.a.api.request
+        original("POST", "/feedback", {"recommendation_id": rid, "outcome": "interview"})
+        writes = []
+
+        def request(method, path, data=None):
+            if method == "POST":
+                writes.append((path, data))
+            return original(method, path, data)
+
+        self.a.api.request = request
+        for values in (("1", "1", "2025-01-01T12:00+02:60", "y"),
+                       ("1", "c", "1", "2025-01-01T12:00-02:60", "y")):
+            answers = iter(values)
+            output = []
+            run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+            self.assertIn("Invalid event time. Nothing was sent.", output)
+        self.assertEqual(writes, [])
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"interview": None})
+
     def test_transport_rejects_insecure_origin_and_unexpected_routes(self):
         for origin in ("http://example.org", "https://user@example.org", "https://example.org/path"):
             with self.assertRaises(ValueError):

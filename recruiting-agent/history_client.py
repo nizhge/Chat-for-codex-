@@ -59,7 +59,7 @@ def event_timestamp(value):
     """Only a deliberate, timezone-aware event time; never infer from receipt."""
     if not value:
         return None
-    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-]\d{2}:\d{2})", value):
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])", value):
         raise ValueError("Specify date, time and UTC offset")
     stamp = int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
     if not 0 < stamp <= int(datetime.now(timezone.utc).timestamp()):
