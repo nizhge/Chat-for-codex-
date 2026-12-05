@@ -849,7 +849,8 @@ class RecruitingTests(unittest.TestCase):
         restarted.refresh()
         self.assertEqual(by_job(restarted, "alice"), after)
 
-    def test_remote_restriction_source_edit_invalidates_and_preserves_history(self):
+    @patch("agent.time.time", return_value=1700000000)
+    def test_remote_restriction_source_edit_invalidates_and_preserves_history(self, clock):
         self.s.save_profile("alice", dict(self.p, locations=["Germany"]))
         self.s.save_profile("bob", dict(self.p, locations=["Canada"]))
         self.s.save_profile("charlie", self.p)
@@ -868,9 +869,11 @@ class RecruitingTests(unittest.TestCase):
             rec = restarted.recommendations(user)[0]
             self.assertEqual(rec["job"]["remote_locations"], ["canada"])
         before = restarted.recommendations("bob")
-        with patch("agent.time.time", return_value=before[0]["source_freshness"]["timestamp"] + 1):
-            restarted.ingest("demo", [dict(restricted, remote_locations=[" CANADA ", "Canada"])])
-            repeated = restarted.recommendations("bob")
+        # Keep the same controlled clock through subsequent rollback assertions.
+        # Restoring wall time here would make the renewed receipt future-dated.
+        clock.return_value += 1
+        restarted.ingest("demo", [dict(restricted, remote_locations=[" CANADA ", "Canada"])])
+        repeated = restarted.recommendations("bob")
         self.assertEqual(repeated[0]["source_freshness"]["timestamp"], before[0]["source_freshness"]["timestamp"] + 1)
         self.assertEqual([{k: v for k, v in rec.items() if k != "source_freshness"} for rec in repeated],
                          [{k: v for k, v in rec.items() if k != "source_freshness"} for rec in before])
@@ -881,6 +884,7 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(restarted.recommendations("bob"), before)
         restarted.feedback("alice", {"recommendation_id": old["recommendation_id"], "outcome": "interview"})
         self.assertEqual(restarted.status("alice")["outcomes"], {"interview": 1})
+        clock.return_value += 1
         restarted.ingest("demo", [dict(restricted, remote_locations=["Germany"])])
         self.assertEqual(restarted.recommendations("bob"), [])
         restarted.refresh()
@@ -888,6 +892,7 @@ class RecruitingTests(unittest.TestCase):
         new = restarted.recommendations("alice")[0]
         self.assertNotEqual(new["recommendation_id"], old["recommendation_id"])
         self.assertEqual(new["job"]["remote_locations"], ["germany"])
+        clock.return_value += 1
         restarted.ingest("demo", [dict(self.j, location="Canada")])
         restarted.refresh()
         self.assertEqual(restarted.recommendations("alice")[0]["recommendation_id"], old["recommendation_id"])
