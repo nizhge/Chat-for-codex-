@@ -26,8 +26,8 @@ STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
     "retracted": ("Оценка удалена. Вакансия может вернуться после обновления, если актуальна и подходит.",
                   "Rating removed. The vacancy may return after refresh if eligible and fresh."),
-    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, undo или survey.",
-                     "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, undo or survey."),
+    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, undo или survey.",
+                     "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, undo or survey."),
     "invalid_terms": ("Укажите список через запятую без пустых элементов; - очищает навыки или локации. Слишком длинный список измените в терминале.",
                       "Enter comma-separated terms without empty items; - clears skills or locations. Use the terminal for very long lists."),
     "settings_cancelled": ("Изменение отменено. Ничего не сохранено.",
@@ -149,8 +149,10 @@ def render_view(view, lang, button, markup, *, page=1):
     if page > pages:
         raise PageOutOfRange("Page no longer available")
     survey_row = [button(("Оценить сервис", "Rate the product")[idx], callback_data=SURVEY_OPEN)]
+    progress_hint = ("Мой прогресс: /agent_matches progress.", "My progress: /agent_matches progress.")[idx]
     if not cards:
         lines.append(EMPTY[state][idx])
+        lines.append(progress_hint)
         return "\n".join(lines), markup([survey_row])
     seen = set()
     rows = []
@@ -202,6 +204,10 @@ def render_view(view, lang, button, markup, *, page=1):
     message = "\n".join(lines)
     if len(message.encode("utf-16-le")) // 2 > 4096:
         raise ValueError("Shortlist message exceeds Telegram limit")
+    # Never crowd out recommendation evidence to advertise the progress view.
+    with_hint = message + "\n" + progress_hint
+    if len(with_hint.encode("utf-16-le")) // 2 <= 4096:
+        message = with_hint
     return message, markup(rows)
 
 
@@ -340,6 +346,21 @@ class TelegramFeedbackHandlers:
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
         args = getattr(context, "args", None)
+        if args == ["progress"]:
+            result = await self.bridge.open_progress(**identity)
+            if not isinstance(result, dict) or result.get("status") != "progress":
+                await self._status(message, result)
+                return
+            try:
+                text = result["reports"][self.lang]
+                if (not isinstance(text, str) or not text.strip()
+                        or len(text.encode("utf-16-le")) // 2 > 4096):
+                    raise ValueError("Invalid progress report")
+            except (ValueError, TypeError, KeyError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text)
+            return
         if args == ["profile"]:
             result = await self.bridge.open_profile(**identity)
             if not isinstance(result, dict) or result.get("status") != "profile":

@@ -13,6 +13,7 @@ from urllib.error import HTTPError
 from history_client import safe_text
 from profile_client import snapshot
 from profile_actions import ProfileActions
+from progress_client import progress_lines
 from shortlist_client import display_url, freshness_label, match_labels, skill_detail_labels, work_labels
 
 # Separate namespace: never consume Resumetto's existing vf:/va: callbacks.
@@ -121,6 +122,15 @@ class ShortlistFeedbackSession:
             return {"matching_state": state, "cards": cards,
                     "matching_cycle": raw.get("matching_cycle"),
                     "automatic_matching_attempt": raw.get("automatic_matching_attempt")}
+
+    def load_progress(self):
+        """One candidate-scoped read; expose only validated localized summaries."""
+        raw = self._api.request("GET", "/status")
+        reports = {lang: "\n".join(progress_lines(raw, lang)) for lang in ("ru", "en")}
+        if any(not text or len(text.encode("utf-16-le")) // 2 > 4096
+               for text in reports.values()):
+            raise ValueError("Progress exceeds Telegram limit")
+        return {"status": "progress", "reports": reports}
 
     def load_profile(self):
         """Explicit read only; never expose the version or candidate credential."""

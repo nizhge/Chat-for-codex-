@@ -584,6 +584,92 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("button expired", m.reply_text.call_args.args[0])
         self.assertEqual(store.get_profile("a")["profile"]["mode"], "hybrid")
 
+    async def test_http_progress_private_read_only_and_revocation(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["product manager"]})
+        store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                              "company": "Synthetic", "url": "https://example.org/job"}])
+        store.refresh()
+        rec = store.recommendations("a")[0]["recommendation_id"]
+        store.feedback("a", {"recommendation_id": rec, "outcome": "applied",
+                             "outcome_at": 1700000000})
+        store.feedback("a", {"recommendation_id": rec, "outcome": "interview",
+                             "outcome_at": 1700007200})
+        before = {actor: store.status(actor)["outcomes"] for actor in ("a", "b")}
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        a, b = CandidateAPI(origin, "a"*32), CandidateAPI(origin, "b"*32)
+        grants = {1: BindingGrant(1, "a"*64, a), 2: BindingGrant(2, "b"*64, b)}
+        resolver = LinkedCandidateResolver(grants.get)
+        bridge = AsyncFeedbackBridge(resolver, enabled=True)
+        with patch.object(a, "request", wraps=a.request) as request_a, \
+                patch.object(b, "request", wraps=b.request) as request_b:
+            for lang, actor, count_label, expected in (
+                    ("en", 1, "Applications (unique jobs): 1", "2.00 h"),
+                    ("ru", 2, "Отклики (уникальные вакансии): 0", "нет знаменателя")):
+                h = TelegramFeedbackHandlers(bridge, lang=lang, button=button, markup=list)
+                u, m = update(actor=actor)
+                await h.open(u, Obj(args=["progress"]))
+                m.reply_text.assert_awaited_once()
+                text = m.reply_text.call_args.args[0]
+                self.assertIn(count_label, text)
+                self.assertIn(expected, text)
+                if actor == 2:
+                    self.assertNotIn("2.00", text)
+                self.assertNotIn(rec, text)
+                self.assertNotIn("a"*32, text)
+                self.assertNotIn("b"*32, text)
+                self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+                self.assertIsNone(m.reply_text.call_args.kwargs["parse_mode"])
+                self.assertIsNone(m.reply_text.call_args.kwargs["reply_markup"])
+            h = self.handlers(bridge)
+            for identity in ({"chat_type": "group"}, {"chat_id": 2}, {"accessible": False}):
+                u, m = update(**identity)
+                await h.open(u, Obj(args=["progress"]))
+                m.reply_text.assert_not_awaited()
+            grants.pop(1)
+            u, m = update()
+            await h.open(u, Obj(args=["progress"]))
+            self.assertIn("No authorized link", m.reply_text.call_args.args[0])
+            u, m = update(actor=2, callback="raf:progress:open")
+            await h.callback(u, None)
+            self.assertIn("Invalid button", m.reply_text.call_args.args[0])
+            u, m = update(actor=2)
+            await self.handlers(AsyncFeedbackBridge(resolver)).open(u, Obj(args=["progress"]))
+            self.assertIn("disabled", m.reply_text.call_args.args[0])
+            request_a.assert_called_once_with("GET", "/status")
+            request_b.assert_called_once_with("GET", "/status")
+        self.assertEqual(before, {actor: store.status(actor)["outcomes"] for actor in ("a", "b")})
+
+    async def test_progress_invalid_payload_never_renders_partial_report(self):
+        api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
+        resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "b"*64, api))
+        h = self.handlers(AsyncFeedbackBridge(resolver, enabled=True))
+        with patch.object(api, "request", return_value={"private": "SYNTHETIC SECRET"}) as request:
+            u, m = update()
+            await h.open(u, Obj(args=["progress"]))
+            self.assertIn("temporarily unavailable", m.reply_text.call_args.args[0])
+            self.assertNotIn("SYNTHETIC SECRET", m.reply_text.call_args.args[0])
+            request.assert_called_once_with("GET", "/status")
+        for lang in ("ru", "en"):
+            message, _ = render_view(view(0), lang, button, list)
+            self.assertIn("/agent_matches progress", message)
+            message, _ = render_view(view(1), lang, button, list)
+            self.assertIn("/agent_matches progress", message)
+
     async def test_http_terms_cancel_conflict_and_save(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
