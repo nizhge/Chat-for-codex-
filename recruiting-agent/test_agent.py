@@ -661,13 +661,75 @@ class RecruitingTests(unittest.TestCase):
                 j = job(dict(self.j, skills=listed), "demo")
                 f, base, matched = features(p, j)
                 self.assertEqual(matched, expected)
-                self.assertEqual(f, ["role:product manager"] + ["skill:" + s for s in expected])
-                self.assertAlmostEqual(base, min(.98, .65 + .33 * len(expected) / len(listed)))
+                # The API partition retains raw source entries; scoring does not
+                # reward duplicated canonical equivalents.
+                from agent import scoring_skills, skill_scoring_counts
+                self.assertEqual(f, ["role:product manager"] +
+                                 ["skill:" + s for s in scoring_skills(expected)])
+                numerator, denominator = skill_scoring_counts(expected, listed)
+                self.assertAlmostEqual(base, min(.98, .65 + .33 * numerator / denominator))
                 self.assertIsNone(features(dict(p, mode="onsite"), j))
                 self.assertIsNone(features(dict(p, locations=["france"]),
                                            dict(j, remote_locations=["germany"])))
                 skill_only = features(dict(p, roles=["unrelated"]), j)
                 self.assertEqual(skill_only is not None, bool(expected))
+
+    def test_duplicate_canonical_skills_do_not_distort_scoring(self):
+        p = profile(dict(self.p, skills=["déploiement"]))
+        for listed in (["déploiement", "sql"], ["déploiement", "de\u0301ploiement", "sql"],
+                       ["déploiement", "réseaux"], ["déploiement", "réseaux", "re\u0301seaux"]):
+            with self.subTest(listed=listed):
+                j = job(dict(self.j, skills=listed), "demo")
+                f, base, matched = features(p, j)
+                self.assertEqual(f, ["role:product manager", "skill:déploiement"])
+                self.assertAlmostEqual(base, .815)
+                self.assertEqual(len(matched), 2 if "de\u0301ploiement" in listed else 1)
+                self.assertAlmostEqual(score(base, f, {"skill:déploiement": .1}), .865)
+
+    def test_distinct_skill_scoring_upgrade_preserves_history_and_client(self):
+        from shortlist_client import match_labels, skill_detail_labels
+
+        self.s.save_profile("alice", dict(self.p, skills=["déploiement"]))
+        self.s.ingest("demo", [
+            dict(self.j, skills=["déploiement", "de\u0301ploiement", "sql"]),
+            dict(self.j, id="stable", skills=["déploiement", "sql"]),
+        ])
+
+        def by_job(store):
+            return {r["job"]["id"]: r for r in store.recommendations("alice")}
+
+        # Reproduce the previous scorer and its unversioned snapshot identity.
+        with patch("agent.scoring_skills", side_effect=lambda matched: matched), patch(
+                "agent.skill_scoring_counts", side_effect=lambda m, l: (len(m), len(l))):
+            self.s.refresh()
+        before = by_job(self.s)
+        old = before["demo:one"]["recommendation_id"]
+        self.assertAlmostEqual(before["demo:one"]["score"], .87)
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted)
+        changed = after["demo:one"]
+        self.assertNotEqual(changed["recommendation_id"], old)
+        self.assertAlmostEqual(changed["score"], .815)
+        self.assertEqual(after["demo:stable"], before["demo:stable"])
+        self.assertEqual(changed["matched_skills"], before["demo:one"]["matched_skills"])
+        self.assertEqual(changed["match_explanation"]["matched_skill_count"], 2)
+        self.assertEqual(changed["match_explanation"]["distinct_skill_scoring"],
+                         {"matched": 1, "listed": 2})
+        for lang in ("en", "ru"):
+            self.assertEqual(len(match_labels(changed, lang)), 3)
+            self.assertEqual(len(skill_detail_labels(changed, lang)), 2)
+        with restarted.db() as db:
+            row = db.execute("SELECT features,base,snapshot FROM recommendations WHERE id=?",
+                             (old,)).fetchone()
+            self.assertAlmostEqual(row["base"], .87)
+            self.assertNotIn("skill_scoring_counts", json.loads(row["snapshot"]))
+            self.assertEqual(len(json.loads(row["features"])), 3)
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?",
+                                        ("alice",)).fetchone()[0], old)
+        restarted.refresh()
+        self.assertEqual(by_job(restarted), after)
 
     def test_canonical_skill_upgrade_preserves_old_evidence_and_client_partition(self):
         from shortlist_client import match_labels, skill_detail_labels

@@ -59,7 +59,19 @@ def match_labels(rec, lang):
                       f"Source-listed skills: {matched}/{listed} match your profile")
     else:
         skill_line = "Источник не указал навыки" if ru else "Source did not list skills"
-    return [role_line, skill_line]
+    lines = [role_line, skill_line]
+    if "distinct_skill_scoring" in e:
+        counts = e["distinct_skill_scoring"]
+        if not isinstance(counts, dict):
+            raise ValueError("Invalid distinct skill evidence")
+        dm, dl = counts.get("matched"), counts.get("listed")
+        if (type(dm) is not int or type(dl) is not int or
+                not 0 <= dm <= dl <= listed or dm > matched or dl == 0 or
+                listed - matched < dl - dm):
+            raise ValueError("Invalid distinct skill evidence")
+        lines.append((f"Для оценки: {dm}/{dl} уникальных навыков" if ru else
+                      f"Scoring: {dm}/{dl} distinct skills (equivalent spellings counted once)"))
+    return lines
 
 
 def skill_detail_labels(rec, lang):

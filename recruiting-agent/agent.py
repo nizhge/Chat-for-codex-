@@ -212,6 +212,21 @@ def matched_skills(p, j):
     return sorted(s for s in set(j["skills"]) if unicodedata.normalize("NFC", s) in keys)
 
 
+def scoring_skills(matched):
+    # One feature per canonical skill. Prefer the composed source spelling
+    # when present; preserve the existing feature for singleton groups.
+    groups = {}
+    for skill in matched:
+        key = unicodedata.normalize("NFC", skill)
+        if key not in groups or skill == key:
+            groups[key] = skill
+    return sorted(groups.values())
+
+
+def skill_scoring_counts(matched, listed):
+    return len(location_keys(matched)), len(location_keys(listed))
+
+
 def features(p, j):
     if p["mode"] != "any" and j["mode"] != p["mode"]:
         return None
@@ -225,10 +240,11 @@ def features(p, j):
             return None
     roles = matched_roles(p, j)
     matched = matched_skills(p, j)
-    f = ["role:" + r for r in roles] + ["skill:" + s for s in matched]
+    f = ["role:" + r for r in roles] + ["skill:" + s for s in scoring_skills(matched)]
     if not roles and not matched:
         return None
-    coverage = len(matched) / max(1, len(j["skills"]))
+    matched_count, listed_count = skill_scoring_counts(matched, j["skills"])
+    coverage = matched_count / max(1, listed_count)
     return f, min(.98, .25 + .4 * bool(roles) + .33 * coverage), matched
 
 
@@ -795,6 +811,11 @@ class Store:
                         identity.append("role-canonical-equivalence-v1")
                     if matched != sorted(set(p["skills"]) & set(j["skills"])):
                         identity.append("skill-canonical-equivalence-v1")
+                    counts = skill_scoring_counts(matched, j["skills"])
+                    if counts != (len(matched), len(j["skills"])):
+                        identity.append("distinct-skill-scoring-v1")
+                        snapshot["skill_scoring_counts"] = {
+                            "matched": counts[0], "listed": counts[1]}
                     rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
@@ -913,6 +934,8 @@ class Store:
                            "baseline_score": baseline,
                            "personalization_adjustment": round(final - baseline, 4),
                            "score_kind": "heuristic_relevance_not_probability"}
+            if "skill_scoring_counts" in snapshot:
+                explanation["distinct_skill_scoring"] = snapshot["skill_scoring_counts"]
             observed = r["source_observed_at"]
             freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
                          "timestamp": observed if observed is not None else r["received_at"],
