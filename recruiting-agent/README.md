@@ -29,7 +29,7 @@ docker compose up -d --build
 docker compose ps
 ~~~
 
-Local service binds to loopback; Docker publishes only to 127.0.0.1. A feed must be an administrator-configured HTTPS URL returning a JSON array with the exact job shape below (max 2,000 jobs and 1 MiB; no redirects). Set RECRUITING_FEEDS_JSON to an object mapping source names to those URLs. Source connectors, licensing, actual vacancies, production infrastructure and Resumetto integration are not provisioned by this repository.
+Local service binds to loopback; Docker publishes only to 127.0.0.1. A feed must be an administrator-configured HTTPS URL returning a JSON array with the exact job shape below (max 2,000 jobs and 1 MiB; no redirects). Scheduled feeds reject duplicate JSON object keys (including nested objects and equivalent escaped keys) before any batch writes. A rejected feed does not renew cached job freshness or block other feeds. Set RECRUITING_FEEDS_JSON to an object mapping source names to those URLs. Source connectors, licensing, actual vacancies, production infrastructure and Resumetto integration are not provisioned by this repository.
 
 ## API
 

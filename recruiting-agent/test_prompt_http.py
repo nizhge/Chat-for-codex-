@@ -249,6 +249,55 @@ class PromptHTTPTests(unittest.TestCase):
         with patch("agent.time.time", return_value=start):
             self.assertIsNone(view("b"))
 
+    def test_ambiguous_feed_preserves_cached_jobs_and_other_source_progress(self):
+        from agent import FRESH_SECONDS
+        start = 1800000000
+        feeds = {"bad": "https://example.org/a", "good": "https://example.org/b"}
+        raw = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+
+        def run_poll(now, bad, good):
+            with patch("agent.time.time", return_value=now), patch("agent.build_opener") as opener:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.read.side_effect = [bad, good]
+                poll(self.store, feeds)
+                reopened = Store(self.store.path, "release-1")
+                status, view = self.request("GET", "/recommendations")
+                self.assertEqual(status, 200)
+                self.assertEqual(view, reopened.recommendation_view("a"))
+                return view, reopened.health()["feeds"]
+
+        valid = json.dumps([raw]).encode()
+        first, _ = run_poll(start, valid, b"[]")
+        original = first["recommendations"][0]
+        self.assertEqual(original["job"]["id"], "bad:one")
+        # A valid first record must not commit if a later object is ambiguous.
+        prefix = json.dumps(dict(raw, id="unexpected"))
+        for i, duplicate in enumerate(('"active":true,"active":false',
+                                       r'"active":true,"\u0061ctive":false',
+                                       '"id":"one","id":"different"',
+                                       '"extra":{"x":1,"x":2}')):
+            with self.subTest(duplicate=duplicate):
+                malformed = ("[" + prefix + "," + json.dumps(raw)[:-1] + "," + duplicate + "}]").encode()
+                # Valid JSON syntax under the legacy permissive parser.
+                self.assertEqual(len(json.loads(malformed)), 2)
+                view, results = run_poll(start + i + 1, malformed, valid)
+                self.assertEqual(results["bad"], {"error": "ValueError"})
+                self.assertEqual(results["good"]["ingested"], 1)
+                self.assertEqual(view["matching_cycle"]["feed_status"], "partial_failure")
+                items = {r["job"]["id"]: r for r in view["recommendations"]}
+                self.assertEqual(set(items), {"bad:one", "good:one"})
+                self.assertEqual(items["bad:one"], original)
+        # Failures cannot extend the old receipt's lifetime; a healthy source
+        # still produces recommendations after the unavailable one expires.
+        expired, _ = run_poll(start + FRESH_SECONDS + 1, malformed, valid)
+        self.assertEqual([r["job"]["id"] for r in expired["recommendations"]], ["good:one"])
+        recovered, results = run_poll(start + FRESH_SECONDS + 2, valid, valid)
+        self.assertEqual(recovered["matching_cycle"]["feed_status"], "all_requests_succeeded")
+        self.assertEqual(results["bad"]["ingested"], 1)
+        items = {r["job"]["id"]: r for r in recovered["recommendations"]}
+        self.assertEqual(items["bad:one"]["recommendation_id"], original["recommendation_id"])
+
     def test_failed_matching_cycle_does_not_replace_committed_feed_evidence(self):
         import sqlite3
         start = 1800000000

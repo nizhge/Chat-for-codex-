@@ -1471,6 +1471,16 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError("Feed redirects disabled")
 
 
+def unique_feed_object(pairs):
+    """Reject ambiguous source objects before any vacancy batch writes."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate feed JSON field")
+        result[key] = value
+    return result
+
+
 def poll(store, feeds):
     # Commit the start before network or ranking work. A crash leaves an
     # unconfirmed attempt; success is committed with the shortlist.
@@ -1484,7 +1494,8 @@ def poll(store, feeds):
                     raw = response.read(MAX_BODY + 1)
                 if len(raw) > MAX_BODY:
                     raise ValueError("Feed too large")
-                results[source] = store.ingest_report(source, json.loads(raw), attempt_token=token)
+                results[source] = store.ingest_report(
+                    source, json.loads(raw, object_pairs_hook=unique_feed_object), attempt_token=token)
             except SupersededAttempt:
                 raise
             except Exception as exc:
