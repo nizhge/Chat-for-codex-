@@ -225,6 +225,45 @@ class PromptHTTPTests(unittest.TestCase):
                 db.execute("DELETE FROM state WHERE key='matching_cycle_evidence'")
             self.assertIsNone(self.store.recommendation_view("a")["matching_cycle"])
 
+    def test_superseded_poll_cannot_overwrite_newer_feed_or_shortlist(self):
+        # Deterministic overlap: the older worker receives its response only
+        # after a restarted worker has committed a newer automatic cycle.
+        raw = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+        feeds = {"demo": "https://example.org/feed"}
+        for delayed_error in (False, True):
+            with self.subTest(delayed_error=delayed_error):
+                newer = Store(self.store.path, "release-1")
+                evidence = {}
+
+                def delayed_response(*args):
+                    with patch("agent.build_opener") as fresh:
+                        fresh.return_value.open.return_value.__enter__.return_value.read.return_value = (
+                            json.dumps([raw]).encode())
+                        poll(newer, feeds)
+                    evidence["health"] = newer.health()
+                    evidence["views"] = [newer.recommendation_view(u) for u in ("a", "b")]
+                    if delayed_error:
+                        raise OSError("synthetic delayed failure")
+                    return json.dumps([dict(raw, active=False),
+                                       dict(raw, id="stale-only")]).encode()
+
+                with patch("agent.build_opener") as old:
+                    old.return_value.open.return_value.__enter__.return_value.read.side_effect = delayed_response
+                    with self.assertRaisesRegex(RuntimeError, "superseded"):
+                        poll(self.store, feeds)
+                reopened = Store(self.store.path, "release-1")
+                self.assertEqual(reopened.health(), evidence["health"])
+                self.assertEqual([reopened.recommendation_view(u) for u in ("a", "b")],
+                                 evidence["views"])
+                for view in evidence["views"]:
+                    self.assertEqual(view["automatic_matching_attempt"]["state"], "completed")
+                    self.assertEqual([r["job"]["id"] for r in view["recommendations"]], ["demo:one"])
+                with reopened.db(readonly=True) as db:
+                    self.assertEqual([r[0] for r in db.execute("SELECT id FROM jobs")], ["demo:one"])
+        # Manual ingestion has no automatic-attempt token and stays supported.
+        self.assertEqual(self.store.ingest("manual", [raw]), 1)
+
     def test_automatic_attempt_survives_restart_and_recovers(self):
         start = 1800000000
         def view(user="a"):

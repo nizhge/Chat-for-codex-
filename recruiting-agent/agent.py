@@ -399,6 +399,10 @@ class ProfileEditConflict(Exception):
     """The displayed preferences no longer describe the candidate's current profile."""
 
 
+class SupersededAttempt(RuntimeError):
+    """An automatic worker no longer owns the current attempt."""
+
+
 class Store:
     def __init__(self, path, release="development"):
         self.path = str(path)
@@ -432,7 +436,7 @@ class Store:
         # Preserve the integer return contract for manual ingestion and callers.
         return self.ingest_report(source, items)["ingested"]
 
-    def ingest_report(self, source, items):
+    def ingest_report(self, source, items, *, attempt_token=None):
         """Return counts only after the entire validated batch commits."""
         source = identifier(source)
         if not isinstance(items, list) or len(items) > MAX_JOBS:
@@ -453,6 +457,9 @@ class Store:
         accepted = 0
         unchanged = 0
         with self.db() as db:
+            # Fence delayed feed responses in the same transaction as writes.
+            if attempt_token is not None:
+                self._require_automatic_attempt(db, attempt_token)
             for j, version, observed in jobs:
                 key, payload = j["id"], dump(j)
                 current = db.execute("SELECT revision FROM job_source_revisions WHERE id=?", (key,)).fetchone()
@@ -721,6 +728,12 @@ class Store:
         db.execute("INSERT INTO state VALUES('automatic_matching_attempt',?) "
                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (dump(attempt),))
 
+    def _require_automatic_attempt(self, db, token):
+        attempt = self._automatic_attempt(db)
+        if not attempt or attempt["token"] != token or attempt["state"] != "running":
+            raise SupersededAttempt("Automatic matching attempt superseded")
+        return attempt
+
     def begin_automatic_attempt(self):
         token = secrets.token_hex(32)
         with self.db() as db:
@@ -747,9 +760,7 @@ class Store:
         with self.db() as db:
             attempt = None
             if attempt_token is not None:
-                attempt = self._automatic_attempt(db)
-                if not attempt or attempt["token"] != attempt_token or attempt["state"] != "running":
-                    raise RuntimeError("Automatic matching attempt superseded")
+                attempt = self._require_automatic_attempt(db, attempt_token)
             job_rows = db.execute(
                 "SELECT j.payload,o.observed_at FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
                 "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))
@@ -1472,11 +1483,14 @@ def poll(store, feeds):
                     raw = response.read(MAX_BODY + 1)
                 if len(raw) > MAX_BODY:
                     raise ValueError("Feed too large")
-                results[source] = store.ingest_report(source, json.loads(raw))
+                results[source] = store.ingest_report(source, json.loads(raw), attempt_token=token)
+            except SupersededAttempt:
+                raise
             except Exception as exc:
                 # Never log feed contents, URLs, or user data.
                 results[source] = {"error": type(exc).__name__}
         with store.db() as db:
+            store._require_automatic_attempt(db, token)
             db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
                        "SET value=excluded.value", (dump(results),))
         store.refresh(feed_results=results, attempt_token=token)
