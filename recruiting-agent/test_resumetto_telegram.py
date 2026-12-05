@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from agent import Store, handler
 from resumetto_binding import BindingGrant, LinkedCandidateResolver
 from resumetto_bot_bridge import AsyncFeedbackBridge
-from resumetto_feedback_adapter import ACTIONS
+from resumetto_feedback_adapter import ACTIONS, explanation_labels
 from resumetto_telegram import TelegramFeedbackHandlers, install, render_view, render_dismissed, render_profile
 from survey_client import CandidateAPI
 
@@ -163,6 +163,51 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         message, _ = render_view(cards, "en", button, list)
         self.assertIn("Match explanation unavailable.", message)
         self.assertNotIn("fabricated", message)
+
+    def test_distinct_skill_explanations_survive_telegram_rendering(self):
+        evidence = {
+            "job": {"skills": ["déploiement", "de\u0301ploiement", "sql"]},
+            "matched_skills": ["déploiement", "de\u0301ploiement"],
+            "missing_or_unlisted_skills": ["sql"],
+            "match_explanation": {
+                "score_kind": "heuristic_relevance_not_probability",
+                "matched_role_phrases": ["product manager"],
+                "matched_skill_count": 2, "listed_skill_count": 3,
+                "distinct_skill_scoring": {"matched": 1, "listed": 2},
+            },
+        }
+        labels = explanation_labels(evidence)
+        cards = view(30)
+        for card in cards["cards"]:
+            card["title"] = card["company"] = "😀" * 200
+            card["explanation"] = labels
+            card["source_context"] = {lang: ["😀" * 200] * 4 for lang in ("en", "ru")}
+        for lang, prefixes in (
+            ("en", ("Matched roles:", "Source-listed skills: 2/3",
+                    "Scoring: 1/2 distinct skills", "In your profile:", "Not listed in your profile: sql")),
+            ("ru", ("Совпадение ролей:", "Указанные в вакансии навыки: 2/3",
+                    "Для оценки: 1/2 уникальных навыков", "Совпадают с профилем:", "Не указаны в профиле: sql")),
+        ):
+            self.assertEqual(len(labels[lang]), 5)
+            for page in range(1, 7):
+                message, rows = render_view(cards, lang, button, list, page=page)
+                self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+                for prefix in prefixes:
+                    self.assertEqual(message.count(prefix), 5)
+                self.assertEqual(sum(b.get("callback_data", "").startswith("raf:good:")
+                                     for row in rows for b in row), 5)
+            # Even five maximum-length labels must respect the existing budget.
+            for card in cards["cards"]:
+                card["explanation"] = {**labels, lang: [x + "😀" * 200 for x in labels[lang]]}
+            message, _ = render_view(cards, lang, button, list)
+            self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+            for prefix in prefixes:
+                self.assertEqual(message.count(prefix), 5)
+            for card in cards["cards"]:
+                card["explanation"] = labels
+        cards["cards"][0]["explanation"] = {"en": labels["en"] + ["unexpected"]}
+        message, _ = render_view(cards, "en", button, list)
+        self.assertIn("Match explanation unavailable.", message)
 
     def test_source_context_bounded_with_full_explanations(self):
         cards = view(30)

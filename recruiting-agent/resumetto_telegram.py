@@ -104,11 +104,15 @@ def bounded_text(value, units=65):
 def card_explanation(card, lang):
     evidence = card.get("explanation")
     labels = evidence.get(lang) if isinstance(evidence, dict) else None
-    if (not isinstance(labels, list) or not 1 <= len(labels) <= 4
+    if (not isinstance(labels, list) or not 1 <= len(labels) <= 5
             or any(not isinstance(label, str) or not label.strip() for label in labels)):
         labels = ["Причина подбора недоступна." if lang == "ru"
                   else "Match explanation unavailable."]
-    return [bounded_text(label) for label in labels]
+    # Distinct-skill scoring adds a fifth valid label when both skill lists
+    # are present. Share the existing per-card text budget instead of dropping
+    # all evidence; keep the previous bound for ordinary explanations.
+    units = min(65, (264 - len(labels)) // len(labels))
+    return [bounded_text(label, units) for label in labels]
 
 
 def card_source_context(card, lang):
