@@ -205,6 +205,13 @@ def location_keys(values):
     return {unicodedata.normalize("NFC", value) for value in values}
 
 
+def matched_skills(p, j):
+    # Match canonically equivalent terms, but retain source spellings so the
+    # returned lists partition the original source-listed skill entries.
+    keys = location_keys(p["skills"])
+    return sorted(s for s in set(j["skills"]) if unicodedata.normalize("NFC", s) in keys)
+
+
 def features(p, j):
     if p["mode"] != "any" and j["mode"] != p["mode"]:
         return None
@@ -217,7 +224,7 @@ def features(p, j):
         elif not locations.intersection(location_keys([j["location"]])):
             return None
     roles = matched_roles(p, j)
-    matched = sorted(set(p["skills"]) & set(j["skills"]))
+    matched = matched_skills(p, j)
     f = ["role:" + r for r in roles] + ["skill:" + s for s in matched]
     if not roles and not matched:
         return None
@@ -763,7 +770,7 @@ class Store:
                                            -(x[6] or 0), x[1]))
                 for pos, (s, jid, j, f, base, matched, _) in enumerate(ranked[:30]):
                     snapshot = {"job": j, "matched_skills": matched,
-                                "missing_or_unlisted_skills": sorted(set(j["skills"]) - set(p["skills"])),
+                                "missing_or_unlisted_skills": sorted(set(j["skills"]) - set(matched)),
                                 "draft": ("Hello, I'm interested in the " + j["title"] + " position at " +
                                           j["company"] + ". " + ("My relevant skills include " +
                                           ", ".join(matched) + ". " if matched else "") +
@@ -786,6 +793,8 @@ class Store:
                         identity.append("role-alias-equivalence-v2")
                     if [x[5:] for x in f if x.startswith("role:")] != legacy_roles:
                         identity.append("role-canonical-equivalence-v1")
+                    if matched != sorted(set(p["skills"]) & set(j["skills"])):
+                        identity.append("skill-canonical-equivalence-v1")
                     rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))

@@ -640,6 +640,82 @@ class RecruitingTests(unittest.TestCase):
         restarted.refresh()
         self.assertEqual(by_job(restarted, "alice"), after)
 
+    def test_canonical_skill_matching_preserves_source_partition(self):
+        cases = (
+            (["déploiement"], ["de\u0301ploiement"], ["de\u0301ploiement"]),
+            (["de\u0301ploiement"], ["déploiement"], ["déploiement"]),
+            (["réseaux"], ["re\u0301seaux", "sql"], ["re\u0301seaux"]),
+            (["python"], ["python", "sql"], ["python"]),
+            (["c++"], ["c"], []),
+            (["déploiement"], ["deploiement"], []),
+            (["python"], ["ｐｙｔｈｏｎ"], []),
+            (["sql"], ["nosql"], []),
+            ([], ["python"], []),
+            (["déploiement", "de\u0301ploiement"], ["déploiement"], ["déploiement"]),
+            (["déploiement"], ["déploiement", "de\u0301ploiement"],
+             sorted(["déploiement", "de\u0301ploiement"])),
+        )
+        for skills, listed, expected in cases:
+            with self.subTest(skills=skills, listed=listed):
+                p = profile(dict(self.p, skills=skills))
+                j = job(dict(self.j, skills=listed), "demo")
+                f, base, matched = features(p, j)
+                self.assertEqual(matched, expected)
+                self.assertEqual(f, ["role:product manager"] + ["skill:" + s for s in expected])
+                self.assertAlmostEqual(base, min(.98, .65 + .33 * len(expected) / len(listed)))
+                self.assertIsNone(features(dict(p, mode="onsite"), j))
+                self.assertIsNone(features(dict(p, locations=["france"]),
+                                           dict(j, remote_locations=["germany"])))
+                skill_only = features(dict(p, roles=["unrelated"]), j)
+                self.assertEqual(skill_only is not None, bool(expected))
+
+    def test_canonical_skill_upgrade_preserves_old_evidence_and_client_partition(self):
+        from shortlist_client import match_labels, skill_detail_labels
+
+        self.s.save_profile("alice", dict(self.p, skills=["python", "déploiement"]))
+        self.s.save_profile("bob", dict(self.p, roles=["unrelated"], skills=["deploiement"]))
+        self.s.ingest("demo", [
+            self.j,
+            dict(self.j, id="changed", skills=["de\u0301ploiement", "sql"]),
+            dict(self.j, id="new", title="Unrelated specialist", skills=["de\u0301ploiement"]),
+        ])
+
+        def by_job(store, user):
+            return {r["job"]["id"]: r for r in store.recommendations(user)}
+
+        # Reproduce the pre-upgrade skill matcher and its original IDs.
+        with patch("agent.matched_skills", side_effect=lambda p, j:
+                   sorted(set(p["skills"]) & set(j["skills"]))):
+            self.s.refresh()
+        before = by_job(self.s, "alice")
+        self.assertEqual(set(before), {"demo:one", "demo:changed"})
+        old = before["demo:changed"]["recommendation_id"]
+        self.assertEqual(before["demo:changed"]["matched_skills"], [])
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted, "alice")
+        self.assertEqual(set(after), set(before) | {"demo:new"})
+        self.assertEqual(after["demo:one"], before["demo:one"])
+        changed = after["demo:changed"]
+        self.assertNotEqual(changed["recommendation_id"], old)
+        self.assertEqual(changed["matched_skills"], ["de\u0301ploiement"])
+        self.assertEqual(changed["missing_or_unlisted_skills"], ["sql"])
+        self.assertEqual(changed["match_explanation"]["listed_skill_coverage"], .5)
+        self.assertGreater(changed["score"], before["demo:changed"]["score"])
+        for lang in ("en", "ru"):
+            self.assertTrue(match_labels(changed, lang))
+            self.assertEqual(len(skill_detail_labels(changed, lang)), 2)
+        self.assertEqual(set(by_job(restarted, "bob")), {"demo:new"})
+        self.assertEqual(by_job(restarted, "bob")["demo:new"]["matched_skills"], [])
+        with restarted.db() as db:
+            row = db.execute("SELECT features,snapshot FROM recommendations WHERE id=?", (old,)).fetchone()
+            self.assertEqual(json.loads(row["features"]), ["role:product manager"])
+            self.assertEqual(json.loads(row["snapshot"])["matched_skills"], [])
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?", ("alice",)).fetchone()[0], old)
+        restarted.refresh()
+        self.assertEqual(by_job(restarted, "alice"), after)
+
     def test_remote_restriction_source_edit_invalidates_and_preserves_history(self):
         self.s.save_profile("alice", dict(self.p, locations=["Germany"]))
         self.s.save_profile("bob", dict(self.p, locations=["Canada"]))
