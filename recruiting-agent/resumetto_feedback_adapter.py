@@ -11,6 +11,8 @@ import time
 from urllib.error import HTTPError
 
 from history_client import safe_text
+from profile_client import snapshot
+from profile_actions import ProfileActions
 from shortlist_client import display_url, freshness_label, match_labels, skill_detail_labels, work_labels
 
 # Separate namespace: never consume Resumetto's existing vf:/va: callbacks.
@@ -19,9 +21,12 @@ ACTIONS = {
     "good": (1, None),
     "not_fit": (0, None),
     "wrong_role": (0, "wrong_role"),
+    "wrong_skills": (0, "wrong_skills"),
     "location": (0, "wrong_location"),
     "other": (0, "other"),
 }
+RETRACT = "retract"
+DISMISSED_OPEN = "raf:dismissed:open"
 CALLBACK = re.compile(r"raf:([a-z_]+):([0-9a-f]{24})")
 HEX = re.compile(r"[0-9a-f]{64}")
 STATES = ("ready", "profile_required", "paused", "awaiting_refresh", "no_current_matches")
@@ -71,8 +76,10 @@ class ShortlistFeedbackSession:
         self._lock = threading.Lock()
         self._pending = {}
         self._expires = 0
+        self.profile_actions = ProfileActions(api, clock=clock)
 
     def clear(self):
+        self.profile_actions.clear()
         with self._lock:
             self._pending.clear()
 
@@ -98,7 +105,7 @@ class ShortlistFeedbackSession:
                 token = secrets.token_hex(12)
                 if token in pending:
                     raise ValueError("Callback collision")
-                pending[token] = (key, version)
+                pending[token] = (key, version, False)
                 job = rec["job"]
                 cards.append({
                     "title": safe_text(job.get("title")),
@@ -115,26 +122,75 @@ class ShortlistFeedbackSession:
                     "matching_cycle": raw.get("matching_cycle"),
                     "automatic_matching_attempt": raw.get("automatic_matching_attempt")}
 
+    def load_profile(self):
+        """Explicit read only; never expose the version or candidate credential."""
+        try:
+            raw = self._api.request("GET", "/profile")
+        except HTTPError as exc:
+            status = exc.code
+            exc.close()
+            if status == 404:
+                return {"status": "profile_required"}
+            raise
+        current, _ = snapshot(raw)
+        return {"status": "profile", "profile": current}
+
+    def load_dismissed(self):
+        """Review negative ratings, not a list of currently open vacancies."""
+        with self._lock:
+            self._pending.clear()
+            raw = self._api.request("GET", "/feedback/dismissed")
+            items = raw.get("dismissed")
+            if (raw.get("kind") != "negative_ratings_not_current_vacancies"
+                    or not isinstance(items, list) or len(items) > 30):
+                raise ValueError("Invalid dismissed ratings")
+            seen, pending, cards = set(), {}, []
+            for item in items:
+                if not isinstance(item, dict):
+                    raise ValueError("Invalid rating")
+                key, version = item.get("recommendation_id"), item.get("rating_version")
+                if (not isinstance(key, str) or not HEX.fullmatch(key) or key in seen
+                        or not isinstance(version, str) or not HEX.fullmatch(version)):
+                    raise ValueError("Invalid rating identity")
+                seen.add(key)
+                token = secrets.token_hex(12)
+                if token in pending:
+                    raise ValueError("Callback collision")
+                pending[token] = (key, version, True)
+                cards.append({"title": safe_text(item.get("title")),
+                              "company": safe_text(item.get("company")),
+                              "callback": "raf:" + RETRACT + ":" + token})
+            self._pending = pending
+            self._expires = self._clock() + 600
+            return cards
+
     def submit(self, callback):
         """One explicit rating. Result is saved, reopen, unconfirmed or invalid."""
         match = CALLBACK.fullmatch(callback) if isinstance(callback, str) and len(callback) <= 64 else None
-        if not match or match[1] not in ACTIONS:
+        if not match or (match[1] not in ACTIONS and match[1] != RETRACT):
             return "invalid"
         with self._lock:
             if self._clock() >= self._expires:
                 self._pending.clear()
                 return "reopen"
-            item = self._pending.pop(match[2], None)
+            item = self._pending.get(match[2])
             if item is None:
                 return "reopen"
+            if item[2] != (match[1] == RETRACT):
+                return "invalid"
+            del self._pending[match[2]]
             # Consume every action for this card before attempting I/O. No retry,
             # no legacy /feedback fallback, no implicit application/outcome.
-            rating, reason = ACTIONS[match[1]]
-            data = {"recommendation_id": item[0], "expected_rating_version": item[1],
-                    "rating": rating}
-            if reason is not None:
-                data["reason"] = reason
             try:
+                if match[1] == RETRACT:
+                    result = self._api.request("POST", "/feedback/retract-rating", {
+                        "recommendation_id": item[0], "rating_version": item[1]})
+                    return "retracted" if result.get("retracted") is True else "unconfirmed"
+                rating, reason = ACTIONS[match[1]]
+                data = {"recommendation_id": item[0], "expected_rating_version": item[1],
+                        "rating": rating}
+                if reason is not None:
+                    data["reason"] = reason
                 result = self._api.request("POST", "/feedback/current-rating", data)
                 return "saved" if result.get("accepted") is True else "unconfirmed"
             except HTTPError as exc:

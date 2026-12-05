@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
 MAX_BODY = 1_048_576
+MAX_JSON_DEPTH = 32
 MAX_JOBS = 2000
 FRESH_SECONDS = 14 * 86400
 SNAPSHOT_RETENTION_SECONDS = 90 * 86400
@@ -106,6 +108,11 @@ def profile(raw):
          "locations": terms(raw.get("locations", [])),
          "mode": raw.get("mode", "any"),
          "paused": flag(raw.get("paused", False))}
+    # Case folding can expand Unicode (e.g. ß -> ss). Keep stored profiles
+    # readable and resubmittable by the candidate preference contract.
+    if any(len(term) > 100 for field in ("roles", "skills", "locations")
+           for term in p[field]):
+        raise ValueError("Normalized profile term exceeds 100 characters")
     if not p["roles"] or p["mode"] not in MODES:
         raise ValueError("Specify roles and a valid mode")
     return p
@@ -166,12 +173,23 @@ EXTENDED_ROLE_ALIASES = {role: tuple(other for other in group if other != role)
                          for group in EXTENDED_ROLE_ALIAS_GROUPS for role in group}
 
 
-def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True):
+def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True, canonical=True, mark_boundaries=True):
     title = j["title"].casefold()
     normalized_title = role_phrase_text(title) if normalize else title
+    canonical_title = role_phrase_text(unicodedata.normalize("NFC", title)) if normalize and canonical else None
 
     def contains(phrase, text):
-        return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
+        pattern = r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
+        if not (normalize and canonical and mark_boundaries):
+            return re.search(pattern, text) is not None
+        # Python's \w excludes combining marks. They are not word boundaries:
+        # rejecting adjacent marks prevents partial matches in decomposed titles.
+        for match in re.finditer(pattern, text):
+            if ((match.start() and unicodedata.category(text[match.start() - 1]).startswith("M")) or
+                    (match.end() < len(text) and unicodedata.category(text[match.end()]).startswith("M"))):
+                continue
+            return True
+        return False
 
     def matches(role):
         if contains(role, title):
@@ -182,28 +200,62 @@ def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True):
         candidates = ROLE_ALIASES.get(phrase, ())
         if extended_aliases:
             candidates += EXTENDED_ROLE_ALIASES.get(phrase, ())
-        return contains(phrase, normalized_title) or (aliases and any(
-            contains(other, normalized_title) for other in candidates))
+        if contains(phrase, normalized_title) or (aliases and any(
+                contains(other, normalized_title) for other in candidates)):
+            return True
+        # Canonical equivalence only; do not strip accents or expand compatibility characters.
+        return canonical_title is not None and contains(
+            role_phrase_text(unicodedata.normalize("NFC", role)), canonical_title)
 
     return [r for r in p["roles"] if matches(r)]
+
+
+def location_keys(values):
+    # Canonical equivalence only: no accent stripping, aliases or prefix matching.
+    # Keep stored terms and snapshots unchanged.
+    return {unicodedata.normalize("NFC", value) for value in values}
+
+
+def matched_skills(p, j):
+    # Match canonically equivalent terms, but retain source spellings so the
+    # returned lists partition the original source-listed skill entries.
+    keys = location_keys(p["skills"])
+    return sorted(s for s in set(j["skills"]) if unicodedata.normalize("NFC", s) in keys)
+
+
+def scoring_skills(matched):
+    # One feature per canonical skill. Prefer the composed source spelling
+    # when present; preserve the existing feature for singleton groups.
+    groups = {}
+    for skill in matched:
+        key = unicodedata.normalize("NFC", skill)
+        if key not in groups or skill == key:
+            groups[key] = skill
+    return sorted(groups.values())
+
+
+def skill_scoring_counts(matched, listed):
+    return len(location_keys(matched)), len(location_keys(listed))
 
 
 def features(p, j):
     if p["mode"] != "any" and j["mode"] != p["mode"]:
         return None
     if p["locations"]:
+        locations = location_keys(p["locations"])
         if j["mode"] == "remote":
             allowed = j.get("remote_locations")
-            if allowed is not None and not set(p["locations"]).intersection(allowed):
+            if allowed is not None and not locations.intersection(location_keys(allowed)):
                 return None
-        elif j["location"] not in p["locations"]:
+        elif not locations.intersection(location_keys([j["location"]])):
             return None
     roles = matched_roles(p, j)
-    matched = sorted(set(p["skills"]) & set(j["skills"]))
-    f = ["role:" + r for r in roles] + ["skill:" + s for s in matched]
+    matched = matched_skills(p, j)
+    f = ["role:" + r for r in roles] + ["skill:" + s for s in scoring_skills(matched)]
     if not roles and not matched:
         return None
-    coverage = len(matched) / max(1, len(j["skills"]))
+    matched_count, listed_count = skill_scoring_counts(matched, j["skills"])
+    coverage = matched_count / max(1, listed_count)
     return f, min(.98, .25 + .4 * bool(roles) + .33 * coverage), matched
 
 
@@ -348,6 +400,10 @@ class ProfileEditConflict(Exception):
     """The displayed preferences no longer describe the candidate's current profile."""
 
 
+class SupersededAttempt(RuntimeError):
+    """An automatic worker no longer owns the current attempt."""
+
+
 class Store:
     def __init__(self, path, release="development"):
         self.path = str(path)
@@ -381,7 +437,7 @@ class Store:
         # Preserve the integer return contract for manual ingestion and callers.
         return self.ingest_report(source, items)["ingested"]
 
-    def ingest_report(self, source, items):
+    def ingest_report(self, source, items, *, attempt_token=None):
         """Return counts only after the entire validated batch commits."""
         source = identifier(source)
         if not isinstance(items, list) or len(items) > MAX_JOBS:
@@ -402,6 +458,9 @@ class Store:
         accepted = 0
         unchanged = 0
         with self.db() as db:
+            # Fence delayed feed responses in the same transaction as writes.
+            if attempt_token is not None:
+                self._require_automatic_attempt(db, attempt_token)
             for j, version, observed in jobs:
                 key, payload = j["id"], dump(j)
                 current = db.execute("SELECT revision FROM job_source_revisions WHERE id=?", (key,)).fetchone()
@@ -544,9 +603,9 @@ class Store:
                     "SELECT j.payload FROM shortlist s JOIN jobs j ON j.id=? "
                     "LEFT JOIN job_source_observations o ON o.id=j.id "
                     "JOIN profiles p ON p.user=s.user AND p.rev=? "
-                    "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen)>=? "
+                    "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
                     "AND json_extract(j.payload,'$.active')=1",
-                    (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS)).fetchone()
+                    (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS, now)).fetchone()
                 snapshot = json.loads(rec["snapshot"])["job"]
                 if (current is None or json.loads(current["payload"]) != snapshot or
                         self.dismissed_jobs(db, user).get(rec["job"]) == snapshot):
@@ -670,6 +729,12 @@ class Store:
         db.execute("INSERT INTO state VALUES('automatic_matching_attempt',?) "
                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (dump(attempt),))
 
+    def _require_automatic_attempt(self, db, token):
+        attempt = self._automatic_attempt(db)
+        if not attempt or attempt["token"] != token or attempt["state"] != "running":
+            raise SupersededAttempt("Automatic matching attempt superseded")
+        return attempt
+
     def begin_automatic_attempt(self):
         token = secrets.token_hex(32)
         with self.db() as db:
@@ -692,17 +757,16 @@ class Store:
             failures = sum("error" in result for result in feed_results.values())
             feed_status = ("all_failed" if failures == len(feed_results) else
                            "partial_failure" if failures else "all_requests_succeeded")
-        now = time.time()
         with self.db() as db:
+            now = time.time()
             attempt = None
             if attempt_token is not None:
-                attempt = self._automatic_attempt(db)
-                if not attempt or attempt["token"] != attempt_token or attempt["state"] != "running":
-                    raise RuntimeError("Automatic matching attempt superseded")
-            jobs = [json.loads(r["payload"]) for r in db.execute(
-                "SELECT j.payload FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
-                "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))]
-            jobs = [j for j in jobs if j["active"]]
+                attempt = self._require_automatic_attempt(db, attempt_token)
+            job_rows = db.execute(
+                "SELECT j.payload,o.observed_at FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
+                "WHERE COALESCE(o.observed_at,j.seen) BETWEEN ? AND ?", (now - FRESH_SECONDS, now))
+            jobs = [(json.loads(r["payload"]), r["observed_at"]) for r in job_rows]
+            jobs = [(j, observed) for j, observed in jobs if j["active"]]
             for row in db.execute("SELECT * FROM profiles").fetchall():
                 user, rev, p = row["user"], row["rev"], json.loads(row["payload"])
                 db.execute("DELETE FROM shortlist WHERE user=?", (user,))
@@ -731,17 +795,20 @@ class Store:
                                         (user,)).fetchone()
                 ranked = []
                 dismissed = self.dismissed_jobs(db, user)
-                for j in jobs:
+                for j, observed in jobs:
                     if dismissed.get(j["id"]) == j:
                         continue
                     match = features(p, j)
                     if match:
                         f, base, matched = match
-                        ranked.append((score(base, f, weights), j["id"], j, f, base, matched))
-                ranked.sort(key=lambda x: (-x[0], x[1]))
-                for pos, (s, jid, j, f, base, matched) in enumerate(ranked[:30]):
+                        ranked.append((score(base, f, weights), j["id"], j, f, base, matched, observed))
+                # Only break exact relevance ties. Source observations are not
+                # independently verified; receipt-only timestamps are not comparable.
+                ranked.sort(key=lambda x: (-x[0], x[6] is None,
+                                           -(x[6] or 0), x[1]))
+                for pos, (s, jid, j, f, base, matched, _) in enumerate(ranked[:30]):
                     snapshot = {"job": j, "matched_skills": matched,
-                                "missing_or_unlisted_skills": sorted(set(j["skills"]) - set(p["skills"])),
+                                "missing_or_unlisted_skills": sorted(set(j["skills"]) - set(matched)),
                                 "draft": ("Hello, I'm interested in the " + j["title"] + " position at " +
                                           j["company"] + ". " + ("My relevant skills include " +
                                           ", ".join(matched) + ". " if matched else "") +
@@ -753,14 +820,27 @@ class Store:
                     # Only changed evidence needs a new ID on upgrade. Preserve
                     # previous snapshots and their ratings; never overwrite a
                     # skill-only explanation with newly recognized role evidence.
-                    hyphen_roles = matched_roles(p, j, aliases=False)
-                    if hyphen_roles != matched_roles(p, j, normalize=False):
+                    hyphen_roles = matched_roles(p, j, aliases=False, canonical=False)
+                    if hyphen_roles != matched_roles(p, j, normalize=False, canonical=False):
                         identity.append("role-hyphen-equivalence-v1")
-                    original_alias_roles = matched_roles(p, j, extended_aliases=False)
+                    original_alias_roles = matched_roles(p, j, extended_aliases=False, canonical=False)
                     if original_alias_roles != hyphen_roles:
                         identity.append("role-alias-equivalence-v1")
-                    if [x[5:] for x in f if x.startswith("role:")] != original_alias_roles:
+                    legacy_roles = matched_roles(p, j, canonical=False)
+                    if legacy_roles != original_alias_roles:
                         identity.append("role-alias-equivalence-v2")
+                    prior_canonical_roles = matched_roles(p, j, mark_boundaries=False)
+                    if prior_canonical_roles != legacy_roles:
+                        identity.append("role-canonical-equivalence-v1")
+                    if [x[5:] for x in f if x.startswith("role:")] != prior_canonical_roles:
+                        identity.append("role-mark-boundary-v1")
+                    if matched != sorted(set(p["skills"]) & set(j["skills"])):
+                        identity.append("skill-canonical-equivalence-v1")
+                    counts = skill_scoring_counts(matched, j["skills"])
+                    if counts != (len(matched), len(j["skills"])):
+                        identity.append("distinct-skill-scoring-v1")
+                        snapshot["skill_scoring_counts"] = {
+                            "matched": counts[0], "listed": counts[1]}
                     rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
@@ -849,14 +929,15 @@ class Store:
                     "automatic_matching_attempt": attempt_view}
 
     def _recommendations(self, db, user):
+        now = time.time()
         rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
                           "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
                           "JOIN recommendations r ON r.id=s.rec "
                           "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
                           "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
-                          "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
+                          "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
                           "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
-                          (user, user, time.time()-FRESH_SECONDS))
+                          (user, user, now - FRESH_SECONDS, now))
         dismissed = self.dismissed_jobs(db, user)
         results = []
         for r in rows:
@@ -879,6 +960,8 @@ class Store:
                            "baseline_score": baseline,
                            "personalization_adjustment": round(final - baseline, 4),
                            "score_kind": "heuristic_relevance_not_probability"}
+            if "skill_scoring_counts" in snapshot:
+                explanation["distinct_skill_scoring"] = snapshot["skill_scoring_counts"]
             observed = r["source_observed_at"]
             freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
                          "timestamp": observed if observed is not None else r["received_at"],
@@ -1389,6 +1472,33 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError("Feed redirects disabled")
 
 
+def unique_feed_object(pairs):
+    """Reject ambiguous JSON objects before any request or feed writes."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def bounded_json(raw):
+    """Decode external JSON with a bounded container depth (root is depth one)."""
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_feed_object)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+    stack = [(data, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, (dict, list)):
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting too deep")
+            children = value.values() if isinstance(value, dict) else value
+            stack.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+    return data
+
+
 def poll(store, feeds):
     # Commit the start before network or ranking work. A crash leaves an
     # unconfirmed attempt; success is committed with the shortlist.
@@ -1400,13 +1510,22 @@ def poll(store, feeds):
                 with build_opener(NoRedirect()).open(Request(url, headers={"Accept": "application/json"}),
                                                       timeout=10) as response:
                     raw = response.read(MAX_BODY + 1)
-                if len(raw) > MAX_BODY:
-                    raise ValueError("Feed too large")
-                results[source] = store.ingest_report(source, json.loads(raw))
+                    if len(raw) > MAX_BODY:
+                        raise ValueError("Feed too large")
+                    # HTTPResponse.read(amt) can return a valid JSON prefix on
+                    # premature EOF instead of raising IncompleteRead. A known
+                    # Content-Length leaves the unread byte count in length.
+                    if response.length not in (None, 0):
+                        raise ValueError("Incomplete feed response")
+                results[source] = store.ingest_report(
+                    source, bounded_json(raw), attempt_token=token)
+            except SupersededAttempt:
+                raise
             except Exception as exc:
                 # Never log feed contents, URLs, or user data.
                 results[source] = {"error": type(exc).__name__}
         with store.db() as db:
+            store._require_automatic_attempt(db, token)
             db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
                        "SET value=excluded.value", (dump(results),))
         store.refresh(feed_results=results, attempt_token=token)
@@ -1454,10 +1573,20 @@ def handler(store, admin, users, interval):
             self.wfile.write(raw)
 
         def body(self):
-            length = int(self.headers.get("Content-Length", "-1"))
-            if length < 0 or length > MAX_BODY:
+            # This HTTP/1.0 handler supports only one explicit byte length.
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get_all("Transfer-Encoding") is not None or len(lengths) != 1:
+                raise ValueError("Invalid request framing")
+            raw_length = lengths[0].strip(" \t")
+            if not re.fullmatch(r"[0-9]+", raw_length):
                 raise ValueError("Invalid request size")
-            data = json.loads(self.rfile.read(length))
+            length = int(raw_length)
+            if length > MAX_BODY:
+                raise ValueError("Invalid request size")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("Incomplete request body")
+            data = bounded_json(raw)
             if not isinstance(data, dict):
                 raise ValueError("Expected JSON object")
             return data
@@ -1466,7 +1595,9 @@ def handler(store, admin, users, interval):
             try:
                 if self.path == "/health" and self.command == "GET":
                     last = store.health()["last_cycle"]
-                    fresh = last is not None and time.time() - last < 3 * interval + 120
+                    now = time.time()
+                    # A future cycle after a clock rollback is not proof of readiness.
+                    fresh = last is not None and 0 < last <= now and now - last < 3 * interval + 120
                     return self.reply(200 if fresh else 503, {"healthy": fresh})
                 token = self.headers.get("Authorization", "").removeprefix("Bearer ")
                 if not self.headers.get("Authorization", "").startswith("Bearer ") or not token.isascii():

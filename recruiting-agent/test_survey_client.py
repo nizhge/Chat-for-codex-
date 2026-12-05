@@ -382,6 +382,56 @@ class SurveyClientTests(unittest.TestCase):
     def test_cli_recovered_rating_survives_failed_optional_read(self):
         self.check_confirmed_rating_with_failed_followup(recover=True)
 
+    def test_followup_contract_rejects_unusable_optional_questions(self):
+        self.a.consent(True)
+        prompt = {"release": "release-1", "area": "matching"}
+        valid = {**prompt, "rating": 2, "interaction_token": "a" * 48,
+                 "reason_codes": ["wrong_role", "other"],
+                 "question_key": "satisfaction.reason.matching",
+                 "question": "What could we improve?"}
+        cases = (
+            ("valid", {}, True),
+            ("missing token", {"interaction_token": None}, False),
+            ("bad token", {"interaction_token": "x"}, False),
+            ("empty reasons", {"reason_codes": []}, False),
+            ("unknown reason", {"reason_codes": ["invalid"]}, False),
+            ("duplicate reasons", {"reason_codes": ["other", "other"]}, False),
+            ("nested reason", {"reason_codes": [{}]}, False),
+            ("wrong question key", {"question_key": "wrong"}, False),
+            ("missing question", {"question": None}, False),
+            ("wrong area", {"area": "overall"}, False),
+            ("bad reason shape", {"reason_codes": "other"}, False),
+            ("float rating", {"rating": 2.0}, False),
+        )
+        for name, changes, accepted in cases:
+            with self.subTest(name=name):
+                self.a.clear()
+                item = self.a.restore_follow_up(prompt, 2, {
+                    "follow_up": {**valid, **changes}})
+                self.assertEqual(item is not None, accepted)
+                self.assertEqual(self.a.pending is not None, accepted)
+                self.assertEqual(self.a.follow_up_unavailable, not accepted)
+                self.assertIsNone(self.a.uncertain)
+
+    def test_confirmed_rating_survives_missing_followup_token(self):
+        self.a.consent(True)
+        generation, _ = self.a.begin("recommendations_viewed")
+        original = self.a.api.request
+
+        def request(method, path, data=None):
+            result = original(method, path, data)
+            if path == "/satisfaction":
+                del result["follow_up"]["interaction_token"]
+            return result
+
+        self.a.api.request = request
+        self.assertIsNone(self.a.rate(generation, 2))
+        self.assertTrue(self.a.follow_up_unavailable)
+        self.assertIsNone(self.a.pending)
+        self.assertIsNone(self.a.uncertain)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 1)
+
     def test_mismatched_followup_is_not_rendered_after_confirmed_rating(self):
         self.a.consent(True)
         generation, _ = self.a.begin("recommendations_viewed")
@@ -548,6 +598,40 @@ class SurveyClientTests(unittest.TestCase):
         for value in ("2025-01-01", "2025-01-01T12:00", "9999-01-01T12:00Z"):
             with self.assertRaises(ValueError):
                 event_timestamp(value)
+
+    def test_history_client_rejects_normalized_invalid_offsets(self):
+        invalid = ("2025-01-01T12:00+02:60", "2025-01-01T12:00-02:60",
+                   "2025-01-01T12:00+00:99", "2025-01-01T12:00-00:60",
+                   "2025-01-01T12:00+24:00")
+        for value in invalid:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                event_timestamp(value)
+        for value in ("2025-01-01T12:00+03:00", "2025-01-01T09:00Z",
+                      "2025-01-01T04:00-05:00", "2025-01-01T14:30+05:30"):
+            with self.subTest(value=value):
+                self.assertEqual(event_timestamp(value), 1735722000)
+
+    def test_history_client_invalid_offset_never_writes_outcome_or_correction(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        original = self.a.api.request
+        original("POST", "/feedback", {"recommendation_id": rid, "outcome": "interview"})
+        writes = []
+
+        def request(method, path, data=None):
+            if method == "POST":
+                writes.append((path, data))
+            return original(method, path, data)
+
+        self.a.api.request = request
+        for values in (("1", "1", "2025-01-01T12:00+02:60", "y"),
+                       ("1", "c", "1", "2025-01-01T12:00-02:60", "y")):
+            answers = iter(values)
+            output = []
+            run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+            self.assertIn("Invalid event time. Nothing was sent.", output)
+        self.assertEqual(writes, [])
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"interview": None})
 
     def test_transport_rejects_insecure_origin_and_unexpected_routes(self):
         for origin in ("http://example.org", "https://user@example.org", "https://example.org/path"):

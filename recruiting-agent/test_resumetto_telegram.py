@@ -12,7 +12,7 @@ from agent import Store, handler
 from resumetto_binding import BindingGrant, LinkedCandidateResolver
 from resumetto_bot_bridge import AsyncFeedbackBridge
 from resumetto_feedback_adapter import ACTIONS
-from resumetto_telegram import TelegramFeedbackHandlers, install, render_view
+from resumetto_telegram import TelegramFeedbackHandlers, install, render_view, render_dismissed, render_profile
 from survey_client import CandidateAPI
 
 
@@ -79,7 +79,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("All configured feed requests failed", text)
         self.assertIn("latest automatic matching attempt failed", text)
         self.assertIn("<b>Synthetic</b>", text)
-        self.assertEqual(len(rows), 17)
+        self.assertEqual(len(rows), 22)
         self.assertTrue(all(len(b["callback_data"].encode()) <= 64
                             for row in rows for b in row if "callback_data" in b))
         empty, keyboard = render_view(view(0), "en", button, list)
@@ -93,7 +93,50 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         unsafe = view()
         unsafe["cards"][0]["source_url"] = "https://user:pass@example.org/job"
         _, rows = render_view(unsafe, "en", button, list)
-        self.assertEqual(len(rows), 3)
+        self.assertEqual(len(rows), 4)
+
+    def test_skill_reason_is_visible_on_every_page_in_both_languages(self):
+        shortlist = view(30)
+        for lang, label in (("en", "Wrong skills"), ("ru", "Не те навыки")):
+            for page in range(1, 7):
+                _, rows = render_view(shortlist, lang, button, list, page=page)
+                displayed = [b for row in rows for b in row
+                             if b.get("callback_data", "").startswith("raf:wrong_skills:")]
+                expected = shortlist["cards"][(page - 1) * 5:page * 5]
+                self.assertEqual(len(displayed), 5)
+                self.assertEqual([b["callback_data"] for b in displayed],
+                                 [card["callbacks"]["wrong_skills"] for card in expected])
+                self.assertTrue(all(b["text"].endswith(label) for b in displayed))
+                self.assertTrue(all(len(row) <= 2 for row in rows))
+                self.assertTrue(all(len(b["callback_data"].encode()) <= 64 for b in displayed))
+
+    def test_profile_preview_is_localized_and_bounded(self):
+        profile = {key: ["😀" * 100] * 50 for key in ("roles", "skills", "locations")}
+        profile.update(mode="remote", paused=True)
+        for lang in ("ru", "en"):
+            text = render_profile(profile, lang)
+            self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+            self.assertEqual(text.count("…"), 15)
+            self.assertEqual(text.count("45"), 3)
+            self.assertIn("Подбор приостановлен: да" if lang == "ru" else "Matching paused: yes", text)
+        profile["roles"] = ["<b>synthetic</b>\u001b"]
+        text = render_profile(profile, "en")
+        self.assertNotIn("\u001b", text)
+        self.assertIn("<b>synthetic</b>", text)
+
+    def test_dismissed_render_is_bounded_and_rejects_forged_actions(self):
+        cards = [{"title": "😀" * 200, "company": "😀" * 200,
+                  "callback": "raf:retract:" + f"{i:024x}"} for i in range(30)]
+        for lang in ("en", "ru"):
+            message, rows = render_dismissed(cards, lang, button, list)
+            self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+            self.assertEqual(len(rows), 30)
+            self.assertTrue(all(len(row[0]["callback_data"].encode()) <= 64 for row in rows))
+        self.assertIsNone(render_dismissed([], "en", button, list)[1])
+        with self.assertRaises(ValueError):
+            render_dismissed(cards + cards[:1], "en", button, list)
+        with self.assertRaises(ValueError):
+            render_dismissed([dict(cards[0], callback="raf:good:" + "a" * 24)], "en", button, list)
 
     def test_explanations_are_localized_bounded_and_plain_text(self):
         cards = view(5)
@@ -112,7 +155,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<b>python</b>", message)
         self.assertNotIn("\x00", message)
         self.assertIn("…", message)
-        self.assertEqual(len(rows), 16)
+        self.assertEqual(len(rows), 21)
         message, _ = render_view(cards, "ru", button, list)
         self.assertIn("Совпадение ролей: продакт", message)
         self.assertNotIn("Source-listed skills", message)
@@ -141,7 +184,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(message.count("Source work mode: remote"), 5)
             self.assertIn("…", message)
             self.assertIn("not independently verified", message)
-            self.assertEqual(len(rows), 17)
+            self.assertEqual(len(rows), 22)
         message, _ = render_view(cards, "ru", button, list)
         self.assertIn("Формат по данным источника: удалённо", message)
         cards["cards"][0]["source_context"] = {"en": ["fabricated", None]}
@@ -174,6 +217,42 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         bad["cards"][0]["callbacks"] = {}
         with self.assertRaises(ValueError):
             render_view(bad, "en", button, list, page=2)
+
+    async def test_terms_command_preview_confirmation_and_private_isolation(self):
+        from resumetto_bot_bridge import CandidateBinding
+        from resumetto_feedback_adapter import ShortlistFeedbackSession
+        profile = dict(roles=["analyst"], skills=["python"], locations=["example"],
+                       mode="remote", paused=False)
+        api = Mock()
+        api.request.return_value = {"profile": profile, "profile_version": "a" * 64}
+        resolver = Mock(return_value=CandidateBinding(1, ShortlistFeedbackSession(api)))
+        bridge = AsyncFeedbackBridge(resolver, enabled=True)
+        h = self.handlers(bridge)
+        u, m = update(chat_type="group")
+        await h.open(u, Obj(args=["skills", "sql"]))
+        m.reply_text.assert_not_awaited()
+        resolver.assert_not_called()
+        u, m = update()
+        await h.open(u, Obj(args=["skills", "Python,", "SQL"]))
+        reply = m.reply_text.call_args
+        self.assertIn("replace entire list (1 → 2)", reply.args[0])
+        self.assertIn("• python", reply.args[0])
+        self.assertIn("• sql", reply.args[0])
+        self.assertIsNone(reply.kwargs["parse_mode"])
+        data = reply.kwargs["reply_markup"][0][0]["callback_data"]
+        api.request.assert_called_once_with("GET", "/profile")
+        u, m = update(actor=2, callback=data)
+        await h.callback(u, None)
+        self.assertEqual(api.request.call_count, 1)
+        saved = dict(profile, skills=["python", "sql"])
+        api.request.return_value = {"profile": saved, "profile_version": "b" * 64}
+        u, m = update(callback=data)
+        await h.callback(u, None)
+        self.assertIn("Settings saved", m.reply_text.call_args.args[0])
+        api.request.assert_called_with("PUT", "/profile/preferences", {
+            "profile": saved, "expected_profile_version": "a" * 64})
+        await h.callback(u, None)
+        self.assertEqual(api.request.call_count, 2)
 
     async def test_navigation_reloads_without_rating_and_rejects_invalid_pages(self):
         bridge = Obj(open_private=AsyncMock(return_value={"status": "opened", "view": view(6)}),
@@ -272,6 +351,22 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         grants = {1: BindingGrant(1, "a"*64, CandidateAPI(origin, "a"*32)),
                   2: BindingGrant(2, "b"*64, CandidateAPI(origin, "b"*32))}
         h = self.handlers(AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True))
+        before = {candidate: store.get_profile(candidate) for candidate in ("a", "b")}
+        for actor, own, other in ((1, "python", "sql"), (2, "sql", "python")):
+            u, m = update(actor=actor)
+            await h.open(u, Obj(args=["profile"]))
+            profile_text = m.reply_text.call_args.args[0]
+            self.assertIn("Current preferences (read-only).", profile_text)
+            self.assertIn(own, profile_text)
+            self.assertNotIn(other, profile_text)
+            self.assertNotIn(before["a"]["profile_version"], profile_text)
+            self.assertNotIn(before["b"]["profile_version"], profile_text)
+            self.assertIsNone(m.reply_text.call_args.kwargs["reply_markup"])
+            self.assertIsNone(m.reply_text.call_args.kwargs["parse_mode"])
+        self.assertEqual(before, {candidate: store.get_profile(candidate) for candidate in ("a", "b")})
+        u, m = update(actor=3)
+        await h.open(u, Obj(args=["profile"]))
+        self.assertIn("No authorized link", m.reply_text.call_args.args[0])
         u, m = update()
         await h.open(u, None)
         m.reply_text.assert_awaited_once()
@@ -289,8 +384,9 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         await h.open(other, None)
         self.assertIn("In your profile: sql", other_message.reply_text.call_args.args[0])
         self.assertNotIn("In your profile: python", other_message.reply_text.call_args.args[0])
-        self.assertEqual(rows[2][0]["url"], "https://example.org/job")
-        token = rows[1][0]["callback_data"]
+        self.assertEqual(rows[3][0]["url"], "https://example.org/job")
+        token = rows[1][1]["callback_data"]
+        self.assertTrue(token.startswith("raf:wrong_skills:"))
         u, m = update(actor=2, callback=token)
         await h.callback(u, None)
         self.assertIn("stale", m.reply_text.call_args.args[0])
@@ -302,9 +398,113 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("stale", m.reply_text.call_args.args[0])
         with store.db() as db:
             self.assertEqual([tuple(r) for r in db.execute("SELECT user,rating,reason FROM ratings")],
-                             [("a", 0, "wrong_role")])
+                             [("a", 0, "wrong_skills")])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
         self.assertEqual(len(store.recommendations("b")), 1)
+        # The dismissed view and explicit removal use the same authorized bridge.
+        u, m = update()
+        await h.open(u, Obj(args=["undo"]))
+        self.assertIn("not a list of open vacancies", m.reply_text.call_args.args[0])
+        undo = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+        u, m = update(actor=2, callback=undo)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        u, m = update(callback=undo)
+        await h.callback(u, None)
+        self.assertIn("Rating removed", m.reply_text.call_args.args[0])
+        u, m = update(callback=undo)
+        await h.callback(u, None)
+        self.assertIn("stale", m.reply_text.call_args.args[0])
+        with store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+
+        # Settings are a separate, explicit, version-bound action.
+        u, m = update()
+        await h.open(u, Obj(args=["settings"]))
+        self.assertIn("Current matching settings.", m.reply_text.call_args.args[0])
+        buttons = {row[0]["text"]: row[0]["callback_data"]
+                   for row in m.reply_text.call_args.kwargs["reply_markup"]}
+        self.assertIn("Save: pause matching", buttons)
+        self.assertNotIn(before["a"]["profile_version"], m.reply_text.call_args.args[0])
+        token = buttons["Save: remote"]
+        u, m = update(actor=2, callback=token)
+        await h.callback(u, None)
+        self.assertIn("button expired", m.reply_text.call_args.args[0])
+        self.assertEqual(store.get_profile("b"), before["b"])
+        self.assertEqual(store.get_profile("a"), before["a"])
+        # A concurrent profile write must invalidate this old screen.
+        store.save_profile("a", dict(before["a"]["profile"], mode="hybrid"))
+        concurrent = store.get_profile("a")
+        u, m = update(callback=token)
+        await h.callback(u, None)
+        self.assertIn("Settings changed", m.reply_text.call_args.args[0])
+        self.assertEqual(store.get_profile("a"), concurrent)
+        u, m = update()
+        await h.open(u, Obj(args=["settings"]))
+        buttons = {row[0]["text"]: row[0]["callback_data"]
+                   for row in m.reply_text.call_args.kwargs["reply_markup"]}
+        u, m = update(callback=buttons["Save: pause matching"])
+        await h.callback(u, None)
+        self.assertIn("Settings saved", m.reply_text.call_args.args[0])
+        self.assertEqual(store.get_profile("a")["profile"],
+                         dict(concurrent["profile"], paused=True))
+        self.assertEqual(store.get_profile("b"), before["b"])
+        u, m = update(callback=buttons["Save: remote"])
+        await h.callback(u, None)
+        self.assertIn("button expired", m.reply_text.call_args.args[0])
+        self.assertEqual(store.get_profile("a")["profile"]["mode"], "hybrid")
+
+    async def test_http_terms_cancel_conflict_and_save(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["analyst"], "skills": ["python"]})
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        grants = {1: BindingGrant(1, "a"*64, CandidateAPI(origin, "a"*32)),
+                  2: BindingGrant(2, "b"*64, CandidateAPI(origin, "b"*32))}
+        h = self.handlers(AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True))
+        before = {a: store.get_profile(a) for a in ("a", "b")}
+
+        async def preview():
+            u, m = update()
+            await h.open(u, Obj(args=["skills", "SQL"]))
+            self.assertIn("replace entire list", m.reply_text.call_args.args[0])
+            return {row[0]["text"]: row[0]["callback_data"]
+                    for row in m.reply_text.call_args.kwargs["reply_markup"]}
+
+        async def press(token, actor=1):
+            u, m = update(actor=actor, callback=token)
+            await h.callback(u, None)
+            return m.reply_text.call_args.args[0]
+
+        buttons = await preview()
+        self.assertIn("button expired", await press(buttons["Cancel"], actor=2))
+        self.assertIn("Change cancelled", await press(buttons["Cancel"]))
+        self.assertIn("button expired", await press(buttons["Save replacement"]))
+        self.assertEqual(before, {a: store.get_profile(a) for a in ("a", "b")})
+        buttons = await preview()
+        store.save_profile("a", dict(before["a"]["profile"], mode="hybrid"))
+        concurrent = store.get_profile("a")
+        self.assertIn("Settings changed", await press(buttons["Save replacement"]))
+        self.assertEqual(store.get_profile("a"), concurrent)
+        buttons = await preview()
+        self.assertIn("Settings saved", await press(buttons["Save replacement"]))
+        saved = store.get_profile("a")
+        self.assertEqual(saved["profile"], dict(concurrent["profile"], skills=["sql"]))
+        self.assertNotEqual(saved["profile_version"], concurrent["profile_version"])
+        self.assertIn("button expired", await press(buttons["Cancel"]))
+        self.assertEqual(store.get_profile("a"), saved)
+        self.assertEqual(store.get_profile("b"), before["b"])
 
     async def test_http_navigation_recovers_shrunk_page_and_invalidates_old_ratings(self):
         tmp = tempfile.TemporaryDirectory()
