@@ -32,10 +32,10 @@ class PromptHTTPTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=3)
 
-    def request(self, method, path, data=None, user="a"):
+    def request(self, method, path, data=None, user="a", *, raw_body=None):
         token = self.admin if user == "admin" else self.tokens.get(user)
         headers = {"Authorization": "Bearer " + token} if token else {}
-        body = json.dumps(data) if data is not None else None
+        body = raw_body if raw_body is not None else (json.dumps(data) if data is not None else None)
         with_connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port,
                                                       timeout=5)
         try:
@@ -54,6 +54,54 @@ class PromptHTTPTests(unittest.TestCase):
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
 
+
+    def test_ambiguous_json_cannot_change_candidate_state(self):
+        invalid = (400, {"error": "Invalid request"})
+        path = "/satisfaction/preferences"
+        for raw in ('{"enabled":false,"enabled":true}',
+                    r'{"enabled":false,"\u0065nabled":true}',
+                    '{"enabled":true,"enabled":true}'):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.request("PUT", path, raw_body=raw), invalid)
+                self.assertEqual(self.request("GET", path), (200, {"enabled": False}))
+        self.enable()
+        self.assertEqual(self.request("PUT", path, raw_body='{"enabled":true,"enabled":false}'),
+                         invalid)
+        self.assertEqual(self.request("GET", path), (200, {"enabled": True}))
+        self.assertEqual(self.request("GET", path, user="b"), (200, {"enabled": False}))
+
+        # Duplicate nested fields must be rejected even if the edit token is valid.
+        status, snapshot = self.request("GET", "/profile")
+        self.assertEqual(status, 200)
+        other = self.request("GET", "/profile", user="b")
+        edited = dict(snapshot["profile"], roles=["data analyst"])
+        payload = {"profile": edited, "expected_profile_version": snapshot["profile_version"]}
+        raw = json.dumps(payload).replace('"roles": ["data analyst"]',
+                                         '"roles": ["product manager"], "roles": ["data analyst"]')
+        self.assertNotEqual(raw, json.dumps(payload))
+        self.assertEqual(self.request("PUT", "/profile/preferences", raw_body=raw), invalid)
+        self.assertEqual(self.request("GET", "/profile"), (200, snapshot))
+        self.assertEqual(self.request("GET", "/profile", user="b"), other)
+        self.assertEqual(self.request("PUT", "/profile/preferences", payload)[0], 200)
+        self.assertEqual(self.request("GET", "/profile")[1]["profile"], edited)
+        self.assertEqual(Store(self.store.path, "release-1").get_profile("a")["profile"], edited)
+
+    def test_ambiguous_json_job_batch_is_atomic(self):
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/one"}
+        second = dict(job, id="two")
+        payload = {"source": "demo", "jobs": [job, second]}
+        raw = json.dumps(payload).replace('"id": "two"', '"id": "three", "id": "two"')
+        self.assertNotEqual(raw, json.dumps(payload))
+        self.assertEqual(self.request("POST", "/jobs", user="admin", raw_body=raw),
+                         (400, {"error": "Invalid request"}))
+        with self.store.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+        # Repeated key names in different objects remain valid.
+        self.assertEqual(self.request("POST", "/jobs", payload, "admin"), (200, {"ingested": 2}))
+        with Store(self.store.path, "release-1").db(readonly=True) as db:
+            self.assertEqual({row[0] for row in db.execute("SELECT id FROM jobs")},
+                             {"demo:one", "demo:two"})
 
     def test_health_rejects_future_cycle_after_clock_rollback_and_recovers(self):
         path = "/health"

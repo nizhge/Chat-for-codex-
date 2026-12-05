@@ -1472,11 +1472,11 @@ class NoRedirect(HTTPRedirectHandler):
 
 
 def unique_feed_object(pairs):
-    """Reject ambiguous source objects before any vacancy batch writes."""
+    """Reject ambiguous JSON objects before any request or feed writes."""
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError("Duplicate feed JSON field")
+            raise ValueError("Duplicate JSON field")
         result[key] = value
     return result
 
@@ -1553,7 +1553,7 @@ def handler(store, admin, users, interval):
             length = int(self.headers.get("Content-Length", "-1"))
             if length < 0 or length > MAX_BODY:
                 raise ValueError("Invalid request size")
-            data = json.loads(self.rfile.read(length))
+            data = json.loads(self.rfile.read(length), object_pairs_hook=unique_feed_object)
             if not isinstance(data, dict):
                 raise ValueError("Expected JSON object")
             return data
