@@ -26,8 +26,8 @@ STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
     "retracted": ("Оценка удалена. Вакансия может вернуться после обновления, если актуальна и подходит.",
                   "Rating removed. The vacancy may return after refresh if eligible and fresh."),
-    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, undo или survey.",
-                     "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, undo or survey."),
+    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, history, undo или survey.",
+                     "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, history, undo or survey."),
     "invalid_terms": ("Укажите список через запятую без пустых элементов; - очищает навыки или локации. Слишком длинный список измените в терминале.",
                       "Enter comma-separated terms without empty items; - clears skills or locations. Use the terminal for very long lists."),
     "settings_cancelled": ("Изменение отменено. Ничего не сохранено.",
@@ -346,16 +346,18 @@ class TelegramFeedbackHandlers:
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
         args = getattr(context, "args", None)
-        if args == ["progress"]:
-            result = await self.bridge.open_progress(**identity)
-            if not isinstance(result, dict) or result.get("status") != "progress":
+        if args in (["progress"], ["history"]):
+            is_history = args == ["history"]
+            result = (await self.bridge.open_history(**identity) if is_history else
+                      await self.bridge.open_progress(**identity))
+            if not isinstance(result, dict) or result.get("status") != args[0]:
                 await self._status(message, result)
                 return
             try:
                 text = result["reports"][self.lang]
                 if (not isinstance(text, str) or not text.strip()
                         or len(text.encode("utf-16-le")) // 2 > 4096):
-                    raise ValueError("Invalid progress report")
+                    raise ValueError("Invalid candidate report")
             except (ValueError, TypeError, KeyError):
                 await self._status(message, {"status": "unavailable"})
                 return

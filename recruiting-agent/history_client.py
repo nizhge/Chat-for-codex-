@@ -55,6 +55,56 @@ def page(api, cursor=None):
     return items, next_cursor
 
 
+def telegram_history_reports(api):
+    """One validated first page; no IDs, callbacks or writes in the report."""
+    items, next_cursor = page(api)
+    if len({item["recommendation_id"] for item in items}) != len(items):
+        raise ValueError("Duplicate history item")
+    if any(len(set(item["reported_outcomes"])) != len(item["reported_outcomes"])
+           for item in items):
+        raise ValueError("Duplicate history stage")
+
+    def short(value):
+        text = safe_text(value)
+        return text if len(text) <= 32 else text[:31] + "…"
+
+    reports = {}
+    for lang in ("ru", "en"):
+        ru = lang == "ru"
+        labels = dict(zip(STAGES, STAGES_RU if ru else STAGES))
+        lines = ["История рекомендаций (до 10 последних). Не список открытых вакансий."
+                 if ru else "Recommendation history (up to 10 latest). Not a list of open vacancies.",
+                 "Этапы со слов кандидата; даты в UTC." if ru else
+                 "Candidate-reported stages; dates in UTC."]
+        if not items:
+            lines.append("История пуста." if ru else "No historical recommendations.")
+        for i, item in enumerate(items, 1):
+            marker = "" if item["metadata_basis"] == "recommendation_snapshot" else "*"
+            lines.append(f"{i}. {short(item.get('title'))} / {short(item.get('company'))}{marker}")
+            dates = item.get("outcome_event_times", {})
+            stages = []
+            for stage in STAGES:
+                if stage not in item["reported_outcomes"]:
+                    continue
+                stamp = dates.get(stage)
+                date = (datetime.fromtimestamp(stamp, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                        if stamp is not None else ("неизвестно" if ru else "unknown"))
+                stages.append(f"{labels[stage]}: {date}")
+            lines.append("; ".join(stages) or ("Нет отмеченных этапов." if ru else
+                                               "No reported stages."))
+        if any(item["metadata_basis"] != "recommendation_snapshot" for item in items):
+            lines.append("* Метаданные не исторические." if ru else "* Not historical metadata.")
+        if next_cursor is not None:
+            lines.append("Есть более ранние записи." if ru else "More historical records exist.")
+        lines.append("Для полной истории и изменения этапов: history_client.py." if ru else
+                     "For full history and editing stages: history_client.py.")
+        report = "\n".join(lines)
+        if len(report.encode("utf-16-le")) // 2 > 4096:
+            raise ValueError("History exceeds Telegram limit")
+        reports[lang] = report
+    return reports
+
+
 def event_timestamp(value):
     """Only a deliberate, timezone-aware event time; never infer from receipt."""
     if not value:

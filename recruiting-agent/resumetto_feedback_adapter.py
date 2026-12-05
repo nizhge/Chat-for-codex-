@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.error import HTTPError
 
-from history_client import safe_text
+from history_client import safe_text, telegram_history_reports
 from profile_client import snapshot
 from profile_actions import ProfileActions
 from progress_client import progress_lines
@@ -131,6 +131,10 @@ class ShortlistFeedbackSession:
                for text in reports.values()):
             raise ValueError("Progress exceeds Telegram limit")
         return {"status": "progress", "reports": reports}
+
+    def load_history(self):
+        """Read historical selections through the candidate API, not current jobs."""
+        return {"status": "history", "reports": telegram_history_reports(self._api)}
 
     def load_profile(self):
         """Explicit read only; never expose the version or candidate credential."""

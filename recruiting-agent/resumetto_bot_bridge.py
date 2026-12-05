@@ -14,6 +14,7 @@ from profile_actions import CALLBACK as PROFILE_CALLBACK
 
 PROFILE_OPEN = "raf:profile:open"
 PROGRESS_OPEN = "raf:progress:open"  # Internal command marker, not a callback route.
+HISTORY_OPEN = "raf:history:open"  # Internal command marker, not a callback route.
 SETTINGS_OPEN = "raf:profile:settings"
 
 
@@ -55,6 +56,8 @@ class AsyncFeedbackBridge:
                 return {"status": "opened", "view": binding.session.load()}
             if callback == PROGRESS_OPEN:
                 return binding.session.load_progress()
+            if callback == HISTORY_OPEN:
+                return binding.session.load_history()
             if callback == PROFILE_OPEN:
                 return binding.session.load_profile()
             if callback == SETTINGS_OPEN:
@@ -75,7 +78,7 @@ class AsyncFeedbackBridge:
             return {"status": binding.session.submit(callback)}
         except Exception:
             # No exception details, IDs, or credentials in user-visible output.
-            return {"status": "unavailable" if isinstance(callback, tuple) or callback in (None, DISMISSED_OPEN, PROFILE_OPEN, SETTINGS_OPEN, PROGRESS_OPEN)
+            return {"status": "unavailable" if isinstance(callback, tuple) or callback in (None, DISMISSED_OPEN, PROFILE_OPEN, SETTINGS_OPEN, PROGRESS_OPEN, HISTORY_OPEN)
                     else "unconfirmed"}
 
     async def _run(self, actor_id, chat_id, chat_type, callback):
@@ -106,6 +109,10 @@ class AsyncFeedbackBridge:
     async def open_progress(self, *, actor_id, chat_id, chat_type):
         """Explicit read, with the same private-chat and revocation gate."""
         return await self._run(actor_id, chat_id, chat_type, PROGRESS_OPEN)
+
+    async def open_history(self, *, actor_id, chat_id, chat_type):
+        """Explicit candidate-scoped read with the shared private-chat gate."""
+        return await self._run(actor_id, chat_id, chat_type, HISTORY_OPEN)
 
     async def open_profile(self, *, actor_id, chat_id, chat_type):
         """Explicit candidate-scoped profile read under the shared authorization gate."""

@@ -654,6 +654,98 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             request_b.assert_called_once_with("GET", "/status")
         self.assertEqual(before, {actor: store.status(actor)["outcomes"] for actor in ("a", "b")})
 
+    async def test_http_history_private_read_only_and_revocation(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["product manager"]})
+        store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                              "company": "Synthetic", "url": "https://example.org/job"}])
+        store.refresh()
+        rec = store.recommendations("a")[0]["recommendation_id"]
+        store.feedback("a", {"recommendation_id": rec, "outcome": "interview",
+                             "outcome_at": 1700000000})
+        store.feedback("a", {"recommendation_id": rec, "outcome": "offer"})
+        before = {actor: store.status(actor)["outcomes"] for actor in ("a", "b")}
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+        self.addCleanup(stop)
+        origin = f"http://127.0.0.1:{server.server_port}"
+        a, b = CandidateAPI(origin, "a"*32), CandidateAPI(origin, "b"*32)
+        grants = {1: BindingGrant(1, "a"*64, a), 2: BindingGrant(2, "b"*64, b)}
+        bridge = AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True)
+        with patch.object(a, "request", wraps=a.request) as request_a, \
+                patch.object(b, "request", wraps=b.request) as request_b:
+            h = self.handlers(bridge)
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            text = m.reply_text.call_args.args[0]
+            self.assertIn("interview: 2023-11-14T22:13:20Z", text)
+            self.assertIn("offer: unknown", text)
+            self.assertNotIn(rec, text)
+            self.assertNotIn("https://example.org", text)
+            self.assertIsNone(m.reply_text.call_args.kwargs["reply_markup"])
+            self.assertIsNone(m.reply_text.call_args.kwargs["parse_mode"])
+            h_ru = TelegramFeedbackHandlers(bridge, lang="ru", button=button, markup=list)
+            u, m = update(actor=2)
+            await h_ru.open(u, Obj(args=["history"]))
+            self.assertNotIn("2023-11-14", m.reply_text.call_args.args[0])
+            self.assertIn("Нет отмеченных этапов", m.reply_text.call_args.args[0])
+            for identity in ({"chat_type": "group"}, {"chat_id": 2}, {"accessible": False}):
+                u, m = update(**identity)
+                await h.open(u, Obj(args=["history"]))
+                m.reply_text.assert_not_awaited()
+            grants.pop(1)
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            self.assertIn("No authorized link", m.reply_text.call_args.args[0])
+            u, m = update(actor=2, callback="raf:history:open")
+            await h.callback(u, None)
+            self.assertIn("Invalid button", m.reply_text.call_args.args[0])
+            request_a.assert_called_once_with("GET", "/recommendations/history?limit=10")
+            request_b.assert_called_once_with("GET", "/recommendations/history?limit=10")
+        self.assertEqual(before, {actor: store.status(actor)["outcomes"] for actor in ("a", "b")})
+
+    async def test_history_bounded_and_invalid_payload(self):
+        api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
+        resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "b"*64, api))
+        bridge = AsyncFeedbackBridge(resolver, enabled=True)
+        stages = ["applied", "reply", "interview", "offer", "rejected", "withdrawn"]
+        items = [{"recommendation_id": f"{i:064x}", "title": "😀"*200,
+                  "company": "😀"*200, "metadata_basis": "latest_source_record_not_historical",
+                  "reported_outcomes": stages, "outcome_event_times": dict.fromkeys(stages, 1700000000)}
+                 for i in range(10)]
+        payload = {"kind": "historical_selections_not_current_vacancies", "history": items,
+                   "next_cursor": items[-1]["recommendation_id"]}
+        for lang, more, marker in (("en", "More historical records exist", "Not historical metadata"),
+                                   ("ru", "Есть более ранние записи", "Метаданные не исторические")):
+            h = TelegramFeedbackHandlers(bridge, lang=lang, button=button, markup=list)
+            with patch.object(api, "request", return_value=payload) as request:
+                u, m = update()
+                await h.open(u, Obj(args=["history"]))
+                text = m.reply_text.call_args.args[0]
+                self.assertIn(more, text)
+                self.assertIn(marker, text)
+                self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+                self.assertNotIn(items[-1]["recommendation_id"], text)
+                request.assert_called_once_with("GET", "/recommendations/history?limit=10")
+        h = self.handlers(bridge)
+        malformed = dict(payload, history=[items[0], items[0]], next_cursor=None)
+        with patch.object(api, "request", return_value=malformed):
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            self.assertIn("temporarily unavailable", m.reply_text.call_args.args[0])
+            self.assertNotIn("😀", m.reply_text.call_args.args[0])
+
     async def test_progress_invalid_payload_never_renders_partial_report(self):
         api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
         resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "b"*64, api))
