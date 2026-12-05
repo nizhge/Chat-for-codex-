@@ -602,9 +602,9 @@ class Store:
                     "SELECT j.payload FROM shortlist s JOIN jobs j ON j.id=? "
                     "LEFT JOIN job_source_observations o ON o.id=j.id "
                     "JOIN profiles p ON p.user=s.user AND p.rev=? "
-                    "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen)>=? "
+                    "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
                     "AND json_extract(j.payload,'$.active')=1",
-                    (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS)).fetchone()
+                    (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS, now)).fetchone()
                 snapshot = json.loads(rec["snapshot"])["job"]
                 if (current is None or json.loads(current["payload"]) != snapshot or
                         self.dismissed_jobs(db, user).get(rec["job"]) == snapshot):
@@ -756,14 +756,14 @@ class Store:
             failures = sum("error" in result for result in feed_results.values())
             feed_status = ("all_failed" if failures == len(feed_results) else
                            "partial_failure" if failures else "all_requests_succeeded")
-        now = time.time()
         with self.db() as db:
+            now = time.time()
             attempt = None
             if attempt_token is not None:
                 attempt = self._require_automatic_attempt(db, attempt_token)
             job_rows = db.execute(
                 "SELECT j.payload,o.observed_at FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
-                "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))
+                "WHERE COALESCE(o.observed_at,j.seen) BETWEEN ? AND ?", (now - FRESH_SECONDS, now))
             jobs = [(json.loads(r["payload"]), r["observed_at"]) for r in job_rows]
             jobs = [(j, observed) for j, observed in jobs if j["active"]]
             for row in db.execute("SELECT * FROM profiles").fetchall():
@@ -928,14 +928,15 @@ class Store:
                     "automatic_matching_attempt": attempt_view}
 
     def _recommendations(self, db, user):
+        now = time.time()
         rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
                           "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
                           "JOIN recommendations r ON r.id=s.rec "
                           "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
                           "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
-                          "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
+                          "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
                           "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
-                          (user, user, time.time()-FRESH_SECONDS))
+                          (user, user, now - FRESH_SECONDS, now))
         dismissed = self.dismissed_jobs(db, user)
         results = []
         for r in rows:

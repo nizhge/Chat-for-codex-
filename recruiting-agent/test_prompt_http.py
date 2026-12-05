@@ -80,6 +80,53 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual(self.request("GET", path, user="missing"), healthy)
         self.assertEqual(Store(self.store.path, "release-1").health()["last_cycle"], start - 1)
 
+    def test_future_freshness_after_clock_rollback_is_not_current(self):
+        start = 1700000000
+        raw = {"title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+        with patch("agent.time.time", return_value=start - 60):
+            self.store.ingest("demo", [dict(raw, id="past-receipt"),
+                                       dict(raw, id="past-source", source_observed_at=start - 60)])
+        with patch("agent.time.time", return_value=start):
+            self.store.ingest("demo", [dict(raw, id="future-receipt"),
+                                       dict(raw, id="future-source", source_observed_at=start)])
+            self.store.refresh()
+            status, original = self.request("GET", "/recommendations")
+            self.assertEqual(status, 200)
+            by_job = {r["job"]["id"]: r for r in original["recommendations"]}
+            self.assertEqual(len(by_job), 4)
+
+        valid = {"demo:past-receipt", "demo:past-source"}
+        reopened = Store(self.store.path, "release-1")
+        with patch("agent.time.time", return_value=start - 1):
+            # Read-time eligibility must hold before the next matching cycle.
+            status, view = self.request("GET", "/recommendations")
+            self.assertEqual(status, 200)
+            self.assertEqual({r["job"]["id"] for r in view["recommendations"]}, valid)
+            for key in ("demo:future-receipt", "demo:future-source"):
+                rec = by_job[key]
+                body = {"recommendation_id": rec["recommendation_id"], "rating": 1,
+                        "expected_rating_version": rec["rating_version"]}
+                self.assertEqual(self.request("POST", "/feedback/current-rating", body)[0], 409)
+            reopened.refresh()
+            # Inspect persisted selection, not just the read-time filter.
+            with reopened.db(readonly=True) as db:
+                selected = {r[0] for r in db.execute(
+                    "SELECT r.job FROM shortlist s JOIN recommendations r ON r.id=s.rec "
+                    "WHERE s.user='a'")}
+                self.assertEqual(selected, valid)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+
+        # Catching up to the timestamp restores eligibility on refresh without
+        # mutating source records or historical recommendation identities.
+        with patch("agent.time.time", return_value=start):
+            reopened.refresh()
+            status, recovered = self.request("GET", "/recommendations")
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                {r["job"]["id"]: r["recommendation_id"] for r in recovered["recommendations"]},
+                {key: r["recommendation_id"] for key, r in by_job.items()})
+
     def test_private_release_comparison_pairs_only_later_same_area_ratings(self):
         # Synthetic cohorts: 10 matched, two unmatched and one reversed-time pair.
         for i in range(13):
