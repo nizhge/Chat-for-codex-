@@ -11,7 +11,7 @@ from unittest.mock import AsyncMock, Mock, patch
 from agent import Store, handler
 from resumetto_binding import BindingGrant, LinkedCandidateResolver
 from resumetto_bot_bridge import AsyncFeedbackBridge
-from resumetto_feedback_adapter import ACTIONS, explanation_labels
+from resumetto_feedback_adapter import ACTIONS, DISMISSED_OPEN, explanation_labels
 from resumetto_telegram import TelegramFeedbackHandlers, install, render_view, render_dismissed, render_profile
 from survey_client import CandidateAPI
 
@@ -374,6 +374,44 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(bridge.dispatch_callback.await_count, 1)
         m.reply_text.assert_not_awaited()
 
+    async def test_negative_rating_receipt_offers_read_only_undo_in_both_languages(self):
+        for lang in ("en", "ru"):
+            bridge = Obj(dispatch_callback=AsyncMock(), open_dismissed=AsyncMock())
+            h = TelegramFeedbackHandlers(bridge, lang=lang, button=button, markup=list)
+            for action, (rating, _) in ACTIONS.items():
+                for status in ("saved", "unconfirmed", "reopen", "not_linked"):
+                    bridge.dispatch_callback.return_value = {"status": status}
+                    u, m = update(callback=f"raf:{action}:" + "a" * 24)
+                    await h.callback(u, None)
+                    receipt = m.reply_text.call_args
+                    keyboard = receipt.kwargs["reply_markup"]
+                    if rating == 0 and status == "saved":
+                        self.assertEqual(keyboard[0][0]["callback_data"], DISMISSED_OPEN)
+                        self.assertIn("скрыта" if lang == "ru" else "hidden", receipt.args[0])
+                    else:
+                        self.assertIsNone(keyboard)
+            bridge.open_dismissed.assert_not_awaited()
+            bridge.dispatch_callback.reset_mock()
+            bridge.open_dismissed.return_value = {"status": "dismissed", "cards": []}
+            for kwargs in ({"chat_type": "group"}, {"chat_id": 2}, {"accessible": False}):
+                u, m = update(callback=DISMISSED_OPEN, **kwargs)
+                await h.callback(u, None)
+                m.reply_text.assert_not_awaited()
+            u, m = update(callback=DISMISSED_OPEN)
+            u.callback_query.answer.side_effect = OSError("synthetic acknowledgement failure")
+            await h.callback(u, None)
+            bridge.open_dismissed.assert_not_awaited()
+            u, m = update(callback=DISMISSED_OPEN)
+            await h.callback(u, None)
+            bridge.open_dismissed.assert_awaited_once_with(actor_id=1, chat_id=1, chat_type="private")
+            self.assertIn("Нет отрицательных оценок" if lang == "ru" else "No negative ratings",
+                          m.reply_text.call_args.args[0])
+            bridge.dispatch_callback.assert_not_awaited()
+            # Preserve the original typed command as a second entry point.
+            u, m = update()
+            await h.open(u, Obj(args=["undo"]))
+            self.assertEqual(bridge.open_dismissed.await_count, 2)
+
     async def test_real_http_private_route_rating_and_cross_actor_isolation(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -437,7 +475,9 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("stale", m.reply_text.call_args.args[0])
         u, m = update(callback=token)
         await h.callback(u, None)
-        self.assertEqual(m.reply_text.call_args.args[0], "Rating saved.")
+        self.assertIn("Rating saved. This vacancy version may be hidden.", m.reply_text.call_args.args[0])
+        review = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+        self.assertEqual(review, DISMISSED_OPEN)
         u, m = update(callback=token)
         await h.callback(u, None)
         self.assertIn("stale", m.reply_text.call_args.args[0])
@@ -446,10 +486,16 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
                              [("a", 0, "wrong_skills")])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
         self.assertEqual(len(store.recommendations("b")), 1)
-        # The dismissed view and explicit removal use the same authorized bridge.
-        u, m = update()
-        await h.open(u, Obj(args=["undo"]))
+        # The receipt shortcut is a fresh read, scoped to the pressing actor.
+        u, m = update(actor=2, callback=review)
+        await h.callback(u, None)
+        self.assertIn("No negative ratings", m.reply_text.call_args.args[0])
+        self.assertIsNone(m.reply_text.call_args.kwargs["reply_markup"])
+        u, m = update(callback=review)
+        await h.callback(u, None)
         self.assertIn("not a list of open vacancies", m.reply_text.call_args.args[0])
+        with store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 1)
         undo = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
         u, m = update(actor=2, callback=undo)
         await h.callback(u, None)

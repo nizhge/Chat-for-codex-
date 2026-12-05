@@ -6,7 +6,7 @@ The host supplies a trusted bridge and its authoritative consent-aware resolver.
 """
 import re
 
-from resumetto_feedback_adapter import ACTIONS, CALLBACK, RETRACT, STATES
+from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, RETRACT, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
@@ -139,8 +139,8 @@ def render_view(view, lang, button, markup, *, page=1):
     idx = 0 if lang == "ru" else 1
     lines = [("Подбор агента. Открытость вакансий независимо не проверена.",
               "Agent shortlist. Vacancy availability is not independently verified.")[idx]]
-    lines.append(("Отменить отрицательную оценку: /agent_matches undo.",
-                  "Remove a negative rating: /agent_matches undo.")[idx])
+    lines.append(("Отрицательная оценка может скрыть вакансию. /agent_matches undo.",
+                  "Negative ratings may hide a vacancy. /agent_matches undo.")[idx])
     lines.append(("Текущие предпочтения: /agent_matches profile.",
                   "Current preferences: /agent_matches profile.")[idx])
     lines.extend(cycle_labels(view.get("matching_cycle"), state, lang))
@@ -374,16 +374,7 @@ class TelegramFeedbackHandlers:
             await self._reply(message, text, keyboard)
             return
         if args == ["undo"]:
-            result = await self.bridge.open_dismissed(**identity)
-            if not isinstance(result, dict) or result.get("status") != "dismissed":
-                await self._status(message, result)
-                return
-            try:
-                text, keyboard = render_dismissed(result.get("cards"), self.lang, self.button, self.markup)
-            except (ValueError, TypeError, KeyError):
-                await self._status(message, {"status": "unavailable"})
-                return
-            await self._reply(message, text, keyboard)
+            await self._open_dismissed(message, identity)
             return
         if args == ["survey"]:
             await self._survey_result(message, await self.bridge.open_survey(**identity))
@@ -397,6 +388,18 @@ class TelegramFeedbackHandlers:
             await self._status(message, {"status": "invalid_page"})
             return
         await self._open_page(message, identity, page)
+
+    async def _open_dismissed(self, message, identity):
+        result = await self.bridge.open_dismissed(**identity)
+        if not isinstance(result, dict) or result.get("status") != "dismissed":
+            await self._status(message, result)
+            return
+        try:
+            text, keyboard = render_dismissed(result.get("cards"), self.lang, self.button, self.markup)
+        except (ValueError, TypeError, KeyError):
+            await self._status(message, {"status": "unavailable"})
+            return
+        await self._reply(message, text, keyboard)
 
     async def _survey_result(self, message, result):
         if not isinstance(result, dict) or result.get("status") != "survey":
@@ -454,6 +457,11 @@ class TelegramFeedbackHandlers:
             # Explicit navigation only: reauthorize, no implicit consent or rating.
             await self._survey_result(message, await self.bridge.open_survey(**identity))
             return
+        if data == DISMISSED_OPEN:
+            # Navigation only: reauthorize the candidate and issue fresh,
+            # version-bound retraction buttons. Never retract on this click.
+            await self._open_dismissed(message, identity)
+            return
         if data.startswith("raf:page:"):
             page = data[len("raf:page:"):]
             if not PAGE.fullmatch(page):
@@ -463,6 +471,17 @@ class TelegramFeedbackHandlers:
             await self._open_page(message, identity, int(page))
             return
         result = await self.bridge.dispatch_callback(**identity, data=data)
+        match = CALLBACK.fullmatch(data)
+        if (match and match[1] in ACTIONS and ACTIONS[match[1]][0] == 0
+                and isinstance(result, dict) and result.get("status") == "saved"):
+            ru = self.lang == "ru"
+            text = ("Оценка сохранена. Эта версия вакансии может быть скрыта." if ru else
+                    "Rating saved. This vacancy version may be hidden.")
+            keyboard = self.markup([[self.button(
+                "Просмотреть или отменить оценки" if ru else "Review or undo ratings",
+                callback_data=DISMISSED_OPEN)]])
+            await self._reply(message, text, keyboard)
+            return
         if data.startswith("raf:survey:"):
             await self._survey_result(message, result)
         else:
