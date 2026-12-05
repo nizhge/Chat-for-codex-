@@ -1,5 +1,6 @@
 """Synthetic HTTP integration tests for opt-in customer discovery."""
 import http.client
+import io
 import json
 import socket
 import tempfile
@@ -344,6 +345,7 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual(view(), {"evaluated_at": start, "freshness": "recent", "feed_status": "unknown"})
             with patch("agent.build_opener") as opener:
                 response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None
                 response.read.side_effect = [b"[]", OSError("synthetic-secret")]
                 poll(self.store, feeds)
             partial = {"evaluated_at": start, "freshness": "recent", "feed_status": "partial_failure"}
@@ -361,7 +363,9 @@ class PromptHTTPTests(unittest.TestCase):
                 poll(self.store, feeds)
             self.assertEqual(view()["feed_status"], "all_failed")
             with patch("agent.build_opener") as opener:
-                opener.return_value.open.return_value.__enter__.return_value.read.return_value = b"[]"
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None
+                response.read.return_value = b"[]"
                 poll(self.store, feeds)
             self.assertEqual(view()["feed_status"], "all_requests_succeeded")
             poll(self.store, {})
@@ -381,6 +385,7 @@ class PromptHTTPTests(unittest.TestCase):
         def run_poll(now, bad, good):
             with patch("agent.time.time", return_value=now), patch("agent.build_opener") as opener:
                 response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None
                 response.read.side_effect = [bad, good]
                 poll(self.store, feeds)
                 reopened = Store(self.store.path, "release-1")
@@ -430,6 +435,63 @@ class PromptHTTPTests(unittest.TestCase):
         items = {r["job"]["id"]: r for r in recovered["recommendations"]}
         self.assertEqual(items["bad:one"]["recommendation_id"], original["recommendation_id"])
 
+    def test_truncated_feed_response_cannot_apply_valid_json_prefix(self):
+        from agent import FRESH_SECONDS
+
+        class WireSocket:
+            def __init__(self, wire):
+                self.wire = wire
+
+            def makefile(self, *args, **kwargs):
+                return io.BytesIO(self.wire)
+
+        def response(rows, extra=0, *, length=True):
+            body = json.dumps(rows).encode()
+            headers = (f"Content-Length: {len(body) + extra}\r\n".encode()
+                       if length else b"Connection: close\r\n")
+            stream = http.client.HTTPResponse(
+                WireSocket(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body))
+            stream.begin()
+            return stream
+
+        start = 1800000000
+        feeds = {"bad": "https://example.org/a", "good": "https://example.org/b"}
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+
+        def run(now, bad, good):
+            with patch("agent.time.time", return_value=now), patch("agent.build_opener") as opener:
+                opener.return_value.open.side_effect = [bad, good]
+                poll(self.store, feeds)
+                reopened = Store(self.store.path, "release-1")
+                view = reopened.recommendation_view("a")
+                self.assertEqual(view, self.request("GET", "/recommendations")[1])
+                return view, reopened.health()["feeds"]
+
+        initial, _ = run(start, response([job]), response([]))
+        original = initial["recommendations"][0]
+        self.assertEqual(original["job"]["id"], "bad:one")
+
+        # Complete JSON syntax is insufficient when the transport says more
+        # bytes were expected. A closure or a new job must not be applied.
+        prefix = [dict(job, active=False), dict(job, id="unexpected")]
+        view, results = run(start + 1, response(prefix, extra=20), response([job], length=False))
+        self.assertEqual(results["bad"], {"error": "ValueError"})
+        self.assertEqual(results["good"]["ingested"], 1)
+        self.assertEqual(view["matching_cycle"]["feed_status"], "partial_failure")
+        items = {r["job"]["id"]: r for r in view["recommendations"]}
+        self.assertEqual(set(items), {"bad:one", "good:one"})
+        self.assertEqual(items["bad:one"], original)
+        with self.store.db(readonly=True) as db:
+            self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='bad:unexpected'").fetchone())
+
+        expired, _ = run(start + FRESH_SECONDS + 1, response([job], extra=10), response([job]))
+        self.assertEqual([r["job"]["id"] for r in expired["recommendations"]], ["good:one"])
+        recovered, results = run(start + FRESH_SECONDS + 2, response([job]), response([job]))
+        self.assertEqual(results["bad"]["ingested"], 1)
+        self.assertEqual(recovered["matching_cycle"]["feed_status"], "all_requests_succeeded")
+        self.assertEqual({r["job"]["id"] for r in recovered["recommendations"]}, {"bad:one", "good:one"})
+
     def test_failed_matching_cycle_does_not_replace_committed_feed_evidence(self):
         import sqlite3
         start = 1800000000
@@ -466,7 +528,9 @@ class PromptHTTPTests(unittest.TestCase):
 
                 def delayed_response(*args):
                     with patch("agent.build_opener") as fresh:
-                        fresh.return_value.open.return_value.__enter__.return_value.read.return_value = (
+                        response = fresh.return_value.open.return_value.__enter__.return_value
+                        response.length = None
+                        response.read.return_value = (
                             json.dumps([raw]).encode())
                         poll(newer, feeds)
                     evidence["health"] = newer.health()
@@ -477,7 +541,9 @@ class PromptHTTPTests(unittest.TestCase):
                                        dict(raw, id="stale-only")]).encode()
 
                 with patch("agent.build_opener") as old:
-                    old.return_value.open.return_value.__enter__.return_value.read.side_effect = delayed_response
+                    response = old.return_value.open.return_value.__enter__.return_value
+                    response.length = None
+                    response.read.side_effect = delayed_response
                     with self.assertRaisesRegex(RuntimeError, "superseded"):
                         poll(self.store, feeds)
                 reopened = Store(self.store.path, "release-1")
@@ -749,8 +815,9 @@ class PromptHTTPTests(unittest.TestCase):
         ]
         for batch, expected in cases:
             with self.subTest(expected=expected), patch("agent.build_opener") as opener:
-                opener.return_value.open.return_value.__enter__.return_value.read.return_value = (
-                    json.dumps(batch).encode())
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None
+                response.read.return_value = json.dumps(batch).encode()
                 poll(self.store, feeds)
                 status, payload = self.request("GET", "/admin/status", user="admin")
                 self.assertEqual(status, 200)

@@ -79,6 +79,7 @@ def run_benchmark(*, reverse=False):
             good = encode(healthy(now, i + 1))
             with patch("agent.time.time", return_value=now), patch("agent.build_opener") as opener:
                 response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None  # Synthetic EOF-delimited response.
                 response.read.side_effect = [bad, good]
                 poll(store, FEEDS)
                 store = Store(path)  # Verify durable state after every phase.

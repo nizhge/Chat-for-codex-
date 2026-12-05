@@ -1510,8 +1510,13 @@ def poll(store, feeds):
                 with build_opener(NoRedirect()).open(Request(url, headers={"Accept": "application/json"}),
                                                       timeout=10) as response:
                     raw = response.read(MAX_BODY + 1)
-                if len(raw) > MAX_BODY:
-                    raise ValueError("Feed too large")
+                    if len(raw) > MAX_BODY:
+                        raise ValueError("Feed too large")
+                    # HTTPResponse.read(amt) can return a valid JSON prefix on
+                    # premature EOF instead of raising IncompleteRead. A known
+                    # Content-Length leaves the unread byte count in length.
+                    if response.length not in (None, 0):
+                        raise ValueError("Incomplete feed response")
                 results[source] = store.ingest_report(
                     source, bounded_json(raw), attempt_token=token)
             except SupersededAttempt:
