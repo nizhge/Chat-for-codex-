@@ -17,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
 MAX_BODY = 1_048_576
+MAX_JSON_DEPTH = 32
 MAX_JOBS = 2000
 FRESH_SECONDS = 14 * 86400
 SNAPSHOT_RETENTION_SECONDS = 90 * 86400
@@ -1481,6 +1482,23 @@ def unique_feed_object(pairs):
     return result
 
 
+def bounded_json(raw):
+    """Decode external JSON with a bounded container depth (root is depth one)."""
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_feed_object)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+    stack = [(data, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, (dict, list)):
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting too deep")
+            children = value.values() if isinstance(value, dict) else value
+            stack.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+    return data
+
+
 def poll(store, feeds):
     # Commit the start before network or ranking work. A crash leaves an
     # unconfirmed attempt; success is committed with the shortlist.
@@ -1495,7 +1513,7 @@ def poll(store, feeds):
                 if len(raw) > MAX_BODY:
                     raise ValueError("Feed too large")
                 results[source] = store.ingest_report(
-                    source, json.loads(raw, object_pairs_hook=unique_feed_object), attempt_token=token)
+                    source, bounded_json(raw), attempt_token=token)
             except SupersededAttempt:
                 raise
             except Exception as exc:
@@ -1553,7 +1571,7 @@ def handler(store, admin, users, interval):
             length = int(self.headers.get("Content-Length", "-1"))
             if length < 0 or length > MAX_BODY:
                 raise ValueError("Invalid request size")
-            data = json.loads(self.rfile.read(length), object_pairs_hook=unique_feed_object)
+            data = bounded_json(self.rfile.read(length))
             if not isinstance(data, dict):
                 raise ValueError("Expected JSON object")
             return data

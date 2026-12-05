@@ -103,6 +103,37 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual({row[0] for row in db.execute("SELECT id FROM jobs")},
                              {"demo:one", "demo:two"})
 
+    def test_json_depth_limit_and_recovery(self):
+        invalid = (400, {"error": "Invalid request"})
+        path = "/satisfaction/preferences"
+        for depth in (32, 1500):
+            raw = '{"enabled":' + '[' * depth + 'true' + ']' * depth + '}'
+            self.assertEqual(self.request("PUT", path, raw_body=raw), invalid)
+            self.assertEqual(self.request("GET", path), (200, {"enabled": False}))
+        self.enable()
+
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/one"}
+        # Root object, jobs array, job object, then 29 nested arrays: depth 32.
+        def nested(item, depth):
+            return json.dumps(item)[:-1] + ',"extra":' + '[' * depth + '0' + ']' * depth + '}'
+
+        def batch(items):
+            return '{"source":"demo","jobs":[' + ','.join(items) + ']}'
+
+        self.assertEqual(self.request("POST", "/jobs", user="admin",
+                                      raw_body=batch([nested(job, 29)])),
+                         (200, {"ingested": 1}))
+        for depth in (30, 1500):
+            raw = batch([json.dumps(dict(job, id="unexpected")), nested(dict(job, id="two"), depth)])
+            self.assertEqual(self.request("POST", "/jobs", user="admin", raw_body=raw), invalid)
+            with Store(self.store.path, "release-1").db(readonly=True) as db:
+                self.assertEqual({row[0] for row in db.execute("SELECT id FROM jobs")}, {"demo:one"})
+        # Brackets inside strings do not contribute to container depth.
+        self.assertEqual(self.request("POST", "/jobs", {"source": "demo",
+                         "jobs": [dict(job, id="two", extra="[" * 1500)]}, "admin"),
+                         (200, {"ingested": 1}))
+
     def test_health_rejects_future_cycle_after_clock_rollback_and_recovers(self):
         path = "/health"
         start = 1700000000
@@ -336,6 +367,16 @@ class PromptHTTPTests(unittest.TestCase):
                 items = {r["job"]["id"]: r for r in view["recommendations"]}
                 self.assertEqual(set(items), {"bad:one", "good:one"})
                 self.assertEqual(items["bad:one"], original)
+        for i, depth in enumerate((31, 1500)):
+            malformed = ("[" + prefix + "," + json.dumps(raw)[:-1] + ',"extra":' +
+                         "[" * depth + "0" + "]" * depth + "}]").encode()
+            view, results = run_poll(start + 5 + i, malformed, valid)
+            self.assertEqual(results["bad"], {"error": "ValueError"})
+            self.assertEqual(results["good"]["ingested"], 1)
+            self.assertEqual(view["matching_cycle"]["feed_status"], "partial_failure")
+            items = {r["job"]["id"]: r for r in view["recommendations"]}
+            self.assertEqual(set(items), {"bad:one", "good:one"})
+            self.assertEqual(items["bad:one"], original)
         # Failures cannot extend the old receipt's lifetime; a healthy source
         # still produces recommendations after the unavailable one expires.
         expired, _ = run_poll(start + FRESH_SECONDS + 1, malformed, valid)
