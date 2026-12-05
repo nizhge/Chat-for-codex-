@@ -55,9 +55,9 @@ def page(api, cursor=None):
     return items, next_cursor
 
 
-def telegram_history_reports(api):
-    """One validated first page; no IDs, callbacks or writes in the report."""
-    items, next_cursor = page(api)
+def telegram_history_page(api, cursor=None):
+    """One validated page; the continuation stays in the authorized session."""
+    items, next_cursor = page(api, cursor)
     if len({item["recommendation_id"] for item in items}) != len(items):
         raise ValueError("Duplicate history item")
     if any(len(set(item["reported_outcomes"])) != len(item["reported_outcomes"])
@@ -72,8 +72,8 @@ def telegram_history_reports(api):
     for lang in ("ru", "en"):
         ru = lang == "ru"
         labels = dict(zip(STAGES, STAGES_RU if ru else STAGES))
-        lines = ["История рекомендаций (до 10 последних). Не список открытых вакансий."
-                 if ru else "Recommendation history (up to 10 latest). Not a list of open vacancies.",
+        lines = ["История рекомендаций (до 10 на странице). Не список открытых вакансий."
+                 if ru else "Recommendation history (up to 10 per page). Not a list of open vacancies.",
                  "Этапы со слов кандидата; даты в UTC." if ru else
                  "Candidate-reported stages; dates in UTC."]
         if not items:
@@ -96,13 +96,21 @@ def telegram_history_reports(api):
             lines.append("* Метаданные не исторические." if ru else "* Not historical metadata.")
         if next_cursor is not None:
             lines.append("Есть более ранние записи." if ru else "More historical records exist.")
-        lines.append("Для полной истории и изменения этапов: history_client.py." if ru else
-                     "For full history and editing stages: history_client.py.")
+        if cursor is not None:
+            lines.append("К началу: /agent_matches history." if ru else
+                         "Back to the start: /agent_matches history.")
+        lines.append("Для изменения этапов: history_client.py." if ru else
+                     "To edit stages: history_client.py.")
         report = "\n".join(lines)
         if len(report.encode("utf-16-le")) // 2 > 4096:
             raise ValueError("History exceeds Telegram limit")
         reports[lang] = report
-    return reports
+    return reports, next_cursor
+
+
+def telegram_history_reports(api):
+    """Backward-compatible first-page report without continuation."""
+    return telegram_history_page(api)[0]
 
 
 def event_timestamp(value):

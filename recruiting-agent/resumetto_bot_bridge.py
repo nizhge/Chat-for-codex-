@@ -7,7 +7,8 @@ candidate resolver. No identity or credential is accepted from callback data.
 import asyncio
 from dataclasses import dataclass
 
-from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, RETRACT, ShortlistFeedbackSession
+from resumetto_feedback_adapter import (ACTIONS, CALLBACK, DISMISSED_OPEN, HISTORY_NEXT,
+                                        RETRACT, ShortlistFeedbackSession)
 from resumetto_survey import CALLBACK as SURVEY_CALLBACK, OPEN as SURVEY_OPEN, SurveyButtons
 
 from profile_actions import CALLBACK as PROFILE_CALLBACK
@@ -65,6 +66,8 @@ class AsyncFeedbackBridge:
             if isinstance(callback, tuple):
                 field, raw = callback
                 return binding.session.profile_actions.preview_terms(field, raw)
+            if HISTORY_NEXT.fullmatch(callback):
+                return binding.session.load_history(callback)
             if PROFILE_CALLBACK.fullmatch(callback):
                 return {"status": binding.session.profile_actions.submit(callback)}
             if callback == DISMISSED_OPEN:
@@ -78,7 +81,9 @@ class AsyncFeedbackBridge:
             return {"status": binding.session.submit(callback)}
         except Exception:
             # No exception details, IDs, or credentials in user-visible output.
-            return {"status": "unavailable" if isinstance(callback, tuple) or callback in (None, DISMISSED_OPEN, PROFILE_OPEN, SETTINGS_OPEN, PROGRESS_OPEN, HISTORY_OPEN)
+            return {"status": "unavailable" if (isinstance(callback, tuple)
+                    or callback in (None, DISMISSED_OPEN, PROFILE_OPEN, SETTINGS_OPEN, PROGRESS_OPEN, HISTORY_OPEN)
+                    or (isinstance(callback, str) and HISTORY_NEXT.fullmatch(callback)))
                     else "unconfirmed"}
 
     async def _run(self, actor_id, chat_id, chat_type, callback):
@@ -141,6 +146,10 @@ class AsyncFeedbackBridge:
         """
         if not isinstance(data, str) or not data.startswith("raf:"):
             return None
+        if data.startswith("raf:history:"):
+            if len(data) > 64 or not HISTORY_NEXT.fullmatch(data):
+                return {"status": "invalid"}
+            return await self._run(actor_id, chat_id, chat_type, data)
         if data.startswith("raf:profile:"):
             if not PROFILE_CALLBACK.fullmatch(data):
                 return {"status": "invalid"}

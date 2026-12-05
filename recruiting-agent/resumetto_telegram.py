@@ -6,7 +6,7 @@ The host supplies a trusted bridge and its authoritative consent-aware resolver.
 """
 import re
 
-from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, RETRACT, STATES
+from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, HISTORY_NEXT, RETRACT, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
@@ -45,6 +45,8 @@ STATUS = {
                      "The shortlist changed. Showing the first page."),
     "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
                "This button is stale. Reopen /agent_matches."),
+    "reopen_history": ("История изменилась или кнопка устарела. Откройте /agent_matches history.",
+                       "History changed or the button expired. Reopen /agent_matches history."),
     "reopen_survey": ("Кнопка опроса устарела. Откройте /agent_matches survey заново.",
                       "This survey button is stale. Reopen /agent_matches survey."),
     "reopen_dismissed": ("Кнопка устарела. Откройте /agent_matches undo заново.",
@@ -346,10 +348,11 @@ class TelegramFeedbackHandlers:
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
         args = getattr(context, "args", None)
-        if args in (["progress"], ["history"]):
-            is_history = args == ["history"]
-            result = (await self.bridge.open_history(**identity) if is_history else
-                      await self.bridge.open_progress(**identity))
+        if args == ["history"]:
+            await self._history_result(message, await self.bridge.open_history(**identity))
+            return
+        if args == ["progress"]:
+            result = await self.bridge.open_progress(**identity)
             if not isinstance(result, dict) or result.get("status") != args[0]:
                 await self._status(message, result)
                 return
@@ -415,6 +418,25 @@ class TelegramFeedbackHandlers:
             await self._status(message, {"status": "invalid_page"})
             return
         await self._open_page(message, identity, page)
+
+    async def _history_result(self, message, result):
+        if not isinstance(result, dict) or result.get("status") != "history":
+            await self._status(message, result)
+            return
+        try:
+            text, next_button = result["reports"][self.lang], result["next"]
+            if (not isinstance(text, str) or not text.strip()
+                    or len(text.encode("utf-16-le")) // 2 > 4096
+                    or (next_button is not None and (not isinstance(next_button, str)
+                        or not HISTORY_NEXT.fullmatch(next_button)))):
+                raise ValueError("Invalid history view")
+            keyboard = None if next_button is None else self.markup([[self.button(
+                "Более ранние записи" if self.lang == "ru" else "Earlier records",
+                callback_data=next_button)]])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            await self._status(message, {"status": "unavailable"})
+            return
+        await self._reply(message, text, keyboard)
 
     async def _open_dismissed(self, message, identity):
         result = await self.bridge.open_dismissed(**identity)
@@ -511,6 +533,8 @@ class TelegramFeedbackHandlers:
             return
         if data.startswith("raf:survey:"):
             await self._survey_result(message, result)
+        elif data.startswith("raf:history:"):
+            await self._history_result(message, result)
         else:
             if (data.startswith("raf:retract:") and isinstance(result, dict)
                     and result.get("status") == "reopen"):

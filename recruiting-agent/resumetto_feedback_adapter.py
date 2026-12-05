@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.error import HTTPError
 
-from history_client import safe_text, telegram_history_reports
+from history_client import safe_text, telegram_history_page
 from profile_client import snapshot
 from profile_actions import ProfileActions
 from progress_client import progress_lines
@@ -28,6 +28,7 @@ ACTIONS = {
 }
 RETRACT = "retract"
 DISMISSED_OPEN = "raf:dismissed:open"
+HISTORY_NEXT = re.compile(r"raf:history:next:[0-9a-f]{24}")
 CALLBACK = re.compile(r"raf:([a-z_]+):([0-9a-f]{24})")
 HEX = re.compile(r"[0-9a-f]{64}")
 STATES = ("ready", "profile_required", "paused", "awaiting_refresh", "no_current_matches")
@@ -77,12 +78,14 @@ class ShortlistFeedbackSession:
         self._lock = threading.Lock()
         self._pending = {}
         self._expires = 0
+        self._history_next = None
         self.profile_actions = ProfileActions(api, clock=clock)
 
     def clear(self):
         self.profile_actions.clear()
         with self._lock:
             self._pending.clear()
+            self._history_next = None
 
     def load(self):
         """Explicitly open current agent cards; supersede the preceding view."""
@@ -132,9 +135,34 @@ class ShortlistFeedbackSession:
             raise ValueError("Progress exceeds Telegram limit")
         return {"status": "progress", "reports": reports}
 
-    def load_history(self):
-        """Read historical selections through the candidate API, not current jobs."""
-        return {"status": "history", "reports": telegram_history_reports(self._api)}
+    def load_history(self, callback=None):
+        """Read one live history page; one opaque continuation per candidate session."""
+        with self._lock:
+            cursor = None
+            if callback is not None:
+                pending = self._history_next
+                if (pending is None or callback != pending[0]
+                        or self._clock() >= pending[2]):
+                    return {"status": "reopen_history"}
+                cursor = pending[1]
+            # Starting over or consuming a valid button supersedes the old page.
+            # A failed read never implicitly restarts or retries.
+            self._history_next = None
+            try:
+                reports, next_cursor = telegram_history_page(self._api, cursor)
+            except HTTPError as exc:
+                status = exc.code
+                exc.close()
+                if cursor is not None and status == 404:
+                    return {"status": "reopen_history"}
+                return {"status": "unavailable"}
+            next_button = None
+            if next_cursor is not None:
+                next_button = "raf:history:next:" + secrets.token_hex(12)
+                if next_button == callback:
+                    raise ValueError("History callback collision")
+                self._history_next = (next_button, next_cursor, self._clock() + 600)
+            return {"status": "history", "reports": reports, "next": next_button}
 
     def load_profile(self):
         """Explicit read only; never expose the version or candidate credential."""

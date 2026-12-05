@@ -7,6 +7,7 @@ from http.server import ThreadingHTTPServer
 from pathlib import Path
 from types import SimpleNamespace as Obj
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.error import HTTPError
 
 from agent import Store, handler
 from resumetto_binding import BindingGrant, LinkedCandidateResolver
@@ -745,6 +746,93 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             await h.open(u, Obj(args=["history"]))
             self.assertIn("temporarily unavailable", m.reply_text.call_args.args[0])
             self.assertNotIn("😀", m.reply_text.call_args.args[0])
+
+    async def test_history_navigation_private_opaque_one_shot_and_expired_cursor(self):
+        api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
+        other = CandidateAPI("http://127.0.0.1:8765", "b"*32)
+        grants = {1: BindingGrant(1, "a"*64, api), 2: BindingGrant(2, "b"*64, other)}
+        resolver = LinkedCandidateResolver(grants.get)
+        bridge = AsyncFeedbackBridge(resolver, enabled=True)
+        h = self.handlers(bridge)
+        h_ru = TelegramFeedbackHandlers(bridge, lang="ru", button=button, markup=list)
+        cursor = "c"*64
+        def item(key, title):
+            return {"recommendation_id": key, "title": title, "company": "Example",
+                    "metadata_basis": "recommendation_snapshot", "reported_outcomes": []}
+        first = {"kind": "historical_selections_not_current_vacancies",
+                 "history": [item(cursor, "First synthetic selection")], "next_cursor": cursor}
+        last = dict(first, history=[item("d"*64, "Earlier synthetic selection")], next_cursor=None)
+        path = "/recommendations/history?limit=10"
+        def response(method, url):
+            self.assertEqual(method, "GET")
+            return first if url == path else last
+        with patch.object(api, "request", side_effect=response) as request, \
+                patch.object(other, "request") as foreign:
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            btn = m.reply_text.call_args.kwargs["reply_markup"][0][0]
+            token = btn["callback_data"]
+            self.assertEqual(btn["text"], "Earlier records")
+            self.assertLessEqual(len(token.encode()), 64)
+            self.assertNotIn(cursor, token)
+            self.assertNotIn(cursor, m.reply_text.call_args.args[0])
+            # Forged/cross-actor clicks must not reach either API.
+            for actor, data in ((2, token), (1, "raf:history:next:" + "0"*24)):
+                u, m = update(actor=actor, callback=data)
+                await h.callback(u, None)
+                self.assertIn("Reopen /agent_matches history", m.reply_text.call_args.args[0])
+            foreign.assert_not_called()
+            request.assert_called_once_with("GET", path)
+            u, m = update(callback=token, chat_type="group")
+            await h.callback(u, None)
+            m.reply_text.assert_not_awaited()
+            u, m = update(callback=token)
+            await h.callback(u, None)
+            u.callback_query.answer.assert_awaited_once()
+            self.assertIn("Earlier synthetic selection", m.reply_text.call_args.args[0])
+            self.assertNotIn("First synthetic selection", m.reply_text.call_args.args[0])
+            self.assertIsNone(m.reply_text.call_args.kwargs["reply_markup"])
+            self.assertEqual(request.call_args.args, ("GET", path + "&after=" + cursor))
+            u, m = update(callback=token)
+            await h.callback(u, None)
+            self.assertEqual(request.call_count, 2)
+            self.assertIn("Reopen /agent_matches history", m.reply_text.call_args.args[0])
+            # Fresh command supersedes old tokens; localized navigation is still available.
+            u, m = update()
+            await h_ru.open(u, Obj(args=["history"]))
+            btn = m.reply_text.call_args.kwargs["reply_markup"][0][0]
+            self.assertEqual(btn["text"], "Более ранние записи")
+            old = btn["callback_data"]
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            new = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+            u, m = update(callback=old)
+            await h.callback(u, None)
+            self.assertEqual(request.call_count, 4)
+            # Server-side cursor expires: do not retry or silently start over.
+            request.side_effect = HTTPError(path, 404, "expired", {}, None)
+            u, m = update(callback=new)
+            await h.callback(u, None)
+            self.assertIn("Reopen /agent_matches history", m.reply_text.call_args.args[0])
+            self.assertEqual(request.call_count, 5)
+            u, m = update(callback=new)
+            await h.callback(u, None)
+            self.assertEqual(request.call_count, 5)
+            request.side_effect = response
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            token = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+            session = resolver(1).session
+            with patch.object(session, "_clock", return_value=session._clock() + 601):
+                u, m = update(callback=token)
+                await h.callback(u, None)
+                self.assertIn("Reopen /agent_matches history", m.reply_text.call_args.args[0])
+            self.assertEqual(request.call_count, 6)
+            grants.pop(1)
+            u, m = update(callback=token)
+            await h.callback(u, None)
+            self.assertIn("No authorized link", m.reply_text.call_args.args[0])
+            self.assertEqual(request.call_count, 6)
 
     async def test_progress_invalid_payload_never_renders_partial_report(self):
         api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
