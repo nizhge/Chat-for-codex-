@@ -324,6 +324,8 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
         link = display_url(job.get("url"))
         if link:
             lines.append(("Ссылка источника: " if ru else "Source link: ") + link)
+        else:
+            lines.append("Ссылка источника недоступна." if ru else "Source link unavailable.")
     show("Текущие рекомендации; открытость вакансий независимо не проверена." if ru else
          "Current recommendations; vacancy availability is not independently verified.")
     for line in cycle_lines + attempt_lines:

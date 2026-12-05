@@ -285,6 +285,24 @@ class ShortlistRenderTests(unittest.TestCase):
                 self.assertEqual(out, [])
                 self.assertEqual(api.calls, [("GET", "/recommendations")])
 
+    def test_missing_source_link_is_explicit_without_extra_requests(self):
+        items = [rec("receipt_only", 1700000000) for _ in range(4)]
+        del items[0]["job"]["url"]
+        items[1]["job"]["url"] = None
+        items[2]["job"]["url"] = "https://example..org/job"
+        items[3]["job"]["url"] = "https://example.org/job?a=1&b=2"
+        for lang, missing, prefix in (
+            ("en", "Source link unavailable.", "Source link: "),
+            ("ru", "Ссылка источника недоступна.", "Ссылка источника: "),
+        ):
+            out = []
+            api = FakeAPI(items)
+            run_shortlist(api, lang, out.append)
+            self.assertEqual(out.count(missing), 3)
+            self.assertEqual([line for line in out if line.startswith(prefix)],
+                             [prefix + items[3]["job"]["url"]])
+            self.assertEqual(api.calls, [("GET", "/recommendations")])
+
     def test_source_links_are_not_rewritten(self):
         for value in ("javascript:alert(1)", "https://user@example.org/job", "https://example.org/\njob",
                       "https://example.org/\u202ejob", "https://[bad", "http://example.org/job"):

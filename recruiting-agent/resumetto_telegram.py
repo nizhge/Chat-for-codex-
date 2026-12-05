@@ -175,14 +175,18 @@ def render_view(view, lang, button, markup, *, page=1):
         seen.update(keys)
         if not start <= i <= end:
             continue
-        lines.append(f"{i}. {bounded_text(card.get('title'))} / {bounded_text(card.get('company'))}")
+        url = display_url(card.get("source_url"))
+        suffix = (" | Нет ссылки" if idx == 0 else " | No source link") if url is None else ""
+        # Reserve space within the existing company budget for the status.
+        company_units = 65 - len(suffix.encode("utf-16-le")) // 2
+        lines.append(f"{i}. {bounded_text(card.get('title'))} / "
+                     f"{bounded_text(card.get('company'), company_units)}{suffix}")
         lines.extend(card_source_context(card, lang))
         lines.extend(card_explanation(card, lang))
         for actions in (("good", "not_fit"), ("wrong_role", "wrong_skills"),
                         ("location", "other")):
             rows.append([button(f"{i}. {LABELS[action][idx]}", callback_data=callbacks[action])
                          for action in actions])
-        url = display_url(card.get("source_url"))
         if url is not None:
             rows.append([button(f"{i}. " + ("Источник" if idx == 0 else "Source"), url=url)])
     rows.append(survey_row)

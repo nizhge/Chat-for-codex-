@@ -111,6 +111,29 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
                                  for row in rows for b in row), 5)
             self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
 
+    def test_missing_source_status_is_visible_and_bounded_on_every_page(self):
+        shortlist = view(30)
+        urls = (None, "", "https://example..org/job",
+                "https://пример.рф/job", "https://example.org/job?a=1&b=2")
+        for i, card in enumerate(shortlist["cards"]):
+            card["source_url"] = urls[i % 5]
+            card["title"] = card["company"] = "😀" * 200
+            card["source_context"] = {lang: ["😀" * 200] * 4 for lang in ("en", "ru")}
+            card["explanation"] = {lang: ["😀" * 200] * 5 for lang in ("en", "ru")}
+        for lang, suffix in (("en", " | No source link"), ("ru", " | Нет ссылки")):
+            for page in range(1, 7):
+                message, rows = render_view(shortlist, lang, button, list, page=page)
+                headings = [line for line in message.splitlines() if line.split(". ", 1)[0].isdigit()]
+                self.assertEqual(len(headings), 5)
+                self.assertTrue(all(line.endswith(suffix) for line in headings[:3]))
+                self.assertTrue(all(not line.endswith(suffix) for line in headings[3:]))
+                self.assertTrue(all(len(line.encode("utf-16-le")) // 2 <= 137 for line in headings))
+                self.assertEqual([b["url"] for row in rows for b in row if "url" in b],
+                                 list(urls[3:]))
+                self.assertEqual(sum(b.get("callback_data", "").startswith("raf:good:")
+                                     for row in rows for b in row), 5)
+                self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+
     def test_skill_reason_is_visible_on_every_page_in_both_languages(self):
         shortlist = view(30)
         for lang, label in (("en", "Wrong skills"), ("ru", "Не те навыки")):
