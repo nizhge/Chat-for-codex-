@@ -172,13 +172,23 @@ EXTENDED_ROLE_ALIASES = {role: tuple(other for other in group if other != role)
                          for group in EXTENDED_ROLE_ALIAS_GROUPS for role in group}
 
 
-def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True, canonical=True):
+def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True, canonical=True, mark_boundaries=True):
     title = j["title"].casefold()
     normalized_title = role_phrase_text(title) if normalize else title
     canonical_title = role_phrase_text(unicodedata.normalize("NFC", title)) if normalize and canonical else None
 
     def contains(phrase, text):
-        return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
+        pattern = r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
+        if not (normalize and canonical and mark_boundaries):
+            return re.search(pattern, text) is not None
+        # Python's \w excludes combining marks. They are not word boundaries:
+        # rejecting adjacent marks prevents partial matches in decomposed titles.
+        for match in re.finditer(pattern, text):
+            if ((match.start() and unicodedata.category(text[match.start() - 1]).startswith("M")) or
+                    (match.end() < len(text) and unicodedata.category(text[match.end()]).startswith("M"))):
+                continue
+            return True
+        return False
 
     def matches(role):
         if contains(role, title):
@@ -807,8 +817,11 @@ class Store:
                     legacy_roles = matched_roles(p, j, canonical=False)
                     if legacy_roles != original_alias_roles:
                         identity.append("role-alias-equivalence-v2")
-                    if [x[5:] for x in f if x.startswith("role:")] != legacy_roles:
+                    prior_canonical_roles = matched_roles(p, j, mark_boundaries=False)
+                    if prior_canonical_roles != legacy_roles:
                         identity.append("role-canonical-equivalence-v1")
+                    if [x[5:] for x in f if x.startswith("role:")] != prior_canonical_roles:
+                        identity.append("role-mark-boundary-v1")
                     if matched != sorted(set(p["skills"]) & set(j["skills"])):
                         identity.append("skill-canonical-equivalence-v1")
                     counts = skill_scoring_counts(matched, j["skills"])

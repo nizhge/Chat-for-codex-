@@ -519,6 +519,77 @@ class RecruitingTests(unittest.TestCase):
                 restricted = profile(dict(self.p, roles=[role], skills=[], locations=["Germany"]))
                 self.assertIsNone(features(restricted, dict(j, remote_locations=["Canada"])))
 
+    def test_role_combining_marks_are_not_word_boundaries(self):
+        cases = (
+            ("cafe", "Cafe\u0301 Manager", False),
+            ("cafe", "Café Manager", False),
+            ("analyst", "Cafe\u0301Analyst", False),
+            ("analyst", "CaféAnalyst", False),
+            ("analyst", "Analyst\u0338", False),
+            ("analyst", "Analyst\u0338 / Analyst", True),
+            ("café", "Cafe\u0301 Manager", True),
+            ("cafe\u0301", "Café Manager", True),
+            ("machine learning engineer", "ML Engineer\u0338", False),
+            ("machine learning engineer", "ML Engineer", True),
+            ("product manager", "Product-Manager", True),
+            ("analyst", "Senior Analyst", True),
+            ("analyst", "Analysts", False),
+        )
+        for role, title, expected in cases:
+            with self.subTest(role=role, title=title):
+                p = profile(dict(self.p, roles=[role], skills=[]))
+                j = job(dict(self.j, title=title, skills=[]), "demo")
+                self.assertEqual(bool(features(p, j)), expected)
+                self.assertEqual(matched_roles(p, j), [role] if expected else [])
+                self.assertIsNone(features(p, dict(j, mode="onsite")))
+                restricted = profile(dict(self.p, roles=[role], skills=[], locations=["Paris"]))
+                self.assertIsNone(features(restricted, dict(j, remote_locations=["London"])))
+
+    def test_mark_boundary_upgrade_preserves_old_evidence_even_with_prior_identity_marker(self):
+        self.s.save_profile("alice", dict(self.p, roles=[
+            "product manager", "cafe", "analyst", "développeur logiciel"]))
+        self.s.ingest("demo", [
+            self.j,
+            dict(self.j, id="false-only", title="Cafe\u0301 Manager", skills=[]),
+            dict(self.j, id="fallback", title="Cafe\u0301 Manager", skills=["python"]),
+            dict(self.j, id="mixed", title="De\u0301veloppeur logiciel / Analyst\u0338",
+                 skills=["python"]),
+        ])
+        # Simulate the actual previous canonical matcher, including its
+        # historical identity marker on the mixed-role recommendation.
+        with patch("agent.matched_roles", side_effect=lambda p, j, **kw:
+                   matched_roles(p, j, **dict(kw, mark_boundaries=False))):
+            self.s.refresh()
+
+        def by_job(store):
+            return {r["job"]["id"]: r for r in store.recommendations("alice")}
+
+        before = by_job(self.s)
+        self.assertEqual(set(before), {"demo:one", "demo:false-only", "demo:fallback", "demo:mixed"})
+        old = before["demo:mixed"]["recommendation_id"]
+        self.assertEqual(before["demo:mixed"]["match_explanation"]["matched_role_phrases"],
+                         ["analyst", "développeur logiciel"])
+        self.s.feedback("alice", {"recommendation_id": old, "rating": 1})
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        restarted.refresh()
+        after = by_job(restarted)
+        self.assertEqual(set(after), set(before) - {"demo:false-only"})
+        self.assertEqual(after["demo:one"], before["demo:one"])
+        self.assertEqual(after["demo:fallback"]["score"], .58)
+        self.assertEqual(after["demo:fallback"]["match_explanation"]["matched_role_phrases"], [])
+        self.assertNotEqual(after["demo:fallback"]["recommendation_id"],
+                            before["demo:fallback"]["recommendation_id"])
+        self.assertNotEqual(after["demo:mixed"]["recommendation_id"], old)
+        self.assertEqual(after["demo:mixed"]["match_explanation"]["matched_role_phrases"],
+                         ["développeur logiciel"])
+        with restarted.db(readonly=True) as db:
+            self.assertEqual(json.loads(db.execute("SELECT features FROM recommendations WHERE id=?",
+                                                  (old,)).fetchone()[0]),
+                             ["role:analyst", "role:développeur logiciel", "skill:python"])
+            self.assertEqual(db.execute("SELECT rec FROM ratings WHERE user=?", ("alice",)).fetchone()[0], old)
+        restarted.refresh()
+        self.assertEqual(by_job(restarted), after)
+
     def test_canonical_role_upgrade_preserves_old_rating_and_unaffected_identity(self):
         role = "développeur logiciel"
         self.s.save_profile("alice", dict(self.p, roles=["product manager", role]))
