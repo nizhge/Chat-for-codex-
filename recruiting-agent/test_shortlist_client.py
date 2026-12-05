@@ -297,11 +297,17 @@ class ShortlistRenderTests(unittest.TestCase):
             "https://example.org:/job", "https://example.org:0/job",
             "https://example.org\\other/job", "https://example.org/a\\b",
             "https://example%2eorg/job", "https://[::1]example.org/job",
+            "https://./job", "https://example..org/job", "https://-example.org/job",
+            "https://example-.org/job", "https://example_org/job",
+            "https://" + "a" * 64 + ".org/job",
+            "https://" + ".".join(["a" * 63] * 4) + "/job",
         )
         valid = (
             "https://example.org/job?a=1&b=2",
             "https://example.org:8443/jobs/a%20b#details",
             "https://[2001:db8::1]:443/job", "https://пример.рф/job",
+            "https://example.org./job", "https://127.0.0.1/job",
+            "https://xn--e1afmkfd.xn--p1ai/job",
         )
         for url in malformed:
             with self.subTest(url=url):

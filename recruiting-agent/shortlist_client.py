@@ -156,8 +156,17 @@ def display_url(value):
         if ("[" in p.netloc or "]" in p.netloc) and not re.fullmatch(
                 r"\[[^\[\]]+\](?::[0-9]+)?", p.netloc):
             return None
+        # urlsplit also accepts empty DNS labels and invalid hostname syntax.
+        # Check IDNA label lengths and syntax without resolving or rewriting
+        # the source; bracketed literals were checked above by urlsplit.
+        if not p.netloc.startswith("["):
+            host = p.hostname.encode("idna").decode("ascii").removesuffix(".")
+            if len(host) > 253 or not all(
+                    re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                    for label in host.split(".")):
+                return None
         return value
-    except ValueError:
+    except (ValueError, UnicodeError):
         return None
 
 

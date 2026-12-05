@@ -95,6 +95,22 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         _, rows = render_view(unsafe, "en", button, list)
         self.assertEqual(len(rows), 4)
 
+    def test_invalid_source_host_does_not_hide_cards_or_other_source_links(self):
+        shortlist = view(5)
+        urls = ("https://./job", "https://example.org/job?a=1&b=2",
+                "https://example..org/job", "https://пример.рф/job",
+                "https://[2001:db8::1]:443/job")
+        for card, url in zip(shortlist["cards"], urls):
+            card["source_url"] = url
+        for lang in ("en", "ru"):
+            message, rows = render_view(shortlist, lang, button, list)
+            self.assertEqual(message.count("<b>Synthetic</b>"), 5)
+            self.assertEqual([b["url"] for row in rows for b in row if "url" in b],
+                             [urls[1], urls[3], urls[4]])
+            self.assertEqual(sum(b.get("callback_data", "").startswith("raf:good:")
+                                 for row in rows for b in row), 5)
+            self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
+
     def test_skill_reason_is_visible_on_every_page_in_both_languages(self):
         shortlist = view(30)
         for lang, label in (("en", "Wrong skills"), ("ru", "Не те навыки")):
