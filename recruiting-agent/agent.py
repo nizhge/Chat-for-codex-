@@ -1568,10 +1568,20 @@ def handler(store, admin, users, interval):
             self.wfile.write(raw)
 
         def body(self):
-            length = int(self.headers.get("Content-Length", "-1"))
-            if length < 0 or length > MAX_BODY:
+            # This HTTP/1.0 handler supports only one explicit byte length.
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get_all("Transfer-Encoding") is not None or len(lengths) != 1:
+                raise ValueError("Invalid request framing")
+            raw_length = lengths[0].strip(" \t")
+            if not re.fullmatch(r"[0-9]+", raw_length):
                 raise ValueError("Invalid request size")
-            data = bounded_json(self.rfile.read(length))
+            length = int(raw_length)
+            if length > MAX_BODY:
+                raise ValueError("Invalid request size")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("Incomplete request body")
+            data = bounded_json(raw)
             if not isinstance(data, dict):
                 raise ValueError("Expected JSON object")
             return data

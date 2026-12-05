@@ -1,6 +1,7 @@
 """Synthetic HTTP integration tests for opt-in customer discovery."""
 import http.client
 import json
+import socket
 import tempfile
 import threading
 import unittest
@@ -133,6 +134,48 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(self.request("POST", "/jobs", {"source": "demo",
                          "jobs": [dict(job, id="two", extra="[" * 1500)]}, "admin"),
                          (200, {"ingested": 1}))
+
+    def test_http_body_framing_rejects_ambiguous_and_incomplete_writes(self):
+        path = "/satisfaction/preferences"
+        payload = b'{"enabled":true}'
+        length = str(len(payload))
+        cl = "Content-Length: " + length
+
+        def raw_request(headers, body):
+            wire = ("PUT " + path + " HTTP/1.0\r\n"
+                    "Authorization: Bearer " + self.tokens["a"] + "\r\n"
+                    + headers + "\r\n\r\n").encode("ascii") + body
+            with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as sock:
+                sock.sendall(wire)
+                # A syntactically valid prefix is not a complete framed body.
+                sock.shutdown(socket.SHUT_WR)
+                response = http.client.HTTPResponse(sock)
+                try:
+                    response.begin()
+                    return response.status, json.loads(response.read())
+                finally:
+                    response.close()
+
+        invalid = (400, {"error": "Invalid request"})
+        for headers, body in (
+            ("X-Test: missing-length", payload),
+            (cl + "\r\n" + cl, payload),
+            (cl + "\r\nContent-Length: 0", payload),
+            (cl + ", " + length, payload),
+            ("Content-Length: +" + length, payload),
+            (cl + "\r\nTransfer-Encoding: chunked", payload),
+            (cl + "\r\nTransfer-Encoding:", payload),
+            ("Content-Length: " + str(len(payload) + 5), payload),
+            (cl, payload[:-1]),
+        ):
+            with self.subTest(headers=headers, body=body):
+                self.assertEqual(raw_request(headers, body), invalid)
+                self.assertEqual(self.request("GET", path), (200, {"enabled": False}))
+        self.assertEqual(raw_request(cl + " \t", payload), (200, {"enabled": True}))
+        self.assertEqual(self.request("GET", path, user="b"), (200, {"enabled": False}))
+        self.assertEqual(Store(self.store.path, "release-1").satisfaction_preferences("a"),
+                         {"enabled": True})
+        self.enable(enabled=False)
 
     def test_health_rejects_future_cycle_after_clock_rollback_and_recovers(self):
         path = "/health"
