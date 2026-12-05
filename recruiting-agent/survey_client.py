@@ -57,6 +57,7 @@ class CandidateAPI:
             ("POST", "/satisfaction"), ("POST", "/satisfaction/skip"),
             ("POST", "/satisfaction/receipt"), ("POST", "/feedback"),
             ("POST", "/feedback/outcome-date"), ("POST", "/feedback/current-rating"),
+            ("POST", "/feedback/new-outcome"),
             ("GET", "/feedback/dismissed"), ("POST", "/feedback/retract-rating"),
         }:
             raise ValueError("Unsupported client route")

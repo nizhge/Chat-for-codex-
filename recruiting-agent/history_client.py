@@ -159,7 +159,7 @@ def run_history(api, lang="ru", ask=input, show=print):
     data = {"recommendation_id": item["recommendation_id"], "outcome": stage}
     if stamp is not None:
         data["outcome_at"] = stamp
-    route = "/feedback"
+    route = "/feedback/new-outcome"
     if correcting:
         data["expected_outcome_at"] = dates[stage]
         route = "/feedback/outcome-date"
@@ -168,6 +168,10 @@ def run_history(api, lang="ru", ask=input, show=print):
         if result.get("accepted") is not True:
             raise ValueError("Unconfirmed outcome")
     except Exception as exc:
+        if not correcting and isinstance(exc, HTTPError) and exc.code == 409:
+            show("Этап уже отмечен. Откройте историю заново." if ru else
+                 "Stage already reported. Reopen history before editing.")
+            return
         if correcting and isinstance(exc, HTTPError) and exc.code == 409:
             show("Дата изменилась. Откройте историю заново." if ru else
                  "Date changed. Reopen history before editing.")

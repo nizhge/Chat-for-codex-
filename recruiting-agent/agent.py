@@ -392,6 +392,10 @@ class OutcomeDateConflict(Exception):
     """The candidate's previously displayed outcome date is no longer current."""
 
 
+class OutcomeStageConflict(Exception):
+    """The candidate has already reported this stage for the source job."""
+
+
 class CurrentRatingConflict(Exception):
     """The displayed recommendation is no longer eligible for current feedback."""
 
@@ -551,7 +555,8 @@ class Store:
                           "satisfaction_receipts", "matching_refresh_versions", "profile_generations", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
-    def feedback(self, user, data, *, conditional_date=False, current_rating=False):
+    def feedback(self, user, data, *, conditional_date=False, current_rating=False,
+                 new_outcome=False):
         if not isinstance(data, dict):
             raise ValueError("Expected feedback object")
         if current_rating:
@@ -562,6 +567,10 @@ class Store:
             if expected_rating is not None and (not isinstance(expected_rating, str)
                     or not re.fullmatch(r"[0-9a-f]{64}", expected_rating)):
                 raise ValueError("Invalid rating version")
+        if new_outcome:
+            required = {"recommendation_id", "outcome"}
+            if set(data) not in (required, required | {"outcome_at"}) or data["outcome"] is None:
+                raise ValueError("Expected new outcome stage")
         if conditional_date:
             if set(data) != {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}:
                 raise ValueError("Expected explicit date and prior date")
@@ -615,6 +624,12 @@ class Store:
                     (user, rec["job"], rec["rev"])).fetchone()
                 if (version["token"] if version else None) != expected_rating:
                     raise CurrentRatingConflict()
+            if new_outcome and db.execute(
+                    "SELECT 1 FROM outcomes WHERE user=? AND job=? AND stage=?",
+                    (user, rec["job"], outcome)).fetchone():
+                # A stale history view must not overwrite an already reported date.
+                # This check shares the BEGIN IMMEDIATE transaction with the insert.
+                raise OutcomeStageConflict()
             if conditional_date:
                 current = db.execute(
                     "SELECT e.event_at FROM outcomes o LEFT JOIN outcome_event_times e "
@@ -1656,6 +1671,8 @@ def handler(store, admin, users, interval):
                         return self.reply(409, {"error": "Rating changed; reopen dismissed ratings"})
                 if route == ("POST", "/feedback/current-rating"):
                     return self.reply(200, store.feedback(user, self.body(), current_rating=True))
+                if route == ("POST", "/feedback/new-outcome"):
+                    return self.reply(200, store.feedback(user, self.body(), new_outcome=True))
                 if route == ("POST", "/feedback/outcome-date"):
                     return self.reply(200, store.feedback(user, self.body(), conditional_date=True))
                 if route == ("POST", "/satisfaction"):
@@ -1677,6 +1694,8 @@ def handler(store, admin, users, interval):
                 self.reply(409, {"error": "Profile changed; reload preferences"})
             except CurrentRatingConflict:
                 self.reply(409, {"error": "Recommendation changed; reopen shortlist"})
+            except OutcomeStageConflict:
+                self.reply(409, {"error": "Stage already reported; reopen history"})
             except OutcomeDateConflict:
                 self.reply(409, {"error": "Outcome date changed; reopen history"})
             except StaleInteraction:

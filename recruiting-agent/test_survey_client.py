@@ -476,6 +476,64 @@ class SurveyClientTests(unittest.TestCase):
             run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
         self.assertEqual(page(self.a.api)[0][0]["reported_outcomes"], ["interview"])
 
+    def test_history_client_stale_new_stage_does_not_overwrite(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        original = self.a.api.request
+        writes, output = [], []
+
+        def request(method, path, data=None):
+            if method == "POST":
+                writes.append((path, dict(data)))
+                # A second device reports the stage after the first read its history.
+                original("POST", "/feedback/new-outcome",
+                         {"recommendation_id": rid, "outcome": "interview",
+                          "outcome_at": 1700000000})
+            return original(method, path, data)
+
+        self.a.api.request = request
+        answers = iter(["1", "3", "2025-01-01T09:00Z", "y"])
+        run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertEqual(writes, [("/feedback/new-outcome",
+                         {"recommendation_id": rid, "outcome": "interview",
+                          "outcome_at": 1735722000})])
+        self.assertIn("Stage already reported. Reopen history before editing.", output)
+        self.assertNotIn("Stage saved (candidate-reported).", output)
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"],
+                         {"interview": 1700000000})
+        self.assertEqual(page(self.b.api)[0][0]["outcome_event_times"], {})
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_history("a")["history"][0]["outcome_event_times"],
+                         {"interview": 1700000000})
+
+    def test_new_outcome_route_rejects_duplicates_and_invalid_payloads(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        other = page(self.b.api)[0][0]["recommendation_id"]
+        route = "/feedback/new-outcome"
+        data = {"recommendation_id": rid, "outcome": "interview"}
+        for invalid in (dict(data, rating=1), dict(data, outcome=None),
+                        dict(data, outcome_at=None), dict(data, expected_outcome_at=None)):
+            with self.subTest(invalid=invalid), self.assertRaises(HTTPError) as cm:
+                self.a.api.request("POST", route, invalid)
+            self.assertEqual(cm.exception.code, 400)
+        with self.assertRaises(HTTPError) as cm:
+            self.a.api.request("POST", route, dict(data, recommendation_id=other))
+        self.assertEqual(cm.exception.code, 404)
+        self.assertTrue(self.a.api.request("POST", route, data)["accepted"])
+        for duplicate in (data, dict(data, outcome_at=1700000000)):
+            with self.assertRaises(HTTPError) as cm:
+                self.a.api.request("POST", route, duplicate)
+            self.assertEqual(cm.exception.code, 409)
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"interview": None})
+        # Explicit conditional correction remains available; legacy route remains compatible.
+        self.a.api.request("POST", "/feedback/outcome-date",
+                           dict(data, outcome_at=1700000000, expected_outcome_at=None))
+        self.a.api.request("POST", "/feedback", dict(data, outcome_at=1700000100))
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"],
+                         {"interview": 1700000100})
+        self.assertEqual(page(self.b.api)[0][0]["outcome_event_times"], {})
+
     def test_history_client_pagination_and_uncertain_write(self):
         self.seed_history(12)
         original = self.a.api.request
