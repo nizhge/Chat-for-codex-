@@ -57,6 +57,33 @@ class PromptHTTPTests(unittest.TestCase):
                          (200, {"enabled": enabled}))
 
 
+    def test_idle_connections_close_without_mutation_and_service_recovers(self):
+        # Verify the production default; shorten only this server's timeout
+        # to keep the actual loopback socket regression fast.
+        handler_class = self.server.RequestHandlerClass
+        self.assertEqual(handler_class.timeout, 10)
+        prefix = (b"PUT /satisfaction/preferences HTTP/1.0\r\n"
+                  b"Authorization: Bearer " + self.tokens["a"].encode() + b"\r\n"
+                  b"Content-Length: 100\r\n")
+        with patch.object(handler_class, "timeout", 0.25):
+            for wire in (b"", prefix, prefix + b"\r\n" + b'{"enabled":true}'):
+                with self.subTest(wire_length=len(wire)), socket.create_connection(
+                        ("127.0.0.1", self.server.server_port), timeout=3) as client:
+                    if wire:
+                        client.sendall(wire)
+                    # Keep the write side open; this is a stall, not EOF.
+                    self.assertEqual(client.recv(1), b"")
+                self.assertEqual(self.request("GET", "/satisfaction/preferences"),
+                                 (200, {"enabled": False}))
+            self.assertEqual(self.request("GET", "/satisfaction/preferences", user="b"),
+                             (200, {"enabled": False}))
+            self.enable()
+            self.assertEqual(self.request("GET", "/satisfaction/preferences"),
+                             (200, {"enabled": True}))
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.satisfaction_preferences("a"), {"enabled": True})
+        self.assertEqual(reopened.satisfaction_preferences("b"), {"enabled": False})
+
     def test_ambiguous_json_cannot_change_candidate_state(self):
         invalid = (400, {"error": "Invalid request"})
         path = "/satisfaction/preferences"

@@ -1560,6 +1560,10 @@ def configuration():
 
 def handler(store, admin, users, interval):
     class Handler(BaseHTTPRequestHandler):
+        # StreamRequestHandler.setup applies this to the accepted socket,
+        # including idle clients and incomplete headers, before dispatch.
+        timeout = 10
+
         def log_message(self, *args):
             pass
 
@@ -1681,6 +1685,10 @@ def handler(store, admin, users, interval):
                 self.reply(404, {"error": "Not found"})
             except (ValueError, TypeError, KeyError, OverflowError):
                 self.reply(400, {"error": "Invalid request"})
+            except TimeoutError:
+                # Let BaseHTTPRequestHandler close the timed-out connection.
+                # Do not attempt a second response on the same socket.
+                raise
             except Exception as exc:
                 print("request failed:", type(exc).__name__, flush=True)
                 self.reply(500, {"error": "Internal error"})
