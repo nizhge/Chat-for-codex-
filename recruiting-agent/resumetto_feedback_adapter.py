@@ -30,7 +30,7 @@ ACTIONS = {
 RETRACT = "retract"
 DISMISSED_OPEN = "raf:dismissed:open"
 HISTORY_NEXT = re.compile(r"raf:history:next:[0-9a-f]{24}")
-HISTORY_ACTION = re.compile(r"raf:history:(pick|stage|confirm|cancel):[0-9a-f]{24}")
+HISTORY_ACTION = re.compile(r"raf:history:(pick|stage|correct|correct_stage|confirm|cancel):[0-9a-f]{24}")
 CALLBACK = re.compile(r"raf:([a-z_]+):([0-9a-f]{24})")
 HEX = re.compile(r"[0-9a-f]{64}")
 STATES = ("ready", "profile_required", "paused", "awaiting_refresh", "no_current_matches")
@@ -174,15 +174,18 @@ class ShortlistFeedbackSession:
                 if any(stage not in item["reported_outcomes"] for stage in STAGES):
                     buttons.append(self._history_button("pick", item, None,
                         f"{index}. Отметить этап", f"{index}. Report stage"))
+                if item.get("outcome_event_times"):
+                    buttons.append(self._history_button("correct", item, None,
+                        f"{index}. Исправить дату", f"{index}. Correct date"))
             return {"status": "history", "reports": reports, "next": next_button,
                     "actions": buttons}
 
-    def _history_button(self, kind, item, stage, ru, en, *, stamp=None):
+    def _history_button(self, kind, item, stage, ru, en, *, stamp=None, correcting=False):
         """Caller holds the session lock; no recommendation ID in callback."""
         data = "raf:history:" + kind + ":" + secrets.token_hex(12)
         if data in self._history_actions:
             raise ValueError("History action collision")
-        self._history_actions[data] = (kind, item, stage, stamp)
+        self._history_actions[data] = (kind, item, stage, stamp, correcting)
         return {"data": data, "ru": ru, "en": en}
 
     def preview_history_date(self, token, raw):
@@ -201,20 +204,23 @@ class ShortlistFeedbackSession:
                 return {"status": "history_invalid_date"}
             if stamp is None:
                 return {"status": "history_invalid_date"}
-            _, item, stage, _ = pending
+            _, item, stage, _, correcting = pending
+            if correcting and stamp == item["outcome_event_times"][stage]:
+                return {"status": "history_date_unchanged"}
             # A valid preview supersedes the previous unknown/dated confirmation.
             # Keep the original page expiry; this is not a write.
             self._history_actions.clear()
             self._history_next = None
-            return self._history_confirmation(item, stage, stamp)
+            return self._history_confirmation(item, stage, stamp, correcting=correcting)
 
-    def _history_confirmation(self, item, stage, stamp=None):
+    def _history_confirmation(self, item, stage, stamp=None, *, correcting=False):
         """Caller holds the lock. Render the exact candidate-reported time in UTC."""
         subject = safe_text(item.get("title")) + " / " + safe_text(item.get("company"))
         historical = item["metadata_basis"] == "recommendation_snapshot"
         if not historical:
             subject += " *"
-        buttons = [self._history_button("confirm", item, stage, "Подтвердить", "Confirm", stamp=stamp),
+        buttons = [self._history_button("confirm", item, stage, "Подтвердить", "Confirm", stamp=stamp,
+                                         correcting=correcting),
                    self._history_button("cancel", item, stage, "Отмена", "Cancel")]
         if stamp is None:
             ru_date, en_date = "Дата события неизвестна.", "Event date unknown."
@@ -222,6 +228,16 @@ class ShortlistFeedbackSession:
             date = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
             ru_date, en_date = "Дата события (UTC): " + date, "Event time (UTC): " + date
         command = "/agent_matches date " + buttons[0]["data"] + " YYYY-MM-DDThh:mm+03:00"
+        if correcting:
+            previous = item["outcome_event_times"][stage]
+            prior = datetime.fromtimestamp(previous, timezone.utc).isoformat() if previous is not None else None
+            ru_date = "Прежняя дата (UTC): " + (prior or "неизвестна") + "\n" + (
+                "Введите новую дату." if stamp is None else ru_date)
+            en_date = "Previous time (UTC): " + (prior or "unknown") + "\n" + (
+                "Enter the corrected time." if stamp is None else en_date)
+            if stamp is None:
+                # Keep the command token, but no visible save button until a valid new date.
+                buttons = buttons[1:]
         return {"status": "history_confirm", "next": None, "actions": buttons,
                 "reports": {"ru": subject + ("" if historical else "\n* Метаданные не исторические.") +
                             "\nЭтап: " + STAGES_RU[STAGES.index(stage)] + "\n" + ru_date +
@@ -238,7 +254,7 @@ class ShortlistFeedbackSession:
             pending = self._history_actions.get(callback)
             if pending is None:
                 return {"status": "reopen_history"}
-            kind, item, stage, stamp = pending
+            kind, item, stage, stamp, correcting = pending
             self._history_actions.clear()
             self._history_next = None
             if kind == "cancel":
@@ -257,17 +273,35 @@ class ShortlistFeedbackSession:
                                     "\nВыберите новый этап.",
                                     "en": subject + ("\n* Not historical metadata." if subject.endswith(" *") else "") +
                                     "\nSelect a new stage."}}
+            if kind == "correct":
+                dates = item["outcome_event_times"]
+                buttons = [self._history_button("correct_stage", item, s, ru, s)
+                           for s, ru in zip(STAGES, STAGES_RU) if s in dates]
+                buttons.append(self._history_button("cancel", item, None, "Отмена", "Cancel"))
+                return {"status": "history_choice", "next": None, "actions": buttons,
+                        "reports": {"ru": subject + "\nВыберите этап для исправления даты.",
+                                    "en": subject + "\nSelect a stage to correct its date."}}
+            if kind == "correct_stage":
+                return self._history_confirmation(item, stage, correcting=True)
             if kind == "stage":
                 return self._history_confirmation(item, stage)
             if kind != "confirm":
                 return {"status": "invalid"}
+            if correcting and (stamp is None or stamp == item["outcome_event_times"][stage]):
+                return {"status": "history_invalid_date"}
             try:
                 data = {"recommendation_id": item["recommendation_id"], "outcome": stage}
                 if stamp is not None:
                     data["outcome_at"] = stamp
-                result = self._api.request("POST", "/feedback/new-outcome", data)
+                route = "/feedback/new-outcome"
+                if correcting:
+                    data["expected_outcome_at"] = item["outcome_event_times"][stage]
+                    route = "/feedback/outcome-date"
+                result = self._api.request("POST", route, data)
                 if result.get("accepted") is not True:
                     return {"status": "history_unconfirmed"}
+                if correcting:
+                    return {"status": "history_date_corrected"}
                 return {"status": "history_saved" if stamp is None else "history_dated_saved"}
             except HTTPError as exc:
                 status = exc.code

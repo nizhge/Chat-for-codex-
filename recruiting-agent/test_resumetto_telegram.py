@@ -1003,6 +1003,76 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             await click(fresh)
             self.assertEqual(request.call_count, 2)
 
+    async def test_history_date_correction_requires_changed_time_and_conditional_write(self):
+        api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
+        resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "a"*64, api)
+                                           if actor == 1 else None)
+        h = self.handlers(AsyncFeedbackBridge(resolver, enabled=True))
+        rid = "c"*64
+        payload = {"kind": "historical_selections_not_current_vacancies", "next_cursor": None,
+                   "history": [{"recommendation_id": rid, "title": "Synthetic role",
+                                "company": "Example", "metadata_basis": "recommendation_snapshot",
+                                "reported_outcomes": ["interview", "offer"],
+                                "outcome_event_times": {"interview": 1704099600, "offer": None}}]}
+
+        def action(m, label):
+            return next(b["callback_data"] for row in m.reply_text.call_args.kwargs["reply_markup"]
+                        for b in row if b["text"] == label)
+
+        async def click(token, actor=1):
+            u, m = update(callback=token, actor=actor)
+            await h.callback(u, None)
+            return m
+
+        async def date(token, raw):
+            u, m = update()
+            await h.open(u, Obj(args=["date", token, raw]))
+            return m
+
+        async def preview(stage):
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            m = await click(action(m, "1. Correct date"))
+            m = await click(action(m, stage))
+            msg = m.reply_text.call_args.args[0]
+            self.assertIn("Previous time (UTC)", msg)
+            self.assertNotIn(rid, msg)
+            self.assertEqual(len(m.reply_text.call_args.kwargs["reply_markup"]), 1)
+            return msg.split("/agent_matches date ")[1].split()[0]
+
+        with patch.object(api, "request", side_effect=[
+                payload, {"accepted": True}, payload,
+                HTTPError("http://127.0.0.1", 409, "conflict", {}, None),
+                payload]) as request:
+            token = await preview("interview")
+            same = await date(token, "2024-01-01T12:00+03:00")
+            self.assertIn("Date unchanged", same.reply_text.call_args.args[0])
+            self.assertEqual(request.call_count, 1)
+            m = await date(token, "2024-01-02T12:00+03:00")
+            self.assertIn("2024-01-02T09:00:00+00:00", m.reply_text.call_args.args[0])
+            confirm = action(m, "Confirm")
+            await click(token)
+            await click(confirm, actor=2)
+            self.assertEqual(request.call_count, 1)
+            saved = await click(confirm)
+            self.assertIn("date corrected", saved.reply_text.call_args.args[0])
+            self.assertEqual(request.call_args.args, ("POST", "/feedback/outcome-date",
+                {"recommendation_id": rid, "outcome": "interview", "outcome_at": 1704186000,
+                 "expected_outcome_at": 1704099600}))
+            await click(confirm)
+            self.assertEqual(request.call_count, 2)
+            token = await preview("offer")
+            m = await date(token, "2024-01-02T12:00+03:00")
+            confirm = action(m, "Confirm")
+            conflict = await click(confirm)
+            self.assertIn("Reopen /agent_matches history", conflict.reply_text.call_args.args[0])
+            self.assertIsNone(request.call_args.args[2]["expected_outcome_at"])
+            await click(confirm)
+            self.assertEqual(request.call_count, 4)
+            token = await preview("offer")
+            await click(token)  # No date entered; command token alone cannot save.
+            self.assertEqual(request.call_count, 5)
+
     async def test_progress_invalid_payload_never_renders_partial_report(self):
         api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
         resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "b"*64, api))

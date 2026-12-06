@@ -51,6 +51,10 @@ STATUS = {
                       "Candidate-reported stage saved, date unknown. Reopen /agent_matches history."),
     "history_dated_saved": ("Этап и дата сохранены со слов кандидата. Откройте /agent_matches history.",
                             "Candidate-reported stage and date saved. Reopen /agent_matches history."),
+    "history_date_corrected": ("Дата исправлена со слов кандидата. Откройте /agent_matches history.",
+                               "Candidate-reported date corrected. Reopen /agent_matches history."),
+    "history_date_unchanged": ("Дата не изменилась. Ничего не сохранено.",
+                               "Date unchanged. Nothing was saved."),
     "history_invalid_date": ("Некорректное время. Укажите прошедшее время с UTC-смещением. Ничего не сохранено.",
                              "Invalid event time. Specify a past time with UTC offset. Nothing was saved."),
     "history_cancelled": ("Отменено. Ничего не сохранено.", "Cancelled. Nothing was saved."),
@@ -448,7 +452,7 @@ class TelegramFeedbackHandlers:
                 "Более ранние записи" if self.lang == "ru" else "Earlier records",
                 callback_data=next_button)]]
             actions = result["actions"]
-            if not isinstance(actions, list) or len(actions) > 10:
+            if not isinstance(actions, list) or len(actions) > 20:
                 raise ValueError("Invalid history actions")
             for action in actions:
                 data, label = action["data"], action[self.lang]
