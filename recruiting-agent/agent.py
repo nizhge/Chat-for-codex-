@@ -329,6 +329,17 @@ CREATE TABLE IF NOT EXISTS outcome_attribution(
   id TEXT PRIMARY KEY, user TEXT NOT NULL, job TEXT NOT NULL, selected REAL NOT NULL);
 CREATE INDEX IF NOT EXISTS outcome_attribution_user ON outcome_attribution(user);
 CREATE INDEX IF NOT EXISTS outcome_attribution_selected ON outcome_attribution(selected);
+-- Old compact keys cannot distinguish a ranking selection from a pruned snapshot.
+-- Keep explicit provenance separate so a rollback can still write four-column keys.
+CREATE TABLE IF NOT EXISTS outcome_attribution_provenance(
+  id TEXT PRIMARY KEY, basis TEXT NOT NULL CHECK(basis IN ('ranking_selection','snapshot_creation')));
+CREATE TRIGGER IF NOT EXISTS outcome_attribution_provenance_update AFTER UPDATE ON outcome_attribution BEGIN
+  DELETE FROM outcome_attribution_provenance WHERE id=OLD.id OR id=NEW.id;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_attribution_provenance_delete AFTER DELETE ON outcome_attribution BEGIN
+  DELETE FROM outcome_attribution_provenance WHERE id=OLD.id;
+END;
+DELETE FROM outcome_attribution_provenance WHERE id NOT IN (SELECT id FROM outcome_attribution);
 CREATE TABLE IF NOT EXISTS shortlist(user TEXT NOT NULL, position INTEGER NOT NULL, rec TEXT NOT NULL,
   PRIMARY KEY(user,position));
 CREATE TABLE IF NOT EXISTS ratings(user TEXT NOT NULL, job TEXT NOT NULL, rev TEXT NOT NULL,
@@ -923,6 +934,8 @@ class Store:
                     db.execute("INSERT INTO outcome_attribution VALUES(?,?,?,?) "
                                "ON CONFLICT(id) DO UPDATE SET selected=excluded.selected",
                                (rid, user, jid, now))
+                    db.execute("INSERT INTO outcome_attribution_provenance VALUES(?, 'ranking_selection')",
+                               (rid,))
                 # Record completion even when ranking produced zero results. This
                 # commits atomically with the shortlist, never on an aborted cycle.
                 db.execute("INSERT INTO matching_refresh_versions SELECT user,token "
@@ -933,6 +946,14 @@ class Store:
             # do not invent a later selection or a candidate impression.
             cutoff = now - SNAPSHOT_RETENTION_SECONDS
             attribution_cutoff = now - OUTCOME_ATTRIBUTION_SECONDS
+            # Mark only genuinely new fallback keys, in the same write transaction.
+            # Existing keys, including unknown legacy ones, must not be relabeled.
+            db.execute("INSERT OR IGNORE INTO outcome_attribution_provenance "
+                       "SELECT id,'snapshot_creation' FROM recommendations "
+                       "WHERE created<? AND created>=? AND id NOT IN "
+                       "(SELECT rec FROM ratings UNION SELECT rec FROM shortlist) "
+                       "AND id NOT IN (SELECT id FROM outcome_attribution)",
+                       (cutoff, attribution_cutoff))
             db.execute("INSERT OR IGNORE INTO outcome_attribution "
                        "SELECT id,user,job,created FROM recommendations "
                        "WHERE created<? AND created>=? AND id NOT IN "
@@ -1072,10 +1093,16 @@ class Store:
         # timestamp. Never substitute a later date for historical selection.
         cte = """
             WITH eligible AS (
-                SELECT id,job,selected,'last_selection' AS basis
-                FROM outcome_attribution WHERE user=? AND selected>=?
+                SELECT a.id,a.job,a.selected,
+                       CASE WHEN p.basis='snapshot_creation' THEN 'snapshot_creation'
+                            ELSE 'last_selection' END AS basis,
+                       COALESCE(p.basis,'unknown') AS provenance
+                FROM outcome_attribution a
+                LEFT JOIN outcome_attribution_provenance p ON p.id=a.id
+                WHERE a.user=? AND a.selected>=?
                 UNION ALL
-                SELECT r.id,r.job,r.created,'snapshot_creation' AS basis
+                SELECT r.id,r.job,r.created,'snapshot_creation' AS basis,
+                       'snapshot_creation' AS provenance
                 FROM recommendations r WHERE r.user=? AND r.created>=?
                   AND NOT EXISTS (SELECT 1 FROM outcome_attribution a WHERE a.id=r.id)
             ), ranked AS (
@@ -1113,6 +1140,7 @@ class Store:
                 items.append({"recommendation_id": row["id"], "source_job_id": row["job"],
                               **metadata, "selected_at": row["selected"],
                               "selection_time_basis": row["basis"],
+                              "selection_time_provenance": row["provenance"],
                               "reported_outcomes": list(events),
                               "outcome_event_times": events, "outcome_date_versions": versions})
             return {"history": items, "kind": "historical_selections_not_current_vacancies",

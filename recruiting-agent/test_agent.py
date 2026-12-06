@@ -273,7 +273,13 @@ class RecruitingTests(unittest.TestCase):
                 db.execute("DROP TABLE outcome_attribution")
         with patch("agent.time.time", return_value=start + 100 * day):
             restarted = Store(Path(self.tmp.name) / "data.sqlite")
+            before = restarted.recommendation_history("alice")["history"][0]
+            self.assertEqual(before["selection_time_provenance"], "snapshot_creation")
             restarted.refresh()
+            after = Store(Path(self.tmp.name) / "data.sqlite").recommendation_history("alice")["history"][0]
+            self.assertEqual(after["selected_at"], start)
+            self.assertEqual(after["selection_time_basis"], "snapshot_creation")
+            self.assertEqual(after["selection_time_provenance"], "snapshot_creation")
             with restarted.db() as db:
                 self.assertEqual(db.execute("SELECT selected FROM outcome_attribution WHERE id=?",
                                             (rid,)).fetchone()[0], start)
@@ -283,8 +289,41 @@ class RecruitingTests(unittest.TestCase):
             restarted.delete_profile("alice")
             with restarted.db() as db:
                 self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attribution").fetchone()[0], 0)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attribution_provenance").fetchone()[0], 0)
             with self.assertRaises(LookupError):
                 restarted.feedback("alice", {"recommendation_id": rid, "outcome": "interview"})
+
+    def test_attribution_provenance_remains_conservative_after_legacy_write(self):
+        start = 1700000000
+        path = Path(self.tmp.name) / "data.sqlite"
+        with patch("agent.time.time", return_value=start):
+            self.s.save_profile("alice", self.p)
+            self.s.ingest("demo", [self.j])
+            self.s.refresh()
+            row = self.s.recommendation_history("alice")["history"][0]
+            rid = row["recommendation_id"]
+            self.assertEqual(row["selection_time_provenance"], "ranking_selection")
+            # A pre-provenance worker can still write the old four-column key.
+            # Even a same-timestamp write invalidates the newer marker.
+            with self.s.db() as db:
+                db.execute("INSERT INTO outcome_attribution VALUES(?,?,?,?) "
+                           "ON CONFLICT(id) DO UPDATE SET selected=excluded.selected",
+                           (rid, "alice", row["source_job_id"], start))
+            reopened = Store(path)
+            unknown = reopened.recommendation_history("alice")["history"][0]
+            self.assertEqual(unknown["selection_time_provenance"], "unknown")
+            self.assertEqual(unknown["selection_time_basis"], "last_selection")
+            self.assertEqual(unknown["selected_at"], start)
+        with patch("agent.time.time", return_value=start + 1):
+            reopened.refresh()
+            current = Store(path).recommendation_history("alice")["history"][0]
+            self.assertEqual(current["recommendation_id"], rid)
+            self.assertEqual(current["selected_at"], start + 1)
+            self.assertEqual(current["selection_time_provenance"], "ranking_selection")
+            self.assertEqual(reopened.recommendation_history("bob")["history"], [])
+            reopened.delete_profile("alice")
+            with reopened.db(readonly=True) as db:
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_attribution_provenance").fetchone()[0], 0)
 
     def test_role_phrase_hyphen_equivalence_preserves_boundaries_and_filters(self):
         p = profile(dict(self.p, skills=[]))

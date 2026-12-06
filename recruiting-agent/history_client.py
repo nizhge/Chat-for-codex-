@@ -76,6 +76,9 @@ def history_selection_line(item, lang):
     ru = lang == "ru"
     if item["selection_time_basis"] == "snapshot_creation":
         label = "Создание снимка (UTC)" if ru else "Snapshot creation (UTC)"
+    elif item.get("selection_time_provenance") == "ranking_selection":
+        label = ("Последнее включение в подборку (UTC; не просмотр)" if ru else
+                 "Last shortlist inclusion (UTC; not a view)")
     else:
         # Old attribution rows may have been backfilled from snapshot creation.
         label = ("Записанное время рекомендации (UTC; возможно создание снимка)" if ru else
@@ -119,6 +122,13 @@ def page(api, cursor=None):
             if (type(stamp) not in (int, float) or not 0 < stamp <= 253402300799
                     or item.get("selection_time_basis") not in ("last_selection", "snapshot_creation")):
                 raise ValueError("Invalid history selection time")
+        if "selection_time_provenance" in item:
+            provenance = item["selection_time_provenance"]
+            basis = item.get("selection_time_basis")
+            if ("selected_at" not in item
+                    or provenance not in ("ranking_selection", "snapshot_creation", "unknown")
+                    or (provenance == "snapshot_creation") != (basis == "snapshot_creation")):
+                raise ValueError("Invalid history selection provenance")
         if "outcome_event_times" in item:
             dates = item["outcome_event_times"]
             if (not isinstance(dates, dict) or set(dates) != set(item["reported_outcomes"])

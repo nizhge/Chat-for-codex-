@@ -235,13 +235,42 @@ class HistoryValidationTests(unittest.TestCase):
                     self.assertIn(label + ": " + date, output)
                     self.assertEqual([call[0] for call in cli.calls], ["GET"])
 
+    def test_explicit_selection_provenance_is_bilingual_and_backward_compatible(self):
+        for provenance, basis, en, ru in (
+                ("ranking_selection", "last_selection", "Last shortlist inclusion (UTC; not a view)",
+                 "Последнее включение в подборку (UTC; не просмотр)"),
+                ("unknown", "last_selection", "Recorded recommendation time (UTC; may be snapshot creation)",
+                 "Записанное время рекомендации (UTC; возможно создание снимка)"),
+                ("snapshot_creation", "snapshot_creation", "Snapshot creation (UTC)", "Создание снимка (UTC)")):
+            with self.subTest(provenance=provenance):
+                row = dict(item("a"), selected_at=1700000000, selection_time_basis=basis,
+                           selection_time_provenance=provenance)
+                session = ShortlistFeedbackSession(FakeAPI(response([row])))
+                view = session.load_history()
+                choice = session.history_action(view["actions"][0]["data"])
+                self.assertIn(en, choice["reports"]["en"])
+                self.assertIn(ru, choice["reports"]["ru"])
+                for lang, label in (("en", en), ("ru", ru)):
+                    api, output = FakeAPI(response([row])), []
+                    answers = iter(["1", "q"])
+                    run_history(api, lang, ask=lambda _: next(answers), show=output.append)
+                    self.assertTrue(any(label in line for line in output))
+                    self.assertEqual([call[0] for call in api.calls], ["GET"])
+
     def test_invalid_selection_time_pair_fails_before_selection(self):
         invalid = [{"selected_at": v, "selection_time_basis": "last_selection"}
                    for v in (True, None, "1700000000", float("nan"), float("inf"),
                              -1, 0, 253402300800)]
         invalid += [{"selected_at": 1700000000},
                     {"selection_time_basis": "snapshot_creation"},
-                    {"selected_at": 1700000000, "selection_time_basis": "impression"}]
+                    {"selected_at": 1700000000, "selection_time_basis": "impression"},
+                    {"selection_time_provenance": "ranking_selection"},
+                    {"selected_at": 1700000000, "selection_time_basis": "last_selection",
+                     "selection_time_provenance": "snapshot_creation"},
+                    {"selected_at": 1700000000, "selection_time_basis": "snapshot_creation",
+                     "selection_time_provenance": "unknown"},
+                    {"selected_at": 1700000000, "selection_time_basis": "last_selection",
+                     "selection_time_provenance": "impression"}]
         for fields in invalid:
             with self.subTest(fields=fields):
                 payload = response([dict(item("a"), **fields)])
