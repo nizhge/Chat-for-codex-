@@ -1773,6 +1773,54 @@ class RecruitingTests(unittest.TestCase):
         with reopened.db(readonly=True) as db:
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_event_times").fetchone()[0], 23)
 
+    def test_orphaned_event_dates_cannot_supply_unreported_application(self):
+        now = 1705000000
+        with patch("agent.time.time", return_value=now):
+            for user in ("alice", "bob"):
+                self.s.save_profile(user, self.p)
+            self.s.ingest("demo", [self.j])
+            self.s.refresh()
+            recs = {user: self.s.recommendations(user)[0]["recommendation_id"]
+                    for user in ("alice", "bob")}
+            for user in recs:
+                for stage in ("interview", "offer"):
+                    self.s.feedback(user, {"recommendation_id": recs[user],
+                                           "outcome": stage, "outcome_at": now})
+            self.s.feedback("bob", {"recommendation_id": recs["bob"],
+                                    "outcome": "applied", "outcome_at": now - 50})
+            with self.s.db() as db:
+                db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?)",
+                           ("alice", "demo:one", "applied", now - 20))
+            reopened = Store(Path(self.tmp.name) / "data.sqlite")
+
+            def check(user, pairs, missing, duration):
+                status = reopened.status(user)
+                for stage in ("interview", "offer"):
+                    timing = status[stage + "_timing"]
+                    self.assertEqual(timing[stage + "s_reported"], 1)
+                    self.assertEqual(timing["paired_" + stage + "s"], pairs)
+                    self.assertEqual(timing["missing_event_times"], missing)
+                    self.assertEqual(timing["median_applied_to_" + stage + "_seconds"], duration)
+                from progress_client import progress_lines
+                self.assertTrue(progress_lines(status, "en"))
+
+            check("alice", 0, 1, None)
+            check("bob", 1, 0, 50)
+            with reopened.db(readonly=True) as db:
+                self.assertEqual(db.execute(
+                    "SELECT event_at FROM outcome_event_times WHERE user=? AND job=? AND stage=?",
+                    ("alice", "demo:one", "applied")).fetchone()[0], now - 20)
+            data = {"recommendation_id": recs["alice"], "outcome": "applied"}
+            reopened.feedback("alice", data)
+            check("alice", 0, 1, None)
+            self.assertEqual(reopened.status("alice")["reported_application_cohort"]
+                             ["undated_applications"], 1)
+            reopened.feedback("alice", dict(data, outcome_at=now - 30))
+            check("alice", 1, 0, 30)
+            reopened.feedback("alice", data)
+            check("alice", 1, 0, 30)
+            check("bob", 1, 0, 50)
+
     def test_outcome_date_validation_and_legacy_database(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])

@@ -726,11 +726,12 @@ class Store:
                         prior["features"] != rec["features"] or prior["base"] != rec["base"]):
                     self.invalidate_learned_model(db, user, rec["rev"])
             if outcome:
-                db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",
-                           (user, rec["job"], outcome, now))
-                # Legacy receipt times cannot establish when an event happened.
+                inserted = db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)",
+                                      (user, rec["job"], outcome, now)).rowcount == 1
+                # A newly reported undated stage must not inherit an orphaned
+                # legacy date. Existing undated retries must preserve explicit dates.
                 # An explicit candidate correction may backfill/replace the reported date.
-                if clear_date:
+                if clear_date or (inserted and event_at is None):
                     db.execute("DELETE FROM outcome_event_times WHERE user=? AND job=? AND stage=?",
                                (user, rec["job"], outcome))
                 elif event_at is not None:
@@ -1155,8 +1156,8 @@ class Store:
         rows = db.execute(
             "SELECT a.event_at AS applied_at,e.event_at AS end_at "
             "FROM outcomes o "
-            "LEFT JOIN outcome_event_times a ON a.user=o.user AND a.job=o.job "
-            "AND a.stage='applied' "
+            "LEFT JOIN outcomes p ON p.user=o.user AND p.job=o.job AND p.stage='applied' "
+            "LEFT JOIN outcome_event_times a ON a.user=p.user AND a.job=p.job AND a.stage=p.stage "
             "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "
             "AND e.stage=o.stage "
             "WHERE o.user=? AND o.stage=?", (user, stage))
