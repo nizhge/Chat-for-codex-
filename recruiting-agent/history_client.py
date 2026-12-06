@@ -67,6 +67,10 @@ def page(api, cursor=None):
                 or item.get("metadata_basis") not in (
                     "recommendation_snapshot", "latest_source_record_not_historical", "unavailable")):
             raise ValueError("Invalid history item")
+        if "history_metadata_token" in item and (
+                not isinstance(item["history_metadata_token"], str) or
+                not re.fullmatch(r"[0-9a-f]{64}", item["history_metadata_token"])):
+            raise ValueError("Invalid history metadata token")
         if "source_job_id" in item and (not isinstance(item["source_job_id"], str)
                 or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}:[a-zA-Z0-9_.-]{1,100}",
                                     item["source_job_id"])):
@@ -268,6 +272,8 @@ def run_history(api, lang="ru", ask=input, show=print):
     if confirm.strip().lower() != "y":
         return
     data = {"recommendation_id": item["recommendation_id"], "outcome": stage}
+    if "history_metadata_token" in item:
+        data["expected_history_metadata"] = item["history_metadata_token"]
     if correcting or stamp is not None:
         data["outcome_at"] = stamp
     route = "/feedback/new-outcome"
@@ -281,6 +287,10 @@ def run_history(api, lang="ru", ask=input, show=print):
         if result.get("accepted") is not True:
             raise ValueError("Unconfirmed outcome")
     except Exception as exc:
+        if isinstance(exc, HTTPError) and exc.code == 412:
+            show("Метаданные изменились. Откройте историю заново." if ru else
+                 "History metadata changed. Reopen history.")
+            return
         if not correcting and isinstance(exc, HTTPError) and exc.code == 409:
             show("Этап уже отмечен. Откройте историю заново." if ru else
                  "Stage already reported. Reopen history before editing.")

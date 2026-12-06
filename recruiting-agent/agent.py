@@ -414,6 +414,10 @@ class StaleInteraction(Exception):
     """An optional survey callback no longer refers to the active interaction."""
 
 
+class HistoryMetadataConflict(Exception):
+    """The historical subject shown to the candidate has changed."""
+
+
 class OutcomeDateConflict(Exception):
     """The candidate's previously displayed outcome date is no longer current."""
 
@@ -593,13 +597,19 @@ class Store:
             if expected_rating is not None and (not isinstance(expected_rating, str)
                     or not re.fullmatch(r"[0-9a-f]{64}", expected_rating)):
                 raise ValueError("Invalid rating version")
+        metadata_token = data.get("expected_history_metadata")
+        if "expected_history_metadata" in data and (
+                not (new_outcome or conditional_date) or not isinstance(metadata_token, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", metadata_token)):
+            raise ValueError("Invalid history metadata token")
+        fields = set(data) - {"expected_history_metadata"}
         if new_outcome:
             required = {"recommendation_id", "outcome"}
-            if set(data) not in (required, required | {"outcome_at"}) or data["outcome"] is None:
+            if fields not in (required, required | {"outcome_at"}) or data["outcome"] is None:
                 raise ValueError("Expected new outcome stage")
         if conditional_date:
             required = {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}
-            if set(data) not in (required, required | {"expected_outcome_version"}):
+            if fields not in (required, required | {"expected_outcome_version"}):
                 raise ValueError("Expected explicit date and prior date")
             expected = data["expected_outcome_at"]
             if "expected_outcome_version" in data and (
@@ -641,6 +651,15 @@ class Store:
                     (user, rec_id, now - OUTCOME_ATTRIBUTION_SECONDS)).fetchone()
             if not rec:
                 raise LookupError("Recommendation not found")
+            if metadata_token is not None:
+                # Check under the write transaction; no read/write race and no
+                # substitution of a different recommendation or source job.
+                snapshot = rec["snapshot"] if "snapshot" in rec.keys() else None
+                source = db.execute("SELECT payload FROM jobs WHERE id=?", (rec["job"],)).fetchone()
+                metadata = self.history_metadata(rec_id, rec["job"], snapshot,
+                                                 source["payload"] if source else None)
+                if not hmac.compare_digest(metadata["history_metadata_token"], metadata_token):
+                    raise HistoryMetadataConflict()
             if current_rating:
                 # Use the same transaction and eligibility rules as the current shortlist.
                 current = db.execute(
@@ -1028,6 +1047,19 @@ class Store:
                             "match_explanation": explanation, "source_freshness": freshness})
         return results
 
+    @staticmethod
+    def history_metadata(rec_id, job_id, snapshot, payload):
+        """Bind the displayed identity, not current availability or outcome state."""
+        if snapshot is not None:
+            meta, basis = json.loads(snapshot)["job"], "recommendation_snapshot"
+        elif payload is not None:
+            meta, basis = json.loads(payload), "latest_source_record_not_historical"
+        else:
+            meta, basis = {}, "unavailable"
+        display = {"title": meta.get("title"), "company": meta.get("company"),
+                   "metadata_basis": basis}
+        return {**display, "history_metadata_token": digest([rec_id, job_id, display])}
+
     def recommendation_history(self, user, limit=50, after=None):
         """Bounded, candidate-scoped job history; not an active shortlist."""
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -1068,14 +1100,8 @@ class Store:
             """, (*args, user, after, after, limit + 1)).fetchall()
             items = []
             for row in rows[:limit]:
-                if row["snapshot"] is not None:
-                    meta = json.loads(row["snapshot"])["job"]
-                    metadata_basis = "recommendation_snapshot"
-                elif row["payload"] is not None:
-                    meta = json.loads(row["payload"])
-                    metadata_basis = "latest_source_record_not_historical"
-                else:
-                    meta, metadata_basis = {}, "unavailable"
+                metadata = self.history_metadata(row["id"], row["job"],
+                                                 row["snapshot"], row["payload"])
                 stage_rows = db.execute(
                     "SELECT o.stage,e.event_at,v.token FROM outcomes o "
                     "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "
@@ -1085,8 +1111,7 @@ class Store:
                 events = {r["stage"]: r["event_at"] for r in stage_rows}
                 versions = {r["stage"]: r["token"] for r in stage_rows}
                 items.append({"recommendation_id": row["id"], "source_job_id": row["job"],
-                              "title": meta.get("title"), "company": meta.get("company"),
-                              "metadata_basis": metadata_basis, "selected_at": row["selected"],
+                              **metadata, "selected_at": row["selected"],
                               "selection_time_basis": row["basis"],
                               "reported_outcomes": list(events),
                               "outcome_event_times": events, "outcome_date_versions": versions})
@@ -1742,6 +1767,8 @@ def handler(store, admin, users, interval):
                 self.reply(409, {"error": "Stage already reported; reopen history"})
             except OutcomeDateConflict:
                 self.reply(409, {"error": "Outcome date changed; reopen history"})
+            except HistoryMetadataConflict:
+                self.reply(412, {"error": "History metadata changed; reopen history"})
             except StaleInteraction:
                 self.reply(409, {"error": "Survey interaction no longer active"})
             except LookupError:

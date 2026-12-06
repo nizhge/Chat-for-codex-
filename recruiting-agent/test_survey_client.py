@@ -478,7 +478,9 @@ class SurveyClientTests(unittest.TestCase):
 
     def test_history_client_stale_new_stage_does_not_overwrite(self):
         self.seed_history()
-        rid = page(self.a.api)[0][0]["recommendation_id"]
+        item = page(self.a.api)[0][0]
+        rid = item["recommendation_id"]
+        metadata = item["history_metadata_token"]
         original = self.a.api.request
         writes, output = [], []
 
@@ -496,7 +498,7 @@ class SurveyClientTests(unittest.TestCase):
         run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
         self.assertEqual(writes, [("/feedback/new-outcome",
                          {"recommendation_id": rid, "outcome": "interview",
-                          "outcome_at": 1735722000})])
+                          "outcome_at": 1735722000, "expected_history_metadata": metadata})])
         self.assertIn("Stage already reported. Reopen history before editing.", output)
         self.assertNotIn("Stage saved (candidate-reported).", output)
         self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"],
@@ -556,7 +558,8 @@ class SurveyClientTests(unittest.TestCase):
         output = []
         run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
         self.assertEqual(writes, [{"recommendation_id": second[0]["recommendation_id"],
-                                  "outcome": "offer"}])
+                                  "outcome": "offer",
+                                  "expected_history_metadata": second[0]["history_metadata_token"]}])
         self.assertIn("Save unconfirmed. No write was retried. Reopen history to check.", output)
         self.assertNotIn("Stage saved (candidate-reported).", output)
         self.assertEqual(page(self.a.api, cursor)[0][0]["reported_outcomes"], ["offer"])
@@ -605,7 +608,9 @@ class SurveyClientTests(unittest.TestCase):
 
     def test_history_client_explicit_clear_preserves_stage_and_receipt(self):
         self.seed_history()
-        rid = page(self.a.api)[0][0]["recommendation_id"]
+        item = page(self.a.api)[0][0]
+        rid = item["recommendation_id"]
+        metadata = item["history_metadata_token"]
         original = self.a.api.request
         initial = 1700000000
         original("POST", "/feedback", {"recommendation_id": rid,
@@ -639,7 +644,7 @@ class SurveyClientTests(unittest.TestCase):
         self.assertIn("Подтвердить удаление только даты? [y/N] ", prompts)
         self.assertEqual(writes, [("/feedback/outcome-date", {
             "recommendation_id": rid, "outcome": "interview", "outcome_at": None,
-            "expected_outcome_at": initial, "expected_outcome_version": version})])
+            "expected_outcome_at": initial, "expected_outcome_version": version, "expected_history_metadata": metadata})])
         item = page(self.a.api)[0][0]
         self.assertEqual(item["reported_outcomes"], ["interview"])
         self.assertEqual(item["outcome_event_times"], {"interview": None})
@@ -656,7 +661,9 @@ class SurveyClientTests(unittest.TestCase):
 
     def test_history_client_clear_conflict_and_uncertain_response_do_not_replay(self):
         self.seed_history()
-        rid = page(self.a.api)[0][0]["recommendation_id"]
+        item = page(self.a.api)[0][0]
+        rid = item["recommendation_id"]
+        metadata = item["history_metadata_token"]
         original = self.a.api.request
         initial = 1700000000
         original("POST", "/feedback", {"recommendation_id": rid,
@@ -687,14 +694,14 @@ class SurveyClientTests(unittest.TestCase):
         self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"offer": initial})
         self.assertEqual(writes[0], ("/feedback/outcome-date", {
             "recommendation_id": rid, "outcome": "offer", "outcome_at": None,
-            "expected_outcome_at": initial, "expected_outcome_version": version}))
+            "expected_outcome_at": initial, "expected_outcome_version": version, "expected_history_metadata": metadata}))
         fresh_version = page(self.a.api)[0][0]["outcome_date_versions"]["offer"]
         self.assertNotEqual(fresh_version, version)
         run()
         self.assertEqual(len(writes), 2)
         self.assertEqual(writes[1], ("/feedback/outcome-date", {
             "recommendation_id": rid, "outcome": "offer", "outcome_at": None,
-            "expected_outcome_at": initial, "expected_outcome_version": fresh_version}))
+            "expected_outcome_at": initial, "expected_outcome_version": fresh_version, "expected_history_metadata": metadata}))
         self.assertIn("Save unconfirmed. No write was retried. Reopen history to check.", output)
         self.assertNotIn("Date cleared; stage retained.", output)
         self.assertEqual(page(self.a.api)[0][0]["reported_outcomes"], ["offer"])
@@ -703,7 +710,9 @@ class SurveyClientTests(unittest.TestCase):
 
     def test_history_client_stale_correction_does_not_overwrite(self):
         self.seed_history()
-        rid = page(self.a.api)[0][0]["recommendation_id"]
+        item = page(self.a.api)[0][0]
+        rid = item["recommendation_id"]
+        metadata = item["history_metadata_token"]
         original = self.a.api.request
         original("POST", "/feedback", {"recommendation_id": rid, "outcome": "interview"})
         version = page(self.a.api)[0][0]["outcome_date_versions"]["interview"]
@@ -722,7 +731,7 @@ class SurveyClientTests(unittest.TestCase):
         run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
         self.assertEqual(writes, [("/feedback/outcome-date", {"recommendation_id": rid,
                          "outcome": "interview", "outcome_at": 1735722000,
-                         "expected_outcome_at": None, "expected_outcome_version": version})])
+                         "expected_outcome_at": None, "expected_outcome_version": version, "expected_history_metadata": metadata})])
         self.assertIn("Date changed. Reopen history before editing.", output)
         self.assertNotIn("Date saved (candidate-reported).", output)
         self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"],
@@ -731,7 +740,9 @@ class SurveyClientTests(unittest.TestCase):
 
     def test_history_client_rejects_aba_correction_with_original_version(self):
         self.seed_history()
-        rid = page(self.a.api)[0][0]["recommendation_id"]
+        item = page(self.a.api)[0][0]
+        rid = item["recommendation_id"]
+        metadata = item["history_metadata_token"]
         original = self.a.api.request
         initial = 1700000000
         original("POST", "/feedback", {"recommendation_id": rid,
@@ -753,7 +764,7 @@ class SurveyClientTests(unittest.TestCase):
         run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
         self.assertEqual(writes, [("/feedback/outcome-date", {"recommendation_id": rid,
                          "outcome": "interview", "outcome_at": 1735722000,
-                         "expected_outcome_at": initial, "expected_outcome_version": version})])
+                         "expected_outcome_at": initial, "expected_outcome_version": version, "expected_history_metadata": metadata})])
         self.assertIn("Date changed. Reopen history before editing.", output)
         self.assertNotIn("Date saved (candidate-reported).", output)
         item = page(self.a.api)[0][0]

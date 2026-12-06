@@ -62,6 +62,41 @@ class HistoryValidationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             telegram_history_page(telegram, cursor, include_items=True)
 
+    def test_malformed_metadata_token_prevents_selection(self):
+        for token in (None, True, "invalid", "x"*64):
+            with self.subTest(token=token), self.assertRaises(ValueError):
+                page(FakeAPI(response([dict(item("a"), history_metadata_token=token)])))
+
+    def test_metadata_token_sent_by_both_clients_and_conflict_requires_reopen(self):
+        from urllib.error import HTTPError
+        payload = response([dict(item("a"), history_metadata_token="b"*64)])
+
+        class ConflictAPI(FakeAPI):
+            def request(self, method, path, data=None):
+                if method == "POST":
+                    self.calls.append((method, path, data))
+                    raise HTTPError(path, 412, "Metadata changed", {}, None)
+                return super().request(method, path, data)
+
+        cli = ConflictAPI(payload)
+        output = []
+        answers = iter(["1", "3", "", "y"])
+        run_history(cli, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertIn("History metadata changed. Reopen history.", output)
+        api = ConflictAPI(payload)
+        session = ShortlistFeedbackSession(api)
+        view = session.load_history()
+        choices = session.history_action(view["actions"][0]["data"])
+        confirm = session.history_action(choices["actions"][2]["data"])
+        action = confirm["actions"][0]["data"]
+        self.assertEqual(session.history_action(action), {"status": "reopen_history"})
+        self.assertEqual(session.history_action(action), {"status": "reopen_history"})
+        expected = ("POST", "/feedback/new-outcome", {"recommendation_id": "a"*64,
+                    "outcome": "interview", "expected_history_metadata": "b"*64})
+        self.assertEqual(cli.calls[-1], expected)
+        self.assertEqual(api.calls[-1], expected)
+        self.assertEqual(len(api.calls), 2)
+
     def test_valid_distinct_items_remain_selectable(self):
         payload = response([item("a", ["interview"]), item("b")])
         items, cursor = page(FakeAPI(payload))

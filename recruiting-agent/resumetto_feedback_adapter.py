@@ -317,6 +317,8 @@ class ShortlistFeedbackSession:
                 return {"status": "history_invalid_date"}
             try:
                 data = {"recommendation_id": item["recommendation_id"], "outcome": stage}
+                if "history_metadata_token" in item:
+                    data["expected_history_metadata"] = item["history_metadata_token"]
                 if stamp is not None:
                     data["outcome_at"] = target
                 route = "/feedback/new-outcome"
@@ -334,7 +336,7 @@ class ShortlistFeedbackSession:
             except HTTPError as exc:
                 status = exc.code
                 exc.close()
-                return {"status": "reopen_history" if status in (404, 409)
+                return {"status": "reopen_history" if status in (404, 409, 412)
                         else "history_unconfirmed"}
             except (Exception, KeyboardInterrupt):
                 return {"status": "history_unconfirmed"}

@@ -1121,6 +1121,43 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual(self.request("DELETE", "/profile")[0], 200)
             self.assertEqual(self.request("GET", path)[1]["history"], [])
 
+    def test_history_metadata_guard_preserves_attribution_and_rejects_stale_display(self):
+        path = "/recommendations/history"
+        start, day = 1700000000, 86400
+        vacancy = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+                   "url": "https://example.org/one"}
+        with patch("agent.time.time", return_value=start):
+            self.store.ingest("demo", [vacancy])
+            self.store.refresh()
+            item = self.request("GET", path)[1]["history"][0]
+            rid = item["recommendation_id"]
+            old = item["history_metadata_token"]
+            create = {"recommendation_id": rid, "outcome": "interview",
+                      "expected_history_metadata": old}
+            self.assertEqual(self.request("POST", "/feedback/new-outcome",
+                                         dict(create, expected_history_metadata=None))[0], 400)
+            self.assertEqual(self.request("POST", "/feedback/new-outcome", create, user="b")[0], 404)
+        with patch("agent.time.time", return_value=start + 100 * day):
+            self.store.refresh()
+            self.store.ingest("demo", [dict(vacancy, company="Renamed", active=False)])
+            current = self.request("GET", path)[1]["history"][0]
+            self.assertEqual(current["recommendation_id"], rid)
+            self.assertNotEqual(current["history_metadata_token"], old)
+            self.assertEqual(self.request("POST", "/feedback/new-outcome", create)[0], 412)
+            self.assertEqual(self.store.status("a")["outcomes"], {})
+            create["expected_history_metadata"] = current["history_metadata_token"]
+            self.assertEqual(self.request("POST", "/feedback/new-outcome", create)[0], 200)
+            correction = dict(create, outcome_at=start, expected_outcome_at=None)
+            self.store.ingest("demo", [dict(vacancy, company="Renamed again", active=False)])
+            self.assertEqual(self.request("POST", "/feedback/outcome-date", correction)[0], 412)
+            latest = self.request("GET", path)[1]["history"][0]
+            self.assertEqual(latest["outcome_event_times"], {"interview": None})
+            correction["expected_history_metadata"] = latest["history_metadata_token"]
+            self.assertEqual(self.request("POST", "/feedback/outcome-date", correction)[0], 200)
+            self.assertEqual(self.request("GET", path)[1]["history"][0]["outcome_event_times"],
+                             {"interview": start})
+            self.assertEqual(self.store.status("b")["outcomes"], {})
+
     def test_consent_concurrency_retry_and_no_repeat(self):
         self.assertEqual(self.request("GET", "/satisfaction/preferences"),
                          (200, {"enabled": False}))
