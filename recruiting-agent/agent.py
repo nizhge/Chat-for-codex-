@@ -381,6 +381,32 @@ CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS outcome_event_times(
   user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, event_at INTEGER NOT NULL,
   PRIMARY KEY(user,job,stage));
+-- Tokens survive clearing a date and rotate on legacy writes too.
+CREATE TABLE IF NOT EXISTS outcome_date_versions(
+  user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, token TEXT NOT NULL,
+  PRIMARY KEY(user,job,stage));
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_stage_insert AFTER INSERT ON outcomes BEGIN
+  INSERT INTO outcome_date_versions VALUES(NEW.user,NEW.job,NEW.stage,lower(hex(randomblob(32))))
+  ON CONFLICT(user,job,stage) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_stage_delete AFTER DELETE ON outcomes BEGIN
+  DELETE FROM outcome_date_versions WHERE user=OLD.user AND job=OLD.job AND stage=OLD.stage;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_insert AFTER INSERT ON outcome_event_times BEGIN
+  UPDATE outcome_date_versions SET token=lower(hex(randomblob(32)))
+  WHERE user=NEW.user AND job=NEW.job AND stage=NEW.stage;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_update AFTER UPDATE ON outcome_event_times
+  WHEN OLD.event_at<>NEW.event_at BEGIN
+  UPDATE outcome_date_versions SET token=lower(hex(randomblob(32)))
+  WHERE user=NEW.user AND job=NEW.job AND stage=NEW.stage;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_delete AFTER DELETE ON outcome_event_times BEGIN
+  UPDATE outcome_date_versions SET token=lower(hex(randomblob(32)))
+  WHERE user=OLD.user AND job=OLD.job AND stage=OLD.stage;
+END;
+INSERT OR IGNORE INTO outcome_date_versions
+  SELECT user,job,stage,lower(hex(randomblob(32))) FROM outcomes;
 """
 
 
@@ -572,9 +598,14 @@ class Store:
             if set(data) not in (required, required | {"outcome_at"}) or data["outcome"] is None:
                 raise ValueError("Expected new outcome stage")
         if conditional_date:
-            if set(data) != {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}:
+            required = {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}
+            if set(data) not in (required, required | {"expected_outcome_version"}):
                 raise ValueError("Expected explicit date and prior date")
             expected = data["expected_outcome_at"]
+            if "expected_outcome_version" in data and (
+                    not isinstance(data["expected_outcome_version"], str) or
+                    not re.fullmatch(r"[0-9a-f]{64}", data["expected_outcome_version"])):
+                raise ValueError("Invalid outcome date version")
             if expected is not None and (type(expected) is not int
                                          or not 0 < expected <= int(time.time())):
                 raise ValueError("Invalid prior date")
@@ -636,13 +667,16 @@ class Store:
                 raise OutcomeStageConflict()
             if conditional_date:
                 current = db.execute(
-                    "SELECT e.event_at FROM outcomes o LEFT JOIN outcome_event_times e "
+                    "SELECT e.event_at,v.token FROM outcomes o LEFT JOIN outcome_event_times e "
                     "ON e.user=o.user AND e.job=o.job AND e.stage=o.stage "
+                    "JOIN outcome_date_versions v ON v.user=o.user AND v.job=o.job AND v.stage=o.stage "
                     "WHERE o.user=? AND o.job=? AND o.stage=?",
                     (user, rec["job"], outcome)).fetchone()
                 # The comparison and write share the BEGIN IMMEDIATE transaction.
                 # A missing stage is not equivalent to an existing undated stage.
-                if current is None or current["event_at"] != expected:
+                if (current is None or current["event_at"] != expected or
+                        ("expected_outcome_version" in data and
+                         current["token"] != data["expected_outcome_version"])):
                     raise OutcomeDateConflict()
             if rating is not None:
                 prior = db.execute(
@@ -1042,17 +1076,20 @@ class Store:
                     metadata_basis = "latest_source_record_not_historical"
                 else:
                     meta, metadata_basis = {}, "unavailable"
-                events = {r["stage"]: r["event_at"] for r in db.execute(
-                    "SELECT o.stage,e.event_at FROM outcomes o "
+                stage_rows = db.execute(
+                    "SELECT o.stage,e.event_at,v.token FROM outcomes o "
                     "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "
-                    "AND e.stage=o.stage WHERE o.user=? AND o.job=? ORDER BY o.stage",
-                    (user, row["job"]))}
+                    "AND e.stage=o.stage JOIN outcome_date_versions v "
+                    "ON v.user=o.user AND v.job=o.job AND v.stage=o.stage "
+                    "WHERE o.user=? AND o.job=? ORDER BY o.stage", (user, row["job"])).fetchall()
+                events = {r["stage"]: r["event_at"] for r in stage_rows}
+                versions = {r["stage"]: r["token"] for r in stage_rows}
                 items.append({"recommendation_id": row["id"], "source_job_id": row["job"],
                               "title": meta.get("title"), "company": meta.get("company"),
                               "metadata_basis": metadata_basis, "selected_at": row["selected"],
                               "selection_time_basis": row["basis"],
                               "reported_outcomes": list(events),
-                              "outcome_event_times": events})
+                              "outcome_event_times": events, "outcome_date_versions": versions})
             return {"history": items, "kind": "historical_selections_not_current_vacancies",
                     "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None}
 

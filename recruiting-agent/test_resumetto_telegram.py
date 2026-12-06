@@ -1157,6 +1157,19 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(dates()["interview"], concurrent)
         self.assertIsNone(dates()["offer"])
 
+        # ABA: a second device changes the date and restores it before the old
+        # Telegram confirmation. Value-only CAS would accept that stale write.
+        token = await preview("interview")
+        m = await date(token, "2024-01-02T12:00+03:00")
+        confirm = action(m, "Confirm")
+        for before, after in ((concurrent, original), (original, concurrent)):
+            device.request("POST", "/feedback/outcome-date",
+                           {"recommendation_id": rid, "outcome": "interview",
+                            "expected_outcome_at": before, "outcome_at": after})
+        conflict = await click(confirm)
+        self.assertIn("Reopen /agent_matches history", conflict.reply_text.call_args.args[0])
+        self.assertEqual(dates()["interview"], concurrent)
+
         token = await preview("offer")
         m = await date(token, "2024-01-02T12:00+03:00")
         self.assertIsNone(dates()["offer"])

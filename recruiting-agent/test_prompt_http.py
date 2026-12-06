@@ -891,6 +891,53 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(self.store.recommendation_history("a")["history"][0]["outcome_event_times"],
                          {"interview": 1700000002})
 
+    def test_versioned_outcome_date_rejects_aba_and_preserves_idempotence(self):
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                    "company": "Synthetic", "url": "https://example.org/one"}])
+        self.store.refresh()
+        rid = self.store.recommendations("a")[0]["recommendation_id"]
+        legacy = {"recommendation_id": rid, "outcome": "interview"}
+        route = "/feedback/outcome-date"
+        self.store.feedback("a", legacy)
+
+        def token():
+            item = self.request("GET", "/recommendations/history")[1]["history"][0]
+            return item["outcome_date_versions"]["interview"]
+
+        initial = token()
+        self.assertRegex(initial, r"^[0-9a-f]{64}$")
+        self.store.feedback("a", legacy)
+        self.assertEqual(token(), initial)
+        self.store.feedback("a", dict(legacy, outcome_at=1700000000))
+        known = token()
+        self.assertNotEqual(known, initial)
+        self.store.feedback("a", dict(legacy, outcome_at=1700000000))
+        self.assertEqual(token(), known)
+        clear = dict(legacy, expected_outcome_at=1700000000, outcome_at=None,
+                     expected_outcome_version=known)
+        self.assertEqual(self.request("POST", route, clear, user="b")[0], 404)
+        self.assertEqual(self.request("POST", route,
+                                      dict(clear, expected_outcome_version=None))[0], 400)
+        self.assertEqual(self.request("POST", route, clear)[0], 200)
+        unknown = token()
+        self.assertNotIn(unknown, (initial, known))
+        stale = dict(legacy, expected_outcome_at=None, outcome_at=1700000001,
+                     expected_outcome_version=initial)
+        self.assertEqual(self.request("POST", route, stale)[0], 409)
+        self.assertEqual(token(), unknown)
+        self.assertEqual(self.request("POST", route,
+                                      dict(stale, expected_outcome_version=unknown))[0], 200)
+        self.store.feedback("a", dict(legacy, outcome_at=1700000000))
+        self.assertEqual(self.request("POST", route, clear)[0], 409)
+        self.assertEqual(self.store.status("a")["outcomes"], {"interview": 1})
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_history("a")["history"][0]
+                         ["outcome_date_versions"]["interview"], token())
+        self.store.delete_profile("a")
+        with self.store.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_date_versions WHERE user='a'")
+                             .fetchone()[0], 0)
+
     def test_offer_timing_status_is_candidate_scoped(self):
         self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
                                     "company": "Synthetic", "url": "https://example.org/one"}])

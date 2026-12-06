@@ -49,6 +49,13 @@ def page(api, cursor=None):
                     or any(v is not None and (type(v) is not int or not 0 < v <= 253402300799)
                            for v in dates.values())):
                 raise ValueError("Invalid outcome event times")
+        if "outcome_date_versions" in item:
+            versions = item["outcome_date_versions"]
+            if ("outcome_event_times" not in item or not isinstance(versions, dict)
+                    or set(versions) != set(item["reported_outcomes"])
+                    or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
+                           for v in versions.values())):
+                raise ValueError("Invalid outcome date versions")
     if next_cursor is not None and (not items or next_cursor != items[-1]["recommendation_id"]
                                     or next_cursor == cursor):
         raise ValueError("Invalid history continuation")
@@ -220,6 +227,8 @@ def run_history(api, lang="ru", ask=input, show=print):
     route = "/feedback/new-outcome"
     if correcting:
         data["expected_outcome_at"] = dates[stage]
+        if "outcome_date_versions" in item:
+            data["expected_outcome_version"] = item["outcome_date_versions"][stage]
         route = "/feedback/outcome-date"
     try:
         result = api.request("POST", route, data)

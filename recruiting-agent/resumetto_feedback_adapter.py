@@ -312,6 +312,8 @@ class ShortlistFeedbackSession:
                 route = "/feedback/new-outcome"
                 if correcting:
                     data["expected_outcome_at"] = item["outcome_event_times"][stage]
+                    if "outcome_date_versions" in item:
+                        data["expected_outcome_version"] = item["outcome_date_versions"][stage]
                     route = "/feedback/outcome-date"
                 result = self._api.request("POST", route, data)
                 if result.get("accepted") is not True:
