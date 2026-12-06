@@ -198,14 +198,20 @@ class ShortlistFeedbackSession:
                 return {"status": "reopen_history"}
             if not isinstance(raw, str) or not 1 <= len(raw) <= 32:
                 return {"status": "history_invalid_date"}
-            try:
-                stamp = event_timestamp(raw)
-            except (ValueError, OverflowError, OSError):
-                return {"status": "history_invalid_date"}
-            if stamp is None:
-                return {"status": "history_invalid_date"}
             _, item, stage, proposed, correcting = pending
-            if correcting and stamp == item["outcome_event_times"][stage]:
+            # A literal unknown is an explicit correction proposal, not a blank
+            # preview. Keep it distinct from None (no correction proposed).
+            if correcting and raw == "unknown":
+                stamp = "unknown"
+            else:
+                try:
+                    stamp = event_timestamp(raw)
+                except (ValueError, OverflowError, OSError):
+                    return {"status": "history_invalid_date"}
+                if stamp is None:
+                    return {"status": "history_invalid_date"}
+            target = None if stamp == "unknown" else stamp
+            if correcting and target == item["outcome_event_times"][stage]:
                 if proposed is not None:
                     # Returning to the stored date cancels the previously proposed
                     # correction. Its confirmation must not remain able to write.
@@ -228,7 +234,7 @@ class ShortlistFeedbackSession:
         buttons = [self._history_button("confirm", item, stage, "Подтвердить", "Confirm", stamp=stamp,
                                          correcting=correcting),
                    self._history_button("cancel", item, stage, "Отмена", "Cancel")]
-        if stamp is None:
+        if stamp is None or stamp == "unknown":
             ru_date, en_date = "Дата события неизвестна.", "Event date unknown."
         else:
             date = datetime.fromtimestamp(stamp, timezone.utc).isoformat()
@@ -241,8 +247,11 @@ class ShortlistFeedbackSession:
                 "Введите новую дату." if stamp is None else ru_date)
             en_date = "Previous time (UTC): " + (prior or "unknown") + "\n" + (
                 "Enter the corrected time." if stamp is None else en_date)
+            # The explicit unknown proposal can be confirmed; an initial
+            # correction preview cannot. The command is still bound to the token.
+            ru_date += "\nЧтобы убрать ошибочную дату, укажите unknown вместо времени."
+            en_date += "\nTo clear an incorrect date, use unknown instead of the timestamp."
             if stamp is None:
-                # Keep the command token, but no visible save button until a valid new date.
                 buttons = buttons[1:]
         return {"status": "history_confirm", "next": None, "actions": buttons,
                 "reports": {"ru": subject + ("" if historical else "\n* Метаданные не исторические.") +
@@ -293,12 +302,13 @@ class ShortlistFeedbackSession:
                 return self._history_confirmation(item, stage)
             if kind != "confirm":
                 return {"status": "invalid"}
-            if correcting and (stamp is None or stamp == item["outcome_event_times"][stage]):
+            target = None if stamp == "unknown" else stamp
+            if correcting and (stamp is None or target == item["outcome_event_times"][stage]):
                 return {"status": "history_invalid_date"}
             try:
                 data = {"recommendation_id": item["recommendation_id"], "outcome": stage}
                 if stamp is not None:
-                    data["outcome_at"] = stamp
+                    data["outcome_at"] = target
                 route = "/feedback/new-outcome"
                 if correcting:
                     data["expected_outcome_at"] = item["outcome_event_times"][stage]

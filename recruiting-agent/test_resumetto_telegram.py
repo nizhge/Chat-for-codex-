@@ -1175,6 +1175,24 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         error.exception.close()
         self.assertEqual(dates()["offer"], proposed)
 
+        token = await preview("offer")
+        m = await date(token, "unknown")
+        clear = action(m, "Confirm")
+        self.assertIn("Event date unknown", m.reply_text.call_args.args[0])
+        self.assertEqual(dates()["offer"], proposed)
+        # Reverting the proposal cancels the old clear confirmation.
+        m = await date(clear, "2024-01-02T12:00+03:00")
+        await click(clear)
+        self.assertEqual(dates()["offer"], proposed)
+        m = await date(command_token(m), "unknown")
+        clear = action(m, "Confirm")
+        saved = await click(clear)
+        self.assertIn("date corrected", saved.reply_text.call_args.args[0])
+        await click(clear)
+        self.assertEqual(dates(), {"interview": concurrent, "offer": None})
+        self.assertEqual(store.status("a")["outcomes"]["offer"], 1)
+        self.assertFalse(store.status("b")["outcomes"].get("offer"))
+
     async def test_progress_invalid_payload_never_renders_partial_report(self):
         api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
         resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "b"*64, api))

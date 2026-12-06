@@ -915,6 +915,25 @@ class PromptHTTPTests(unittest.TestCase):
                                       "expected_outcome_at": 1700007200})[0], 200)
         self.assertEqual(self.request("GET", "/status")[1]["offer_timing"]
                          ["median_applied_to_offer_seconds"], 3600)
+        clear = {"recommendation_id": rid, "outcome": "offer",
+                 "outcome_at": None, "expected_outcome_at": 1700003600}
+        # Explicit null is guarded; legacy and create-only endpoints still reject it.
+        self.assertEqual(self.request("POST", "/feedback",
+                                      {k: v for k, v in clear.items() if k != "expected_outcome_at"})[0], 400)
+        self.assertEqual(self.request("POST", "/feedback/new-outcome",
+                                      {k: v for k, v in clear.items() if k != "expected_outcome_at"})[0], 400)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date", clear, user="b")[0], 404)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date",
+                                      dict(clear, expected_outcome_at=1700007200))[0], 409)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date", clear)[0], 200)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date", clear)[0], 409)
+        timing = self.request("GET", "/status")[1]["offer_timing"]
+        self.assertEqual(timing["offers_reported"], 1)
+        self.assertEqual(timing["paired_offers"], 0)
+        self.assertIsNone(timing["median_applied_to_offer_seconds"])
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_history("a")["history"][0]["outcome_event_times"],
+                         {"applied": 1700000000, "offer": None})
 
     def test_reported_application_funnel_status_is_candidate_scoped(self):
         self.store.ingest("demo", [{"id": str(i), "title": "Product Manager",

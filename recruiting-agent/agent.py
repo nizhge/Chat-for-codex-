@@ -588,8 +588,12 @@ class Store:
         if rating is None and outcome is None:
             raise ValueError("Specify rating or outcome")
         event_at = data.get("outcome_at")
-        if "outcome_at" in data and (outcome is None or type(event_at) is not int
-                                    or not 0 < event_at <= int(time.time())):
+        # Only the guarded correction route may explicitly clear a known date.
+        # Omission on legacy/new-stage routes still preserves unknown/known times.
+        clear_date = (conditional_date and outcome is not None and
+                      event_at is None and expected is not None)
+        if "outcome_at" in data and not clear_date and (
+                outcome is None or type(event_at) is not int or not 0 < event_at <= int(time.time())):
             raise ValueError("outcome_at must be past or present Unix seconds with an outcome")
         rec_id = data.get("recommendation_id")
         if not isinstance(rec_id, str):
@@ -662,7 +666,10 @@ class Store:
                            (user, rec["job"], outcome, now))
                 # Legacy receipt times cannot establish when an event happened.
                 # An explicit candidate correction may backfill/replace the reported date.
-                if event_at is not None:
+                if clear_date:
+                    db.execute("DELETE FROM outcome_event_times WHERE user=? AND job=? AND stage=?",
+                               (user, rec["job"], outcome))
+                elif event_at is not None:
                     db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?) "
                                "ON CONFLICT(user,job,stage) DO UPDATE SET event_at=excluded.event_at "
                                "WHERE outcome_event_times.event_at<>excluded.event_at",
