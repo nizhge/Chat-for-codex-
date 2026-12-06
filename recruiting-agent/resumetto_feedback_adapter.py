@@ -204,8 +204,14 @@ class ShortlistFeedbackSession:
                 return {"status": "history_invalid_date"}
             if stamp is None:
                 return {"status": "history_invalid_date"}
-            _, item, stage, _, correcting = pending
+            _, item, stage, proposed, correcting = pending
             if correcting and stamp == item["outcome_event_times"][stage]:
+                if proposed is not None:
+                    # Returning to the stored date cancels the previously proposed
+                    # correction. Its confirmation must not remain able to write.
+                    self._history_actions.clear()
+                    self._history_next = None
+                    return self._history_confirmation(item, stage, correcting=True)
                 return {"status": "history_date_unchanged"}
             # A valid preview supersedes the previous unknown/dated confirmation.
             # Keep the original page expiry; this is not a write.

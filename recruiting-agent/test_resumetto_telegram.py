@@ -1073,6 +1073,108 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             await click(token)  # No date entered; command token alone cannot save.
             self.assertEqual(request.call_count, 5)
 
+    async def test_http_history_date_correction_conflict_revert_and_unknown(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["product manager"]})
+        store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                              "company": "Synthetic", "url": "https://example.org/job"}])
+        store.refresh()
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+        self.addCleanup(stop)
+        base = f"http://127.0.0.1:{server.server_port}"
+        api = CandidateAPI(base, "a"*32)
+        device = CandidateAPI(base, "a"*32)
+        foreign = CandidateAPI(base, "b"*32)
+        resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "a"*64, api)
+                                           if actor == 1 else None)
+        h = self.handlers(AsyncFeedbackBridge(resolver, enabled=True))
+        rid = store.recommendation_history("a")["history"][0]["recommendation_id"]
+        original = 1704099600
+        proposed = 1704186000
+        concurrent = 1704272400
+        device.request("POST", "/feedback/new-outcome",
+                       {"recommendation_id": rid, "outcome": "interview", "outcome_at": original})
+        device.request("POST", "/feedback/new-outcome",
+                       {"recommendation_id": rid, "outcome": "offer"})
+
+        def dates():
+            return store.recommendation_history("a")["history"][0]["outcome_event_times"]
+
+        def action(m, label):
+            return next(b["callback_data"] for row in m.reply_text.call_args.kwargs["reply_markup"]
+                        for b in row if b["text"] == label)
+
+        async def click(token):
+            u, m = update(callback=token)
+            await h.callback(u, None)
+            return m
+
+        async def date(token, raw):
+            u, m = update()
+            await h.open(u, Obj(args=["date", token, raw]))
+            return m
+
+        def command_token(m):
+            return m.reply_text.call_args.args[0].split("/agent_matches date ")[1].split()[0]
+
+        async def preview(stage):
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            m = await click(action(m, "1. Correct date"))
+            return command_token(await click(action(m, stage)))
+
+        token = await preview("interview")
+        m = await date(token, "2024-01-02T12:00+03:00")
+        obsolete = action(m, "Confirm")
+        reverted = await date(obsolete, "2024-01-01T12:00+03:00")
+        # Returning to the original date invalidates the previously visible save button.
+        await click(obsolete)
+        self.assertEqual(dates()["interview"], original)
+        self.assertIn("Enter the corrected time", reverted.reply_text.call_args.args[0])
+        self.assertEqual(len(reverted.reply_text.call_args.kwargs["reply_markup"]), 1)
+        m = await date(command_token(reverted), "2024-01-02T12:00+03:00")
+        confirm = action(m, "Confirm")
+        self.assertEqual(dates()["interview"], original)
+        # A different client changes the same candidate's date after preview.
+        device.request("POST", "/feedback/outcome-date",
+                       {"recommendation_id": rid, "outcome": "interview",
+                        "expected_outcome_at": original, "outcome_at": concurrent})
+        conflict = await click(confirm)
+        self.assertIn("Reopen /agent_matches history", conflict.reply_text.call_args.args[0])
+        await click(confirm)
+        self.assertEqual(dates()["interview"], concurrent)
+        self.assertIsNone(dates()["offer"])
+
+        token = await preview("offer")
+        m = await date(token, "2024-01-02T12:00+03:00")
+        self.assertIsNone(dates()["offer"])
+        confirm = action(m, "Confirm")
+        saved = await click(confirm)
+        self.assertIn("date corrected", saved.reply_text.call_args.args[0])
+        await click(confirm)
+        self.assertEqual(dates(), {"interview": concurrent, "offer": proposed})
+        self.assertEqual(store.status("a")["outcomes"].get("offer"), 1)
+        self.assertFalse(store.status("b")["outcomes"].get("offer"))
+        with self.assertRaises(HTTPError) as error:
+            foreign.request("POST", "/feedback/outcome-date",
+                            {"recommendation_id": rid, "outcome": "offer",
+                             "expected_outcome_at": proposed, "outcome_at": concurrent})
+        self.assertEqual(error.exception.code, 404)
+        error.exception.close()
+        self.assertEqual(dates()["offer"], proposed)
+
     async def test_progress_invalid_payload_never_renders_partial_report(self):
         api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
         resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "b"*64, api))
