@@ -30,6 +30,8 @@ def page(api, cursor=None):
     if cursor is not None:
         path += "&after=" + cursor
     result = api.request("GET", path)
+    if not isinstance(result, dict) or "history" not in result or "next_cursor" not in result:
+        raise ValueError("Invalid history page")
     items, next_cursor = result["history"], result["next_cursor"]
     if (result.get("kind") != KIND or not isinstance(items, list) or len(items) > 10
             or (next_cursor is not None and (not isinstance(next_cursor, str)
@@ -56,6 +58,14 @@ def page(api, cursor=None):
                     or any(not isinstance(v, str) or not re.fullmatch(r"[0-9a-f]{64}", v)
                            for v in versions.values())):
                 raise ValueError("Invalid outcome date versions")
+    ids = {item["recommendation_id"] for item in items}
+    if len(ids) != len(items):
+        raise ValueError("Duplicate history item")
+    if cursor is not None and cursor in ids:
+        raise ValueError("History page repeats its cursor")
+    if any(len(set(item["reported_outcomes"])) != len(item["reported_outcomes"])
+           for item in items):
+        raise ValueError("Duplicate history stage")
     if next_cursor is not None and (not items or next_cursor != items[-1]["recommendation_id"]
                                     or next_cursor == cursor):
         raise ValueError("Invalid history continuation")
@@ -65,11 +75,6 @@ def page(api, cursor=None):
 def telegram_history_page(api, cursor=None, *, include_items=False):
     """One validated page; the continuation stays in the authorized session."""
     items, next_cursor = page(api, cursor)
-    if len({item["recommendation_id"] for item in items}) != len(items):
-        raise ValueError("Duplicate history item")
-    if any(len(set(item["reported_outcomes"])) != len(item["reported_outcomes"])
-           for item in items):
-        raise ValueError("Duplicate history stage")
 
     def short(value):
         text = safe_text(value)
