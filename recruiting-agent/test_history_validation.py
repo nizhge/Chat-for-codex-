@@ -2,7 +2,7 @@
 import unittest
 
 from history_client import (KIND, HistoryTraversal, HistoryTraversalError, page,
-                            run_history, telegram_history_page)
+                            history_reference, run_history, telegram_history_page)
 from resumetto_feedback_adapter import ShortlistFeedbackSession
 
 
@@ -150,6 +150,55 @@ class HistoryValidationTests(unittest.TestCase):
         with self.assertRaises(HistoryTraversalError):
             traversal.accept([item("b")])
         self.assertEqual(traversal._ids, {"a"*64})
+
+
+    def test_same_title_and_company_show_distinct_source_identity_before_write(self):
+        first = dict(item("a"), source_job_id="demo:123")
+        second = dict(item("b"), source_job_id="demo:456")
+        payload = response([first, second])
+        reports, _, _ = telegram_history_page(FakeAPI(payload), include_items=True)
+        for lang in ("ru", "en"):
+            self.assertIn("Ref: demo:123", reports[lang])
+            self.assertIn("Ref: demo:456", reports[lang])
+        api = FakeAPI(payload)
+        session = ShortlistFeedbackSession(api)
+        view = session.load_history()
+        choice = session.history_action(view["actions"][1]["data"])
+        self.assertIn("Source job ID: demo:456", choice["reports"]["en"])
+        self.assertNotIn("demo:123", choice["reports"]["en"])
+        confirm = session.history_action(choice["actions"][2]["data"])
+        self.assertIn("Source job ID: demo:456", confirm["reports"]["en"])
+        self.assertIn("ID вакансии в источнике: demo:456", confirm["reports"]["ru"])
+        self.assertEqual([call[0] for call in api.calls], ["GET"])
+        self.assertTrue(all("demo:" not in button["data"] for button in confirm["actions"]))
+
+        cli, output = FakeAPI(payload), []
+        answers = iter(["2", "q"])
+        run_history(cli, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertIn("Source job ID: demo:456", output)
+        self.assertEqual([call[0] for call in cli.calls], ["GET"])
+
+    def test_long_source_references_and_legacy_ids_stay_bounded(self):
+        from history_client import STAGES
+        rows = []
+        for i, key in enumerate("abcdef0123"):
+            row = dict(item(key, STAGES), title="😀"*200, company="😀"*200,
+                       source_job_id="s"*100 + ":" + "x"*99 + str(i),
+                       outcome_event_times={stage: 1700000000 for stage in STAGES})
+            rows.append(row)
+        refs = [history_reference(row, compact=True) for row in rows]
+        self.assertEqual(len(set(refs)), len(rows))
+        self.assertTrue(all(len(ref) <= 24 for ref in refs))
+        reports, _, _ = telegram_history_page(FakeAPI(response(rows)), include_items=True)
+        for report in reports.values():
+            self.assertLessEqual(len(report.encode("utf-16-le")) // 2, 4096)
+            self.assertTrue(all(ref in report for ref in refs))
+        legacy = item("a")
+        self.assertEqual(history_reference(legacy), "a"*64)
+        session = ShortlistFeedbackSession(FakeAPI(response([legacy])))
+        view = session.load_history()
+        choice = session.history_action(view["actions"][0]["data"])
+        self.assertIn("Recommendation ID: " + "a"*64, choice["reports"]["en"])
 
     def test_distinct_continuations_remain_available(self):
         first = response([item("a")], "a"*64)

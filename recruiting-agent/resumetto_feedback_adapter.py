@@ -12,7 +12,8 @@ from datetime import datetime, timezone
 from urllib.error import HTTPError
 
 from history_client import (STAGES, STAGES_RU, HistoryTraversal, HistoryTraversalError,
-                            event_timestamp, safe_text, telegram_history_page)
+                            event_timestamp, history_identity_line, safe_text,
+                            telegram_history_page)
 from profile_client import snapshot
 from profile_actions import ProfileActions
 from progress_client import progress_lines
@@ -264,9 +265,11 @@ class ShortlistFeedbackSession:
                 buttons = buttons[1:]
         return {"status": "history_confirm", "next": None, "actions": buttons,
                 "reports": {"ru": subject + ("" if historical else "\n* Метаданные не исторические.") +
+                            "\n" + history_identity_line(item, "ru") +
                             "\nЭтап: " + STAGES_RU[STAGES.index(stage)] + "\n" + ru_date +
                             "\nПодтвердите запись со своих слов. Чтобы указать время, замените шаблон фактической датой, временем и UTC-смещением:\n" + command,
                             "en": subject + ("" if historical else "\n* Not historical metadata.") +
+                            "\n" + history_identity_line(item, "en") +
                             "\nStage: " + stage + "\n" + en_date +
                             "\nConfirm your self-reported event. To specify a time, replace the placeholder with the actual date, time and UTC offset:\n" + command}}
 
@@ -295,8 +298,10 @@ class ShortlistFeedbackSession:
                 buttons.append(self._history_button("cancel", item, None, "Отмена", "Cancel"))
                 return {"status": "history_choice", "next": None, "actions": buttons,
                         "reports": {"ru": subject + ("\n* Метаданные не исторические." if subject.endswith(" *") else "") +
+                                    "\n" + history_identity_line(item, "ru") +
                                     "\nВыберите новый этап.",
                                     "en": subject + ("\n* Not historical metadata." if subject.endswith(" *") else "") +
+                                    "\n" + history_identity_line(item, "en") +
                                     "\nSelect a new stage."}}
             if kind == "correct":
                 dates = item["outcome_event_times"]
@@ -304,8 +309,10 @@ class ShortlistFeedbackSession:
                            for s, ru in zip(STAGES, STAGES_RU) if s in dates]
                 buttons.append(self._history_button("cancel", item, None, "Отмена", "Cancel"))
                 return {"status": "history_choice", "next": None, "actions": buttons,
-                        "reports": {"ru": subject + "\nВыберите этап для исправления даты.",
-                                    "en": subject + "\nSelect a stage to correct its date."}}
+                        "reports": {"ru": subject + "\n" + history_identity_line(item, "ru") +
+                                    "\nВыберите этап для исправления даты.",
+                                    "en": subject + "\n" + history_identity_line(item, "en") +
+                                    "\nSelect a stage to correct its date."}}
             if kind == "correct_stage":
                 return self._history_confirmation(item, stage, correcting=True)
             if kind == "stage":

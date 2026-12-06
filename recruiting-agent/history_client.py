@@ -1,6 +1,7 @@
 """Candidate-initiated history and outcome reporting; no applications or polling."""
 import argparse
 import getpass
+import hashlib
 import os
 import re
 import unicodedata
@@ -42,6 +43,24 @@ def safe_text(value):
         return "—"
     return "".join(c if not unicodedata.category(c).startswith("C")
                    and c.isprintable() else " " for c in value[:200])
+
+
+def history_reference(item, *, compact=False):
+    """Source job identity (legacy: recommendation ID), never a credential."""
+    key = item.get("source_job_id", item["recommendation_id"])
+    if compact and len(key) > 24:
+        # Stable bounded visual hint; the selected view shows the exact ID.
+        return key[:10] + "…" + hashlib.sha256(key.encode("ascii")).hexdigest()[:12]
+    return key
+
+
+def history_identity_line(item, lang):
+    ru = lang == "ru"
+    if "source_job_id" in item:
+        label = "ID вакансии в источнике" if ru else "Source job ID"
+    else:
+        label = "ID рекомендации" if ru else "Recommendation ID"
+    return label + ": " + history_reference(item)
 
 
 def page(api, cursor=None):
@@ -111,7 +130,7 @@ def telegram_history_page(api, cursor=None, *, include_items=False):
 
     def short(value):
         text = safe_text(value)
-        return text if len(text) <= 32 else text[:31] + "…"
+        return text if len(text) <= 24 else text[:23] + "…"
 
     reports = {}
     for lang in ("ru", "en"):
@@ -125,7 +144,8 @@ def telegram_history_page(api, cursor=None, *, include_items=False):
             lines.append("История пуста." if ru else "No historical recommendations.")
         for i, item in enumerate(items, 1):
             marker = "" if item["metadata_basis"] == "recommendation_snapshot" else "*"
-            lines.append(f"{i}. {short(item.get('title'))} / {short(item.get('company'))}{marker}")
+            lines.append(f"{i}. {short(item.get('title'))} / {short(item.get('company'))}{marker}"
+                         f" | Ref: {history_reference(item, compact=True)}")
             dates = item.get("outcome_event_times", {})
             stages = []
             for stage in STAGES:
@@ -201,7 +221,7 @@ def run_history(api, lang="ru", ask=input, show=print):
                 " [метаданные не исторические]" if ru else " [not historical metadata]")
             reported = ", ".join(labels[s] for s in item["reported_outcomes"]) or "—"
             show(f"{index}. {safe_text(item.get('title'))} / {safe_text(item.get('company'))}"
-                 f"{marker} | {reported}")
+                 f"{marker} | {reported} | Ref: {history_reference(item)}")
         choice = ask("Номер вакансии, n — далее, q — выход: " if ru else
                      "Job number, n next, q quit: ").strip().lower()
         if choice == "n" and next_cursor is not None:
@@ -211,6 +231,9 @@ def run_history(api, lang="ru", ask=input, show=print):
             return
         item = items[int(choice) - 1]
         break
+    # Repeat the selected identity before the candidate chooses any mutation.
+    show(f"{safe_text(item.get('title'))} / {safe_text(item.get('company'))}")
+    show(history_identity_line(item, lang))
     stages = [s for s in STAGES if s not in item["reported_outcomes"]]
     dates = item.get("outcome_event_times", {})
     existing = [s for s in STAGES if s in dates]
