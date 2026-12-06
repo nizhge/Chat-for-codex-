@@ -340,6 +340,31 @@ CREATE TRIGGER IF NOT EXISTS outcome_attribution_provenance_delete AFTER DELETE 
   DELETE FROM outcome_attribution_provenance WHERE id=OLD.id;
 END;
 DELETE FROM outcome_attribution_provenance WHERE id NOT IN (SELECT id FROM outcome_attribution);
+-- Archive only the display identity from a pruned snapshot, never live source
+-- metadata, drafts, links or skills. The compact key owns its retention.
+CREATE TABLE IF NOT EXISTS outcome_attribution_display(
+  id TEXT PRIMARY KEY, user TEXT NOT NULL, job TEXT NOT NULL,
+  title TEXT NOT NULL, company TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS outcome_attribution_display_archive AFTER DELETE ON recommendations
+  WHEN json_valid(OLD.snapshot) BEGIN
+  INSERT OR IGNORE INTO outcome_attribution_display
+    SELECT OLD.id,OLD.user,OLD.job,json_extract(OLD.snapshot,'$.job.title'),
+           json_extract(OLD.snapshot,'$.job.company')
+    WHERE json_type(OLD.snapshot,'$.job.title')='text'
+      AND json_type(OLD.snapshot,'$.job.company')='text'
+      AND EXISTS (SELECT 1 FROM outcome_attribution a
+                  WHERE a.id=OLD.id AND a.user=OLD.user AND a.job=OLD.job);
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_attribution_display_delete AFTER DELETE ON outcome_attribution BEGIN
+  DELETE FROM outcome_attribution_display WHERE id=OLD.id;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_attribution_display_rekey AFTER UPDATE ON outcome_attribution
+  WHEN OLD.id<>NEW.id OR OLD.user<>NEW.user OR OLD.job<>NEW.job BEGIN
+  DELETE FROM outcome_attribution_display WHERE id=OLD.id OR id=NEW.id;
+END;
+DELETE FROM outcome_attribution_display WHERE NOT EXISTS (
+  SELECT 1 FROM outcome_attribution a WHERE a.id=outcome_attribution_display.id
+    AND a.user=outcome_attribution_display.user AND a.job=outcome_attribution_display.job);
 CREATE TABLE IF NOT EXISTS shortlist(user TEXT NOT NULL, position INTEGER NOT NULL, rec TEXT NOT NULL,
   PRIMARY KEY(user,position));
 CREATE TABLE IF NOT EXISTS ratings(user TEXT NOT NULL, job TEXT NOT NULL, rev TEXT NOT NULL,
@@ -675,8 +700,12 @@ class Store:
                 # substitution of a different recommendation or source job.
                 snapshot = rec["snapshot"] if "snapshot" in rec.keys() else None
                 source = db.execute("SELECT payload FROM jobs WHERE id=?", (rec["job"],)).fetchone()
+                archived = db.execute(
+                    "SELECT title,company FROM outcome_attribution_display "
+                    "WHERE id=? AND user=? AND job=?", (rec_id, user, rec["job"])).fetchone()
                 metadata = self.history_metadata(rec_id, rec["job"], snapshot,
-                                                 source["payload"] if source else None)
+                                                 source["payload"] if source else None,
+                                                 dict(archived) if archived else None)
                 if not hmac.compare_digest(metadata["history_metadata_token"], metadata_token):
                     raise HistoryMetadataConflict()
             if current_rating:
@@ -1078,10 +1107,12 @@ class Store:
         return results
 
     @staticmethod
-    def history_metadata(rec_id, job_id, snapshot, payload):
+    def history_metadata(rec_id, job_id, snapshot, payload, archived=None):
         """Bind the displayed identity, not current availability or outcome state."""
         if snapshot is not None:
             meta, basis = json.loads(snapshot)["job"], "recommendation_snapshot"
+        elif archived is not None:
+            meta, basis = archived, "recommendation_snapshot"
         elif payload is not None:
             meta, basis = json.loads(payload), "latest_source_record_not_historical"
         else:
@@ -1126,18 +1157,22 @@ class Store:
                     cte + "SELECT 1 FROM ranked WHERE n=1 AND id=?", (*args, after)).fetchone():
                 raise LookupError("History cursor not found")
             rows = db.execute(cte + """
-                SELECT h.*,r.snapshot,j.payload
+                SELECT h.*,r.snapshot,j.payload,d.title AS archived_title,d.company AS archived_company
                 FROM ranked h
                 LEFT JOIN recommendations r ON r.id=h.id AND r.user=?
                 LEFT JOIN jobs j ON j.id=h.job
+                LEFT JOIN outcome_attribution_display d ON d.id=h.id AND d.user=?
+                    AND d.job=h.job
                 WHERE h.n=1 AND (? IS NULL OR (h.selected,h.id) <
                     (SELECT selected,id FROM ranked WHERE n=1 AND id=?))
                 ORDER BY h.selected DESC,h.id DESC LIMIT ?
-            """, (*args, user, after, after, limit + 1)).fetchall()
+            """, (*args, user, user, after, after, limit + 1)).fetchall()
             items = []
             for row in rows[:limit]:
+                archived = ({"title": row["archived_title"], "company": row["archived_company"]}
+                            if row["archived_title"] is not None else None)
                 metadata = self.history_metadata(row["id"], row["job"],
-                                                 row["snapshot"], row["payload"])
+                                                 row["snapshot"], row["payload"], archived)
                 stage_rows = db.execute(
                     "SELECT o.stage,e.event_at,v.token FROM outcomes o "
                     "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "

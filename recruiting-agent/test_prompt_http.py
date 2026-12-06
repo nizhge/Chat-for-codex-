@@ -1101,23 +1101,43 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual(len(history), 1)
             item = history[0]
             self.assertEqual(item["recommendation_id"], rid)
-            self.assertEqual(item["metadata_basis"], "latest_source_record_not_historical")
-            self.assertEqual(item["company"], "Renamed")
+            self.assertEqual(item["metadata_basis"], "recommendation_snapshot")
+            self.assertEqual(item["company"], "Synthetic")
+            self.assertEqual(item["history_metadata_token"], legacy["history_metadata_token"])
+            # Deletion and later reuse of the source record must not relabel a
+            # historical recommendation or invalidate its displayed identity.
+            with self.store.db() as db:
+                db.execute("DELETE FROM jobs WHERE id='demo:one'")
+                self.assertIsNone(db.execute("SELECT id FROM recommendations WHERE id=?", (rid,)).fetchone())
+                self.assertEqual(tuple(db.execute(
+                    "SELECT title,company FROM outcome_attribution_display WHERE id=?", (rid,)).fetchone()),
+                    ("Product Manager", "Synthetic"))
+            self.assertEqual(self.request("GET", path)[1]["history"][0], item)
+            self.store.ingest("demo", [dict(vacancy, company="Another", active=True)])
+            self.assertEqual(self.request("GET", path)[1]["history"][0], item)
             self.assertNotIn("url", item)
             self.assertNotIn("active", item)
-            self.assertEqual(self.request("POST", "/feedback",
-                                          {"recommendation_id": rid, "outcome": "interview"})[0], 200)
+            self.assertEqual(self.request("POST", "/feedback/new-outcome",
+                                          {"recommendation_id": rid, "outcome": "interview",
+                                           "expected_history_metadata": legacy["history_metadata_token"]})[0], 200)
             self.assertEqual(self.request("GET", path)[1]["history"][0]["reported_outcomes"],
                              ["interview"])
             reopened = Store(self.store.path, "release-1")
-            self.assertEqual(reopened.recommendation_history("a")["history"][0]["recommendation_id"], rid)
+            self.assertEqual(reopened.recommendation_history("a")["history"][0]["company"], "Synthetic")
             self.assertEqual(self.request("DELETE", "/profile", user="b")[0], 200)
             self.assertEqual(self.request("GET", path, user="b")[1]["history"], [])
+            with reopened.db(readonly=True) as db:
+                self.assertEqual([tuple(row) for row in db.execute(
+                    "SELECT id,user FROM outcome_attribution_display")], [(rid, "a")])
         with patch("agent.time.time", return_value=start + 366 * day):
             self.assertEqual(self.request("GET", path)[1]["history"], [])
             self.assertEqual(self.request("POST", "/feedback",
                                           {"recommendation_id": rid, "outcome": "offer"})[0], 404)
             self.assertEqual(self.store.status("a")["outcomes"], {"interview": 1})
+            self.store.refresh()
+            with self.store.db(readonly=True) as db:
+                self.assertIsNone(db.execute("SELECT id FROM outcome_attribution_display WHERE id=?",
+                                             (rid,)).fetchone())
             self.assertEqual(self.request("DELETE", "/profile")[0], 200)
             self.assertEqual(self.request("GET", path)[1]["history"], [])
 
@@ -1139,8 +1159,13 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual(self.request("POST", "/feedback/new-outcome", create, user="b")[0], 404)
         with patch("agent.time.time", return_value=start + 100 * day):
             self.store.refresh()
+            # Emulate a compact key already pruned by a pre-archive release.
+            # Such historical metadata cannot be reconstructed from live jobs.
+            with self.store.db() as db:
+                db.execute("DELETE FROM outcome_attribution_display WHERE id=?", (rid,))
             self.store.ingest("demo", [dict(vacancy, company="Renamed", active=False)])
             current = self.request("GET", path)[1]["history"][0]
+            self.assertEqual(current["metadata_basis"], "latest_source_record_not_historical")
             self.assertEqual(current["recommendation_id"], rid)
             self.assertNotEqual(current["history_metadata_token"], old)
             self.assertEqual(self.request("POST", "/feedback/new-outcome", create)[0], 412)
