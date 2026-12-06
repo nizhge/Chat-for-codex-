@@ -63,7 +63,24 @@ def history_identity_line(item, lang):
         label = "ID вакансии в источнике" if ru else "Source job ID"
     else:
         label = "Метка рекомендации" if ru else "Recommendation ref"
-    return label + ": " + history_reference(item)
+    identity = label + ": " + history_reference(item)
+    selection = history_selection_line(item, lang)
+    return identity + ("\n" + selection if selection else "")
+
+
+def history_selection_line(item, lang):
+    """Recorded ranking time, not an impression, application or availability."""
+    if "selected_at" not in item:
+        return ""
+    stamp = datetime.fromtimestamp(int(item["selected_at"]), timezone.utc).isoformat(timespec="seconds")
+    ru = lang == "ru"
+    if item["selection_time_basis"] == "snapshot_creation":
+        label = "Создание снимка (UTC)" if ru else "Snapshot creation (UTC)"
+    else:
+        # Old attribution rows may have been backfilled from snapshot creation.
+        label = ("Записанное время рекомендации (UTC; возможно создание снимка)" if ru else
+                 "Recorded recommendation time (UTC; may be snapshot creation)")
+    return label + ": " + stamp
 
 
 def page(api, cursor=None):
@@ -97,6 +114,11 @@ def page(api, cursor=None):
                 or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}:[a-zA-Z0-9_.-]{1,100}",
                                     item["source_job_id"])):
             raise ValueError("Invalid source job identity")
+        if "selected_at" in item or "selection_time_basis" in item:
+            stamp = item.get("selected_at")
+            if (type(stamp) not in (int, float) or not 0 < stamp <= 253402300799
+                    or item.get("selection_time_basis") not in ("last_selection", "snapshot_creation")):
+                raise ValueError("Invalid history selection time")
         if "outcome_event_times" in item:
             dates = item["outcome_event_times"]
             if (not isinstance(dates, dict) or set(dates) != set(item["reported_outcomes"])
@@ -236,7 +258,8 @@ def run_history(api, lang="ru", ask=input, show=print):
         break
     # Repeat the selected identity before the candidate chooses any mutation.
     show(f"{safe_text(item.get('title'))} / {safe_text(item.get('company'))}")
-    show(history_identity_line(item, lang))
+    for line in history_identity_line(item, lang).splitlines():
+        show(line)
     stages = [s for s in STAGES if s not in item["reported_outcomes"]]
     dates = item.get("outcome_event_times", {})
     existing = [s for s in STAGES if s in dates]

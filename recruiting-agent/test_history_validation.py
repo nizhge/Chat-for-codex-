@@ -210,6 +210,48 @@ class HistoryValidationTests(unittest.TestCase):
         self.assertIn("Recommendation ref: " + legacy_ref, choice["reports"]["en"])
         self.assertIn("Метка рекомендации: " + legacy_ref, choice["reports"]["ru"])
 
+    def test_selection_time_provenance_in_both_clients(self):
+        for basis, en, ru in (
+                ("last_selection", "Recorded recommendation time (UTC; may be snapshot creation)",
+                 "Записанное время рекомендации (UTC; возможно создание снимка)"),
+                ("snapshot_creation", "Snapshot creation (UTC)", "Создание снимка (UTC)")):
+            with self.subTest(basis=basis):
+                row = dict(item("a"), selected_at=1700000000.75, selection_time_basis=basis)
+                payload = response([row])
+                date = "2023-11-14T22:13:20+00:00"
+                api = FakeAPI(payload)
+                session = ShortlistFeedbackSession(api)
+                view = session.load_history()
+                choice = session.history_action(view["actions"][0]["data"])
+                confirm = session.history_action(choice["actions"][2]["data"])
+                for result in (choice, confirm):
+                    self.assertIn(en + ": " + date, result["reports"]["en"])
+                    self.assertIn(ru + ": " + date, result["reports"]["ru"])
+                self.assertEqual([call[0] for call in api.calls], ["GET"])
+                for lang, label in (("en", en), ("ru", ru)):
+                    cli, output = FakeAPI(payload), []
+                    answers = iter(["1", "q"])
+                    run_history(cli, lang, ask=lambda _: next(answers), show=output.append)
+                    self.assertIn(label + ": " + date, output)
+                    self.assertEqual([call[0] for call in cli.calls], ["GET"])
+
+    def test_invalid_selection_time_pair_fails_before_selection(self):
+        invalid = [{"selected_at": v, "selection_time_basis": "last_selection"}
+                   for v in (True, None, "1700000000", float("nan"), float("inf"),
+                             -1, 0, 253402300800)]
+        invalid += [{"selected_at": 1700000000},
+                    {"selection_time_basis": "snapshot_creation"},
+                    {"selected_at": 1700000000, "selection_time_basis": "impression"}]
+        for fields in invalid:
+            with self.subTest(fields=fields):
+                payload = response([dict(item("a"), **fields)])
+                with self.assertRaises(ValueError):
+                    run_history(FakeAPI(payload), "en",
+                                ask=lambda _: self.fail("Unexpected prompt"), show=lambda _: None)
+                with self.assertRaises(ValueError):
+                    telegram_history_page(FakeAPI(payload))
+        self.assertEqual(page(FakeAPI(response([item("a")])))[0], [item("a")])
+
     def test_distinct_continuations_remain_available(self):
         first = response([item("a")], "a"*64)
         second = response([item("b")], "b"*64)
