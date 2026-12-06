@@ -176,8 +176,8 @@ def run_history(api, lang="ru", ask=input, show=print):
     for index, stage in enumerate(stages, 1):
         show(f"{index}. {labels[stage]}")
     if existing:
-        show("c. Исправить или указать дату ранее отмеченного этапа" if ru else
-             "c. Correct or add the date of a reported stage")
+        show("c. Исправить, указать или удалить дату ранее отмеченного этапа" if ru else
+             "c. Correct, add or clear the date of a reported stage")
     choice = ask("Новый этап, c — дата, q — выход: " if ru else
                  "New stage, c correct date, q quit: ").strip().lower()
     correcting = choice == "c" and bool(existing)
@@ -197,15 +197,15 @@ def run_history(api, lang="ru", ask=input, show=print):
             return
         stage = stages[int(choice) - 1]
     if correcting:
-        value = ask("Фактическое время события с UTC-смещением, Enter — отмена: " if ru else
-                    "Actual event time with UTC offset, Enter to cancel: ").strip()
+        value = ask("Фактическое время с UTC-смещением, unknown — удалить дату, Enter — отмена: " if ru else
+                    "Actual event time with UTC offset, unknown to clear date, Enter to cancel: ").strip()
         if not value:
             return
     else:
         value = ask("Время события (2026-01-01T12:00+03:00), Enter если неизвестно: " if ru else
                     "Event time (2026-01-01T12:00+03:00), Enter if unknown: ").strip()
     try:
-        stamp = event_timestamp(value)
+        stamp = None if correcting and value == "unknown" else event_timestamp(value)
     except (ValueError, OverflowError):
         show("Некорректное время. Ничего не отправлено." if ru else
              "Invalid event time. Nothing was sent.")
@@ -214,15 +214,21 @@ def run_history(api, lang="ru", ask=input, show=print):
         if stamp == dates[stage]:
             show("Дата не изменилась." if ru else "Date unchanged.")
             return
-        show(f"{labels[stage]} | {datetime.fromtimestamp(stamp, timezone.utc).isoformat()}")
-        confirm = ask("Подтвердить исправление даты? [y/N] " if ru else
-                      "Confirm corrected date? [y/N] ")
+        if stamp is None:
+            show(f"{labels[stage]} | {datetime.fromtimestamp(dates[stage], timezone.utc).isoformat()} → "
+                 + ("неизвестно (этап сохранится)" if ru else "unknown (stage retained)"))
+            confirm = ask("Подтвердить удаление только даты? [y/N] " if ru else
+                          "Confirm clearing the date only? [y/N] ")
+        else:
+            show(f"{labels[stage]} | {datetime.fromtimestamp(stamp, timezone.utc).isoformat()}")
+            confirm = ask("Подтвердить исправление даты? [y/N] " if ru else
+                          "Confirm corrected date? [y/N] ")
     else:
         confirm = ask("Подтвердить этап? [y/N] " if ru else "Confirm this stage? [y/N] ")
     if confirm.strip().lower() != "y":
         return
     data = {"recommendation_id": item["recommendation_id"], "outcome": stage}
-    if stamp is not None:
+    if correcting or stamp is not None:
         data["outcome_at"] = stamp
     route = "/feedback/new-outcome"
     if correcting:
@@ -246,7 +252,9 @@ def run_history(api, lang="ru", ask=input, show=print):
         show("Сохранение не подтверждено. Повторной отправки не было. Проверьте историю." if ru else
              "Save unconfirmed. No write was retried. Reopen history to check.")
         return
-    if correcting:
+    if correcting and stamp is None:
+        show("Дата удалена; этап сохранён." if ru else "Date cleared; stage retained.")
+    elif correcting:
         show("Дата сохранена (со слов кандидата)." if ru else "Date saved (candidate-reported).")
     else:
         show("Этап сохранён (со слов кандидата)." if ru else "Stage saved (candidate-reported).")

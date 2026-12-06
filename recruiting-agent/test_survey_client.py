@@ -603,6 +603,104 @@ class SurveyClientTests(unittest.TestCase):
         self.assertEqual(reopened.recommendation_history("a")["history"][0]["outcome_event_times"],
                          {"interview": 1735808400})
 
+    def test_history_client_explicit_clear_preserves_stage_and_receipt(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        original = self.a.api.request
+        initial = 1700000000
+        original("POST", "/feedback", {"recommendation_id": rid,
+                 "outcome": "interview", "outcome_at": initial})
+        version = page(self.a.api)[0][0]["outcome_date_versions"]["interview"]
+        with self.store.db() as db:
+            before = tuple(db.execute("SELECT * FROM outcomes").fetchone())
+        writes, output, prompts = [], [], []
+
+        def request(method, path, data=None):
+            if method == "POST":
+                writes.append((path, dict(data)))
+            return original(method, path, data)
+
+        self.a.api.request = request
+
+        def run(*values, lang="en"):
+            answers = iter(values)
+            def ask(prompt):
+                prompts.append(prompt)
+                return next(answers)
+            run_history(self.a.api, lang, ask=ask, show=output.append)
+
+        run("1", "c", "1", "")
+        run("1", "c", "1", "unknown", "n")
+        run("1", "1", "unknown")
+        self.assertEqual(writes, [])
+        self.assertIn("Confirm clearing the date only? [y/N] ", prompts)
+        run("1", "c", "1", "unknown", "y", lang="ru")
+        self.assertIn("Дата удалена; этап сохранён.", output)
+        self.assertIn("Подтвердить удаление только даты? [y/N] ", prompts)
+        self.assertEqual(writes, [("/feedback/outcome-date", {
+            "recommendation_id": rid, "outcome": "interview", "outcome_at": None,
+            "expected_outcome_at": initial, "expected_outcome_version": version})])
+        item = page(self.a.api)[0][0]
+        self.assertEqual(item["reported_outcomes"], ["interview"])
+        self.assertEqual(item["outcome_event_times"], {"interview": None})
+        self.assertNotEqual(item["outcome_date_versions"]["interview"], version)
+        self.assertEqual(page(self.b.api)[0][0]["outcome_event_times"], {})
+        with self.store.db() as db:
+            self.assertEqual(tuple(db.execute("SELECT * FROM outcomes").fetchone()), before)
+        run("1", "c", "1", "unknown")
+        self.assertIn("Date unchanged.", output)
+        self.assertEqual(len(writes), 1)
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_history("a")["history"][0]["outcome_event_times"],
+                         {"interview": None})
+
+    def test_history_client_clear_conflict_and_uncertain_response_do_not_replay(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        original = self.a.api.request
+        initial = 1700000000
+        original("POST", "/feedback", {"recommendation_id": rid,
+                 "outcome": "offer", "outcome_at": initial})
+        version = page(self.a.api)[0][0]["outcome_date_versions"]["offer"]
+        writes, output = [], []
+
+        def request(method, path, data=None):
+            if method != "POST":
+                return original(method, path, data)
+            writes.append((path, dict(data)))
+            if len(writes) == 1:
+                for date in (initial + 3600, initial):
+                    original("POST", "/feedback", {"recommendation_id": rid,
+                             "outcome": "offer", "outcome_at": date})
+                return original(method, path, data)
+            original(method, path, data)
+            raise TimeoutError("synthetic response loss")
+
+        self.a.api.request = request
+
+        def run():
+            answers = iter(["1", "c", "1", "unknown", "y"])
+            run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+
+        run()
+        self.assertIn("Date changed. Reopen history before editing.", output)
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"offer": initial})
+        self.assertEqual(writes[0], ("/feedback/outcome-date", {
+            "recommendation_id": rid, "outcome": "offer", "outcome_at": None,
+            "expected_outcome_at": initial, "expected_outcome_version": version}))
+        fresh_version = page(self.a.api)[0][0]["outcome_date_versions"]["offer"]
+        self.assertNotEqual(fresh_version, version)
+        run()
+        self.assertEqual(len(writes), 2)
+        self.assertEqual(writes[1], ("/feedback/outcome-date", {
+            "recommendation_id": rid, "outcome": "offer", "outcome_at": None,
+            "expected_outcome_at": initial, "expected_outcome_version": fresh_version}))
+        self.assertIn("Save unconfirmed. No write was retried. Reopen history to check.", output)
+        self.assertNotIn("Date cleared; stage retained.", output)
+        self.assertEqual(page(self.a.api)[0][0]["reported_outcomes"], ["offer"])
+        self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"], {"offer": None})
+        self.assertEqual(page(self.b.api)[0][0]["outcome_event_times"], {})
+
     def test_history_client_stale_correction_does_not_overwrite(self):
         self.seed_history()
         rid = page(self.a.api)[0][0]["recommendation_id"]
