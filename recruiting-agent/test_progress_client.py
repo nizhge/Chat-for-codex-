@@ -53,6 +53,16 @@ class ProgressTests(unittest.TestCase):
                             for x in lines))
         self.assertIn("Applications (unique jobs): 0", progress_lines(self.store.status("b"), "en"))
 
+    def test_timing_invalid_subset_and_legacy_response(self):
+        status = self.store.status("a")
+        for lang, marker in (("en", "of unusable, invalid dates: 0"),
+                             ("ru", "из них с некорректной датой: 0")):
+            self.assertTrue(any(marker in line for line in progress_lines(status, lang)))
+        for stage in ("interview", "offer"):
+            status[stage + "_timing"].pop("invalid_event_times")
+        self.assertFalse(any("of unusable, invalid dates" in line
+                             for line in progress_lines(status, "en")))
+
     def test_malformed_response_never_displays_partial_report(self):
         mutations = (
             lambda s: s.pop("reported_application_cohort"),
@@ -61,6 +71,8 @@ class ProgressTests(unittest.TestCase):
             lambda s: s["reported_application_cohort"].update(mature_applications=1),
             lambda s: s["reported_application_cohort"]["among_mature_applications"]["offer"].update(not_reported=1),
             lambda s: s["offer_timing"].update(median_applied_to_offer_seconds=0),
+            lambda s: s["offer_timing"].update(invalid_event_times=1),
+            lambda s: s["offer_timing"].update(invalid_event_times=True),
         )
         for mutate in mutations:
             with self.subTest(mutation=mutate):

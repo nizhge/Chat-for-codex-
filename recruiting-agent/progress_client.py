@@ -86,6 +86,9 @@ def progress_lines(status, lang="ru"):
         pairs = count(timing["paired_" + stage + "s"])
         missing = count(timing["missing_event_times"])
         reversed_order = count(timing["out_of_order"])
+        invalid = count(timing["invalid_event_times"]) if "invalid_event_times" in timing else None
+        if invalid is not None and invalid > missing:
+            raise ValueError("Invalid unusable timing count")
         duration = timing["median_applied_to_" + stage + "_seconds"]
         if pairs + missing + reversed_order != total:
             raise ValueError("Invalid timing partition")
@@ -100,9 +103,11 @@ def progress_lines(status, lang="ru"):
         lines.append(f"{labels[stage]} — " +
                      tr("медиана от отклика (только известные пары)",
                         "median from application (known pairs only)") + f": {median}; " +
-                     tr("пары / без времени / обратный порядок",
-                        "pairs / missing times / reversed order") +
-                     f": {pairs} / {missing} / {reversed_order}")
+                     tr("пары / нет пригодной даты / обратный порядок",
+                        "pairs / missing or unusable times / reversed order") +
+                     f": {pairs} / {missing} / {reversed_order}" +
+                     (tr("; из них с некорректной датой: ", "; of unusable, invalid dates: ") + str(invalid)
+                      if invalid is not None else ""))
     lines.append(tr("Этапы могут пересекаться. Это не подтверждённая конверсия и не время от начала поиска.",
                     "Stages may overlap. Not verified conversion or time from search start."))
     return lines

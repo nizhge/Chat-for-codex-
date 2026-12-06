@@ -1147,10 +1147,11 @@ class Store:
                     "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None}
 
     @staticmethod
-    def application_timing(db, user, stage):
+    def application_timing(db, user, stage, *, as_of=None):
         """Paired, candidate-reported event times only; never infer dates from receipt."""
         if stage not in ("interview", "offer"):
             raise ValueError("Unsupported timing stage")
+        as_of = int(time.time()) if as_of is None else as_of
         rows = db.execute(
             "SELECT a.event_at AS applied_at,e.event_at AS end_at "
             "FROM outcomes o "
@@ -1160,24 +1161,30 @@ class Store:
             "AND e.stage=o.stage "
             "WHERE o.user=? AND o.stage=?", (user, stage))
         durations = []
-        missing = reversed_order = total = 0
+        missing = invalid = reversed_order = total = 0
         for row in rows:
             total += 1
             start, end = row["applied_at"], row["end_at"]
             if start is None or end is None:
                 missing += 1
+            elif not all(type(stamp) is int and 0 < stamp <= as_of for stamp in (start, end)):
+                # A clock rollback or malformed legacy row is not a measured pair.
+                # Keep the existing partition: invalid is a subset of missing/unusable.
+                missing += 1
+                invalid += 1
             elif end < start:
                 reversed_order += 1
             else:
                 durations.append(end - start)
         return {"basis": "candidate_reported_event_time", "verified": False,
                 f"{stage}s_reported": total, f"paired_{stage}s": len(durations),
-                "missing_event_times": missing, "out_of_order": reversed_order,
+                "missing_event_times": missing, "invalid_event_times": invalid,
+                "out_of_order": reversed_order,
                 f"median_applied_to_{stage}_seconds": median(durations) if durations else None}
 
     @staticmethod
-    def interview_timing(db, user):
-        return Store.application_timing(db, user, "interview")
+    def interview_timing(db, user, *, as_of=None):
+        return Store.application_timing(db, user, "interview", as_of=as_of)
 
     def satisfaction_preferences(self, user, data=None):
         """Opt-in for optional in-product prompts, independent of voluntary ratings."""
@@ -1531,7 +1538,7 @@ class Store:
             start = row["applied_at"]
             if start is None:
                 undated += 1
-            elif not 0 < start <= as_of:
+            elif type(start) is not int or not 0 < start <= as_of:
                 invalid += 1
             elif as_of - start < APPLICATION_OBSERVATION_SECONDS:
                 recent += 1
@@ -1543,7 +1550,7 @@ class Store:
                         category = "not_reported"
                     elif end is None:
                         category = "missing_event_time"
-                    elif not start <= end <= as_of:
+                    elif type(end) is not int or not start <= end <= as_of:
                         category = "invalid_event_time"
                     elif end - start <= APPLICATION_OBSERVATION_SECONDS:
                         category = "within_window"
@@ -1564,12 +1571,13 @@ class Store:
             model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
             counts = {r["stage"]: r["n"] for r in db.execute(
                 "SELECT stage,COUNT(*) n FROM outcomes WHERE user=? GROUP BY stage", (user,))}
+            as_of = int(time.time())
             return {"release": self.release, "model_version": model["version"] if model else None,
                     "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts,
-                    "interview_timing": self.interview_timing(db, user),
-                    "offer_timing": self.application_timing(db, user, "offer"),
+                    "interview_timing": self.interview_timing(db, user, as_of=as_of),
+                    "offer_timing": self.application_timing(db, user, "offer", as_of=as_of),
                     "reported_application_funnel": self.reported_application_funnel(db, user),
-                    "reported_application_cohort": self.reported_application_cohort(db, user, int(time.time()))}
+                    "reported_application_cohort": self.reported_application_cohort(db, user, as_of)}
 
     def health(self):
         with self.db(readonly=True) as db:

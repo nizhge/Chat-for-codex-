@@ -1561,7 +1561,7 @@ class RecruitingTests(unittest.TestCase):
         timing = restarted.status("alice")["interview_timing"]
         self.assertEqual(timing, {"basis": "candidate_reported_event_time", "verified": False,
                                   "interviews_reported": 5, "paired_interviews": 2,
-                                  "missing_event_times": 2, "out_of_order": 1,
+                                  "missing_event_times": 2, "invalid_event_times": 0, "out_of_order": 1,
                                   "median_applied_to_interview_seconds": 172800})
         self.assertIsNone(restarted.status("bob")["interview_timing"]["median_applied_to_interview_seconds"])
         # Explicit corrections are allowed and repeated submissions do not create events.
@@ -1607,7 +1607,7 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(status["offer_timing"],
                          {"basis": "candidate_reported_event_time", "verified": False,
                           "offers_reported": 5, "paired_offers": 2, "missing_event_times": 2,
-                          "out_of_order": 1, "median_applied_to_offer_seconds": 86400})
+                          "invalid_event_times": 0, "out_of_order": 1, "median_applied_to_offer_seconds": 86400})
         self.assertEqual(status["interview_timing"]["median_applied_to_interview_seconds"], 3600)
         self.assertIsNone(restarted.status("bob")["offer_timing"]["median_applied_to_offer_seconds"])
         report(3, "offer", outcome_at=start + 100)
@@ -1736,6 +1736,42 @@ class RecruitingTests(unittest.TestCase):
                          ["mature_applications"], 0)
         self.assertEqual(reopened.status("bob")["reported_application_cohort"]
                          ["mature_applications"], 1)
+
+    def test_timing_excludes_future_and_invalid_legacy_dates(self):
+        now = 1705000000
+        samples = (("good", now - 100, now), ("future", now - 100, now + 500),
+                   ("both_future", now + 20, now + 100), ("zero", 0, now),
+                   ("bad_type", "invalid", now), ("reverse", now, now - 1),
+                   ("missing", None, now), ("same", now, now))
+        # Synthetic legacy/corrupt rows exercise SQLite's dynamic typing and
+        # timestamps once valid before a clock rollback. Never mutate on read.
+        with self.s.db() as db:
+            for job, start, end in samples:
+                for stage, stamp in (("applied", start), ("interview", end), ("offer", end)):
+                    db.execute("INSERT INTO outcomes VALUES(?,?,?,?)", ("alice", job, stage, now))
+                    if stamp is not None:
+                        db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?)",
+                                   ("alice", job, stage, stamp))
+            db.execute("INSERT INTO outcomes VALUES(?,?,?,?)", ("bob", "good", "interview", now))
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        with patch("agent.time.time", return_value=now):
+            status = reopened.status("alice")
+            for stage in ("interview", "offer"):
+                timing = status[stage + "_timing"]
+                self.assertEqual(timing[stage + "s_reported"], 8)
+                self.assertEqual(timing["paired_" + stage + "s"], 2)
+                self.assertEqual(timing["missing_event_times"], 5)
+                self.assertEqual(timing["invalid_event_times"], 4)
+                self.assertEqual(timing["out_of_order"], 1)
+                self.assertEqual(timing["median_applied_to_" + stage + "_seconds"], 50)
+            self.assertEqual(status["reported_application_cohort"]["invalid_application_times"], 3)
+            self.assertEqual(reopened.status("bob")["interview_timing"]["paired_interviews"], 0)
+        with patch("agent.time.time", return_value=now + 500):
+            timing = reopened.status("alice")["offer_timing"]
+            self.assertEqual(timing["paired_offers"], 4)
+            self.assertEqual(timing["invalid_event_times"], 2)
+        with reopened.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_event_times").fetchone()[0], 23)
 
     def test_outcome_date_validation_and_legacy_database(self):
         self.s.save_profile("alice", self.p)
