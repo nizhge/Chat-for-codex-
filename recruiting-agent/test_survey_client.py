@@ -608,6 +608,7 @@ class SurveyClientTests(unittest.TestCase):
         rid = page(self.a.api)[0][0]["recommendation_id"]
         original = self.a.api.request
         original("POST", "/feedback", {"recommendation_id": rid, "outcome": "interview"})
+        version = page(self.a.api)[0][0]["outcome_date_versions"]["interview"]
         answers = iter(["1", "c", "1", "2025-01-01T09:00Z", "y"])
         output, writes = [], []
 
@@ -623,11 +624,43 @@ class SurveyClientTests(unittest.TestCase):
         run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
         self.assertEqual(writes, [("/feedback/outcome-date", {"recommendation_id": rid,
                          "outcome": "interview", "outcome_at": 1735722000,
-                         "expected_outcome_at": None})])
+                         "expected_outcome_at": None, "expected_outcome_version": version})])
         self.assertIn("Date changed. Reopen history before editing.", output)
         self.assertNotIn("Date saved (candidate-reported).", output)
         self.assertEqual(page(self.a.api)[0][0]["outcome_event_times"],
                          {"interview": 1700000000})
+        self.assertNotEqual(page(self.a.api)[0][0]["outcome_date_versions"]["interview"], version)
+
+    def test_history_client_rejects_aba_correction_with_original_version(self):
+        self.seed_history()
+        rid = page(self.a.api)[0][0]["recommendation_id"]
+        original = self.a.api.request
+        initial = 1700000000
+        original("POST", "/feedback", {"recommendation_id": rid,
+                 "outcome": "interview", "outcome_at": initial})
+        version = page(self.a.api)[0][0]["outcome_date_versions"]["interview"]
+        answers = iter(["1", "c", "1", "2025-01-01T09:00Z", "y"])
+        output, writes = [], []
+
+        def request(method, path, data=None):
+            if method == "POST":
+                writes.append((path, dict(data)))
+                # The date returns to its original value, but its version must not.
+                for date in (initial + 3600, initial):
+                    original("POST", "/feedback", {"recommendation_id": rid,
+                             "outcome": "interview", "outcome_at": date})
+            return original(method, path, data)
+
+        self.a.api.request = request
+        run_history(self.a.api, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertEqual(writes, [("/feedback/outcome-date", {"recommendation_id": rid,
+                         "outcome": "interview", "outcome_at": 1735722000,
+                         "expected_outcome_at": initial, "expected_outcome_version": version})])
+        self.assertIn("Date changed. Reopen history before editing.", output)
+        self.assertNotIn("Date saved (candidate-reported).", output)
+        item = page(self.a.api)[0][0]
+        self.assertEqual(item["outcome_event_times"], {"interview": initial})
+        self.assertNotEqual(item["outcome_date_versions"]["interview"], version)
 
     def test_history_client_lost_correction_response_is_readable_without_replay(self):
         self.seed_history()
