@@ -285,11 +285,60 @@ class ShortlistRenderTests(unittest.TestCase):
                 self.assertEqual(out, [])
                 self.assertEqual(api.calls, [("GET", "/recommendations")])
 
+    def test_missing_source_link_is_explicit_without_extra_requests(self):
+        items = [rec("receipt_only", 1700000000) for _ in range(4)]
+        del items[0]["job"]["url"]
+        items[1]["job"]["url"] = None
+        items[2]["job"]["url"] = "https://example..org/job"
+        items[3]["job"]["url"] = "https://example.org/job?a=1&b=2"
+        for lang, missing, prefix in (
+            ("en", "Source link unavailable.", "Source link: "),
+            ("ru", "Ссылка источника недоступна.", "Ссылка источника: "),
+        ):
+            out = []
+            api = FakeAPI(items)
+            run_shortlist(api, lang, out.append)
+            self.assertEqual(out.count(missing), 3)
+            self.assertEqual([line for line in out if line.startswith(prefix)],
+                             [prefix + items[3]["job"]["url"]])
+            self.assertEqual(api.calls, [("GET", "/recommendations")])
+
     def test_source_links_are_not_rewritten(self):
         for value in ("javascript:alert(1)", "https://user@example.org/job", "https://example.org/\njob",
                       "https://example.org/\u202ejob", "https://[bad", "http://example.org/job"):
             self.assertIsNone(display_url(value))
         self.assertEqual(display_url("https://example.org/job?a=1&b=2"), "https://example.org/job?a=1&b=2")
+
+    def test_source_link_authority_validation_preserves_shortlist(self):
+        malformed = (
+            "https://example.org:bad/job", "https://example.org:65536/job",
+            "https://example.org:/job", "https://example.org:0/job",
+            "https://example.org\\other/job", "https://example.org/a\\b",
+            "https://example%2eorg/job", "https://[::1]example.org/job",
+            "https://./job", "https://example..org/job", "https://-example.org/job",
+            "https://example-.org/job", "https://example_org/job",
+            "https://" + "a" * 64 + ".org/job",
+            "https://" + ".".join(["a" * 63] * 4) + "/job",
+        )
+        valid = (
+            "https://example.org/job?a=1&b=2",
+            "https://example.org:8443/jobs/a%20b#details",
+            "https://[2001:db8::1]:443/job", "https://пример.рф/job",
+            "https://example.org./job", "https://127.0.0.1/job",
+            "https://xn--e1afmkfd.xn--p1ai/job",
+        )
+        for url in malformed:
+            with self.subTest(url=url):
+                self.assertIsNone(display_url(url))
+                item = rec("receipt_only", 1700000000)
+                item["job"]["url"] = url
+                out = []
+                run_shortlist(FakeAPI([item]), "en", out.append)
+                self.assertTrue(any("Synthetic" in line for line in out))
+                self.assertFalse(any(line.startswith("Source link:") for line in out))
+        for url in valid:
+            with self.subTest(url=url):
+                self.assertEqual(display_url(url), url)
 
     def test_empty_and_oversized(self):
         out = []

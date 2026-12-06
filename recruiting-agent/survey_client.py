@@ -57,6 +57,7 @@ class CandidateAPI:
             ("POST", "/satisfaction"), ("POST", "/satisfaction/skip"),
             ("POST", "/satisfaction/receipt"), ("POST", "/feedback"),
             ("POST", "/feedback/outcome-date"), ("POST", "/feedback/current-rating"),
+            ("POST", "/feedback/new-outcome"),
             ("GET", "/feedback/dismissed"), ("POST", "/feedback/retract-rating"),
         }:
             raise ValueError("Unsupported client route")
@@ -177,6 +178,16 @@ class SurveySession:
             if (follow["release"], follow["area"], follow["rating"]) != (
                     prompt["release"], prompt["area"], rating):
                 raise ValueError("Unexpected follow-up identity")
+            codes = follow["reason_codes"]
+            token = follow["interaction_token"]
+            if (type(follow["rating"]) is not int
+                    or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{48}", token)
+                    or not isinstance(codes, list) or not codes
+                    or not all(isinstance(code, str) and code in REASONS_RU for code in codes)
+                    or len(set(codes)) != len(codes)
+                    or follow["question_key"] != "satisfaction.reason." + prompt["area"]
+                    or not isinstance(follow["question"], str) or not follow["question"].strip()):
+                raise ValueError("Invalid follow-up contract")
         except (OSError, HTTPException, ValueError, KeyError, TypeError):
             self.follow_up_unavailable = True
             return None

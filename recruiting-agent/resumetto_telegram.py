@@ -6,10 +6,11 @@ The host supplies a trusted bridge and its authoritative consent-aware resolver.
 """
 import re
 
-from resumetto_feedback_adapter import ACTIONS, CALLBACK, STATES
+from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, HISTORY_ACTION, HISTORY_NEXT, RETRACT, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
+from profile_actions import CALLBACK as PROFILE_CALLBACK, TERM_FIELDS
 
 COMMAND = "agent_matches"
 PREFIX = "raf:"
@@ -23,12 +24,46 @@ class PageOutOfRange(ValueError):
 
 STATUS = {
     "saved": ("Оценка сохранена.", "Rating saved."),
-    "invalid_page": ("Используйте /agent_matches или /agent_matches 1–6.",
-                     "Use /agent_matches or /agent_matches 1–6."),
+    "retracted": ("Оценка удалена. Вакансия может вернуться после обновления, если актуальна и подходит.",
+                  "Rating removed. The vacancy may return after refresh if eligible and fresh."),
+    "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, history, undo или survey.",
+                     "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, history, undo or survey."),
+    "invalid_terms": ("Укажите список через запятую без пустых элементов; - очищает навыки или локации. Слишком длинный список измените в терминале.",
+                      "Enter comma-separated terms without empty items; - clears skills or locations. Use the terminal for very long lists."),
+    "settings_cancelled": ("Изменение отменено. Ничего не сохранено.",
+                           "Change cancelled. Nothing was saved."),
+    "terms_unchanged": ("Изменений нет. Ничего не сохранено.", "No changes. Nothing was saved."),
+    "settings_saved": ("Настройки сохранены. Проверьте /agent_matches settings; подбор обновится в следующем цикле.",
+                       "Settings saved. Check /agent_matches settings; matching will update on the next cycle."),
+    "settings_unconfirmed": ("Сохранение не подтверждено. Откройте /agent_matches settings для проверки.",
+                             "Save unconfirmed. Reopen /agent_matches settings to check."),
+    "reopen_settings": ("Настройки изменились или кнопка устарела. Откройте /agent_matches settings.",
+                        "Settings changed or the button expired. Reopen /agent_matches settings."),
+    "profile_required": ("Профиль ещё не создан. Сначала настройте его.",
+                         "No profile exists yet. Set up your profile first."),
     "page_missing": ("Список изменился. Показана первая страница.",
                      "The shortlist changed. Showing the first page."),
     "reopen": ("Кнопка устарела. Откройте /agent_matches заново.",
                "This button is stale. Reopen /agent_matches."),
+    "reopen_history": ("История изменилась или кнопка устарела. Откройте /agent_matches history.",
+                       "History changed or the button expired. Reopen /agent_matches history."),
+    "history_saved": ("Этап сохранён со слов кандидата, дата неизвестна. Откройте /agent_matches history.",
+                      "Candidate-reported stage saved, date unknown. Reopen /agent_matches history."),
+    "history_dated_saved": ("Этап и дата сохранены со слов кандидата. Откройте /agent_matches history.",
+                            "Candidate-reported stage and date saved. Reopen /agent_matches history."),
+    "history_date_corrected": ("Дата исправлена со слов кандидата. Откройте /agent_matches history.",
+                               "Candidate-reported date corrected. Reopen /agent_matches history."),
+    "history_date_unchanged": ("Дата не изменилась. Ничего не сохранено.",
+                               "Date unchanged. Nothing was saved."),
+    "history_invalid_date": ("Некорректное время. Укажите прошедшее время с UTC-смещением. Ничего не сохранено.",
+                             "Invalid event time. Specify a past time with UTC offset. Nothing was saved."),
+    "history_cancelled": ("Отменено. Ничего не сохранено.", "Cancelled. Nothing was saved."),
+    "history_unconfirmed": ("Сохранение не подтверждено. Проверьте /agent_matches history; повторной отправки не было.",
+                            "Save unconfirmed. Check /agent_matches history; no write was retried."),
+    "reopen_survey": ("Кнопка опроса устарела. Откройте /agent_matches survey заново.",
+                      "This survey button is stale. Reopen /agent_matches survey."),
+    "reopen_dismissed": ("Кнопка устарела. Откройте /agent_matches undo заново.",
+                         "This button is stale. Reopen /agent_matches undo."),
     "unconfirmed": ("Сохранение не подтверждено. Не отправляйте оценку повторно автоматически.",
                     "Save unconfirmed. Do not automatically resubmit the rating."),
     "invalid": ("Кнопка недействительна.", "Invalid button."),
@@ -52,6 +87,7 @@ LABELS = {
     "good": ("Подходит", "Fits"),
     "not_fit": ("Не подходит", "Does not fit"),
     "wrong_role": ("Другая роль", "Wrong role"),
+    "wrong_skills": ("Не те навыки", "Wrong skills"),
     "location": ("Локация", "Location"),
     "other": ("Другое", "Other"),
 }
@@ -83,11 +119,15 @@ def bounded_text(value, units=65):
 def card_explanation(card, lang):
     evidence = card.get("explanation")
     labels = evidence.get(lang) if isinstance(evidence, dict) else None
-    if (not isinstance(labels, list) or not 1 <= len(labels) <= 4
+    if (not isinstance(labels, list) or not 1 <= len(labels) <= 5
             or any(not isinstance(label, str) or not label.strip() for label in labels)):
         labels = ["Причина подбора недоступна." if lang == "ru"
                   else "Match explanation unavailable."]
-    return [bounded_text(label) for label in labels]
+    # Distinct-skill scoring adds a fifth valid label when both skill lists
+    # are present. Share the existing per-card text budget instead of dropping
+    # all evidence; keep the previous bound for ordinary explanations.
+    units = min(65, (264 - len(labels)) // len(labels))
+    return [bounded_text(label, units) for label in labels]
 
 
 def card_source_context(card, lang):
@@ -114,14 +154,20 @@ def render_view(view, lang, button, markup, *, page=1):
     idx = 0 if lang == "ru" else 1
     lines = [("Подбор агента. Открытость вакансий независимо не проверена.",
               "Agent shortlist. Vacancy availability is not independently verified.")[idx]]
+    lines.append(("Отрицательная оценка может скрыть вакансию. /agent_matches undo.",
+                  "Negative ratings may hide a vacancy. /agent_matches undo.")[idx])
+    lines.append(("Текущие предпочтения: /agent_matches profile.",
+                  "Current preferences: /agent_matches profile.")[idx])
     lines.extend(cycle_labels(view.get("matching_cycle"), state, lang))
     lines.extend(attempt_labels(view.get("automatic_matching_attempt"), state, lang))
     pages = max(1, (len(cards) + MAX_VISIBLE - 1) // MAX_VISIBLE)
     if page > pages:
         raise PageOutOfRange("Page no longer available")
     survey_row = [button(("Оценить сервис", "Rate the product")[idx], callback_data=SURVEY_OPEN)]
+    progress_hint = ("Мой прогресс: /agent_matches progress.", "My progress: /agent_matches progress.")[idx]
     if not cards:
         lines.append(EMPTY[state][idx])
+        lines.append(progress_hint)
         return "\n".join(lines), markup([survey_row])
     seen = set()
     rows = []
@@ -146,13 +192,18 @@ def render_view(view, lang, button, markup, *, page=1):
         seen.update(keys)
         if not start <= i <= end:
             continue
-        lines.append(f"{i}. {bounded_text(card.get('title'))} / {bounded_text(card.get('company'))}")
+        url = display_url(card.get("source_url"))
+        suffix = (" | Нет ссылки" if idx == 0 else " | No source link") if url is None else ""
+        # Reserve space within the existing company budget for the status.
+        company_units = 65 - len(suffix.encode("utf-16-le")) // 2
+        lines.append(f"{i}. {bounded_text(card.get('title'))} / "
+                     f"{bounded_text(card.get('company'), company_units)}{suffix}")
         lines.extend(card_source_context(card, lang))
         lines.extend(card_explanation(card, lang))
-        for actions in (("good", "not_fit"), ("wrong_role", "location", "other")):
+        for actions in (("good", "not_fit"), ("wrong_role", "wrong_skills"),
+                        ("location", "other")):
             rows.append([button(f"{i}. {LABELS[action][idx]}", callback_data=callbacks[action])
                          for action in actions])
-        url = display_url(card.get("source_url"))
         if url is not None:
             rows.append([button(f"{i}. " + ("Источник" if idx == 0 else "Source"), url=url)])
     rows.append(survey_row)
@@ -168,7 +219,112 @@ def render_view(view, lang, button, markup, *, page=1):
     message = "\n".join(lines)
     if len(message.encode("utf-16-le")) // 2 > 4096:
         raise ValueError("Shortlist message exceeds Telegram limit")
+    # Never crowd out recommendation evidence to advertise the progress view.
+    with_hint = message + "\n" + progress_hint
+    if len(with_hint.encode("utf-16-le")) // 2 <= 4096:
+        message = with_hint
     return message, markup(rows)
+
+
+def render_profile(profile, lang, *, editable=False):
+    """Bound the preview; disclose omitted terms and never imply a full list."""
+    ru = lang == "ru"
+    if editable:
+        lines = ["Текущие настройки подбора." if ru else "Current matching settings."]
+    else:
+        lines = ["Текущие предпочтения (только просмотр)." if ru else
+                 "Current preferences (read-only)."]
+    labels = ("Должности", "Навыки", "Локации") if ru else ("Roles", "Skills", "Locations")
+    for key, label in zip(("roles", "skills", "locations"), labels):
+        values = profile[key]
+        preview = ", ".join(bounded_text(v, 100) for v in values[:5]) or "—"
+        lines.append(f"{label} ({len(values)}): {preview}")
+        if len(values) > 5:
+            lines.append((f"Ещё {len(values) - 5} не показано." if ru else
+                          f"{len(values) - 5} more not shown."))
+    modes = {"any": "любой", "remote": "удалённый", "hybrid": "гибридный", "onsite": "офис"}
+    lines.append(("Формат: " + modes[profile["mode"]]) if ru else "Mode: " + profile["mode"])
+    lines.append(("Подбор приостановлен: " + ("да" if profile["paused"] else "нет")) if ru else
+                 "Matching paused: " + ("yes" if profile["paused"] else "no"))
+    lines.append("Длинные значения сокращены. Формат и пауза: /agent_matches settings. Замена списка: /agent_matches roles, skills или locations с новыми значениями через запятую." if ru else
+                 "Long values are abbreviated. Mode and pause: /agent_matches settings. Replace a list: /agent_matches roles, skills or locations followed by comma-separated values.")
+    return "\n".join(lines)
+
+
+def render_settings(view, lang, button, markup):
+    profile, buttons = view["profile"], view["buttons"]
+    expected = {"resume" if profile["paused"] else "pause"}
+    expected.update(mode for mode in ("any", "remote", "hybrid", "onsite") if mode != profile["mode"])
+    if (not isinstance(buttons, dict) or set(buttons) != expected
+            or any(not isinstance(v, str) or not PROFILE_CALLBACK.fullmatch(v)
+                   for v in buttons.values())
+            or len(set(buttons.values())) != len(buttons)):
+        raise ValueError("Invalid settings buttons")
+    labels = {
+        "pause": ("Сохранить: пауза", "Save: pause matching"),
+        "resume": ("Сохранить: возобновить", "Save: resume matching"),
+        "any": ("Сохранить: любой формат", "Save: any mode"),
+        "remote": ("Сохранить: удалённый", "Save: remote"),
+        "hybrid": ("Сохранить: гибридный", "Save: hybrid"),
+        "onsite": ("Сохранить: офис", "Save: onsite"),
+    }
+    idx = 0 if lang == "ru" else 1
+    text = render_profile(profile, lang, editable=True) + "\n" + (
+        "Выберите одно изменение. Нажатие сохранит его; остальные поля останутся прежними.",
+        "Choose one change. Pressing a button saves it; other fields remain unchanged.")[idx]
+    rows = [[button(labels[action][idx], callback_data=data)] for action, data in buttons.items()]
+    return text, markup(rows)
+
+
+def render_terms_preview(view, lang, button, markup):
+    field, terms = view["field"], view["terms"]
+    count, token = view["previous_count"], view["callback"]
+    cancel = view["cancel_callback"]
+    if (field not in TERM_FIELDS or not isinstance(terms, list) or len(terms) > 50
+            or (field == "roles" and not terms)
+            or any(not isinstance(v, str) or not v or len(v) > 100 or not v.isprintable()
+                   for v in terms)
+            or type(count) is not int or not 0 <= count <= 50
+            or not isinstance(token, str) or not PROFILE_CALLBACK.fullmatch(token)
+            or not isinstance(cancel, str) or not PROFILE_CALLBACK.fullmatch(cancel)
+            or cancel == token):
+        raise ValueError("Invalid terms preview")
+    ru = lang == "ru"
+    label = dict(zip(TERM_FIELDS, ("Должности", "Навыки", "Локации") if ru else
+                     ("Roles", "Skills", "Locations")))[field]
+    lines = [(f"{label}: полная замена ({count} → {len(terms)})." if ru else
+              f"{label}: replace entire list ({count} → {len(terms)}).")]
+    lines.extend([f"• {v}" for v in terms] or ["Пустой список" if ru else "Empty list"])
+    lines.append("Остальные поля не меняются. Кнопки действуют 10 минут." if ru else
+                 "Other fields stay unchanged. Buttons expire in 10 minutes.")
+    text = "\n".join(lines)
+    if len(text.encode("utf-16-le")) // 2 > 4096:
+        raise ValueError("Terms preview exceeds Telegram limit")
+    return text, markup([[button("Сохранить замену" if ru else "Save replacement", callback_data=token)],
+                         [button("Отменить" if ru else "Cancel", callback_data=cancel)]])
+
+
+def render_dismissed(cards, lang, button, markup):
+    if not isinstance(cards, list) or len(cards) > 30:
+        raise ValueError("Invalid dismissed ratings")
+    ru = lang == "ru"
+    lines = ["Последние отрицательные оценки, не список открытых вакансий." if ru else
+             "Recent negative ratings, not a list of open vacancies."]
+    rows, seen = [], set()
+    for i, card in enumerate(cards, 1):
+        if not isinstance(card, dict):
+            raise ValueError("Invalid rating card")
+        data = card.get("callback")
+        match = CALLBACK.fullmatch(data) if isinstance(data, str) and len(data) <= 64 else None
+        if not match or match[1] != RETRACT or match[2] in seen:
+            raise ValueError("Invalid retraction callback")
+        seen.add(match[2])
+        lines.append(f"{i}. {bounded_text(card.get('title'), 45)} / {bounded_text(card.get('company'), 45)}")
+        rows.append([button(f"{i}. " + ("Удалить оценку" if ru else "Remove rating"),
+                            callback_data=data)])
+    if not cards:
+        lines.append("Нет отрицательных оценок." if ru else "No negative ratings.")
+    return "\n".join(lines), markup(rows) if rows else None
 
 
 class TelegramFeedbackHandlers:
@@ -205,6 +361,69 @@ class TelegramFeedbackHandlers:
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
         args = getattr(context, "args", None)
+        if (isinstance(args, list) and len(args) == 3 and args[0] == "date"
+                and all(isinstance(arg, str) for arg in args)):
+            result = await self.bridge.preview_history_date(**identity, token=args[1], raw=args[2])
+            await self._history_result(message, result)
+            return
+        if args == ["history"]:
+            await self._history_result(message, await self.bridge.open_history(**identity))
+            return
+        if args == ["progress"]:
+            result = await self.bridge.open_progress(**identity)
+            if not isinstance(result, dict) or result.get("status") != args[0]:
+                await self._status(message, result)
+                return
+            try:
+                text = result["reports"][self.lang]
+                if (not isinstance(text, str) or not text.strip()
+                        or len(text.encode("utf-16-le")) // 2 > 4096):
+                    raise ValueError("Invalid candidate report")
+            except (ValueError, TypeError, KeyError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text)
+            return
+        if args == ["profile"]:
+            result = await self.bridge.open_profile(**identity)
+            if not isinstance(result, dict) or result.get("status") != "profile":
+                await self._status(message, result)
+                return
+            try:
+                text = render_profile(result["profile"], self.lang)
+            except (ValueError, TypeError, KeyError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text)
+            return
+        if args == ["settings"]:
+            result = await self.bridge.open_settings(**identity)
+            if not isinstance(result, dict) or result.get("status") != "settings":
+                await self._status(message, result)
+                return
+            try:
+                text, keyboard = render_settings(result, self.lang, self.button, self.markup)
+            except (ValueError, TypeError, KeyError, AttributeError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text, keyboard)
+            return
+        if (isinstance(args, list) and args and args[0] in TERM_FIELDS
+                and all(isinstance(arg, str) for arg in args)):
+            result = await self.bridge.preview_terms(**identity, field=args[0], raw=" ".join(args[1:]))
+            if not isinstance(result, dict) or result.get("status") != "terms_preview":
+                await self._status(message, result)
+                return
+            try:
+                text, keyboard = render_terms_preview(result, self.lang, self.button, self.markup)
+            except (ValueError, TypeError, KeyError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text, keyboard)
+            return
+        if args == ["undo"]:
+            await self._open_dismissed(message, identity)
+            return
         if args == ["survey"]:
             await self._survey_result(message, await self.bridge.open_survey(**identity))
             return
@@ -218,8 +437,51 @@ class TelegramFeedbackHandlers:
             return
         await self._open_page(message, identity, page)
 
+    async def _history_result(self, message, result):
+        if not isinstance(result, dict) or result.get("status") not in ("history", "history_choice", "history_confirm"):
+            await self._status(message, result)
+            return
+        try:
+            text, next_button = result["reports"][self.lang], result["next"]
+            if (not isinstance(text, str) or not text.strip()
+                    or len(text.encode("utf-16-le")) // 2 > 4096
+                    or (next_button is not None and (not isinstance(next_button, str)
+                        or not HISTORY_NEXT.fullmatch(next_button)))):
+                raise ValueError("Invalid history view")
+            rows = [] if next_button is None else [[self.button(
+                "Более ранние записи" if self.lang == "ru" else "Earlier records",
+                callback_data=next_button)]]
+            actions = result["actions"]
+            if not isinstance(actions, list) or len(actions) > 20:
+                raise ValueError("Invalid history actions")
+            for action in actions:
+                data, label = action["data"], action[self.lang]
+                if (not isinstance(data, str) or not HISTORY_ACTION.fullmatch(data)
+                        or not isinstance(label, str) or not label.strip() or len(label) > 64):
+                    raise ValueError("Invalid history action")
+                rows.append([self.button(label, callback_data=data)])
+            keyboard = self.markup(rows) if rows else None
+        except (ValueError, TypeError, KeyError, AttributeError):
+            await self._status(message, {"status": "unavailable"})
+            return
+        await self._reply(message, text, keyboard)
+
+    async def _open_dismissed(self, message, identity):
+        result = await self.bridge.open_dismissed(**identity)
+        if not isinstance(result, dict) or result.get("status") != "dismissed":
+            await self._status(message, result)
+            return
+        try:
+            text, keyboard = render_dismissed(result.get("cards"), self.lang, self.button, self.markup)
+        except (ValueError, TypeError, KeyError):
+            await self._status(message, {"status": "unavailable"})
+            return
+        await self._reply(message, text, keyboard)
+
     async def _survey_result(self, message, result):
         if not isinstance(result, dict) or result.get("status") != "survey":
+            if isinstance(result, dict) and result.get("status") == "reopen":
+                result = {"status": "reopen_survey"}
             await self._status(message, result)
             return
         try:
@@ -272,6 +534,11 @@ class TelegramFeedbackHandlers:
             # Explicit navigation only: reauthorize, no implicit consent or rating.
             await self._survey_result(message, await self.bridge.open_survey(**identity))
             return
+        if data == DISMISSED_OPEN:
+            # Navigation only: reauthorize the candidate and issue fresh,
+            # version-bound retraction buttons. Never retract on this click.
+            await self._open_dismissed(message, identity)
+            return
         if data.startswith("raf:page:"):
             page = data[len("raf:page:"):]
             if not PAGE.fullmatch(page):
@@ -281,9 +548,25 @@ class TelegramFeedbackHandlers:
             await self._open_page(message, identity, int(page))
             return
         result = await self.bridge.dispatch_callback(**identity, data=data)
+        match = CALLBACK.fullmatch(data)
+        if (match and match[1] in ACTIONS and ACTIONS[match[1]][0] == 0
+                and isinstance(result, dict) and result.get("status") == "saved"):
+            ru = self.lang == "ru"
+            text = ("Оценка сохранена. Эта версия вакансии может быть скрыта." if ru else
+                    "Rating saved. This vacancy version may be hidden.")
+            keyboard = self.markup([[self.button(
+                "Просмотреть или отменить оценки" if ru else "Review or undo ratings",
+                callback_data=DISMISSED_OPEN)]])
+            await self._reply(message, text, keyboard)
+            return
         if data.startswith("raf:survey:"):
             await self._survey_result(message, result)
+        elif data.startswith("raf:history:"):
+            await self._history_result(message, result)
         else:
+            if (data.startswith("raf:retract:") and isinstance(result, dict)
+                    and result.get("status") == "reopen"):
+                result = {"status": "reopen_dismissed"}
             await self._status(message, result)
 
 

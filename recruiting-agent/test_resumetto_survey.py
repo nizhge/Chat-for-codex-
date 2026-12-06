@@ -108,6 +108,25 @@ class SurveyTelegramTests(unittest.IsolatedAsyncioTestCase):
                 [("synthetic-release", 4), ("synthetic-release-next", 5)])
             self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction_prompts").fetchone()[0], 2)
 
+    async def test_stale_survey_links_to_survey_not_shortlist_without_replay(self):
+        _, consent = await self.open()
+        _, rating = await self.click(consent["Allow"])
+        _, fresh = await self.open()
+        for lang, expected in (("en", "This survey button is stale."),
+                               ("ru", "Кнопка опроса устарела.")):
+            self.h.lang = lang
+            text, buttons = await self.click(rating["2"])
+            self.assertIn(expected, text)
+            self.assertIn("/agent_matches survey", text)
+            self.assertEqual(buttons, {})
+        self.h.lang = "en"
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 0)
+        text, _ = await self.click(fresh["4"])
+        self.assertIn("rating saved", text)
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM satisfaction").fetchone()[0], 1)
+
     async def test_explicit_consent_rating_reason_and_isolation(self):
         _, consent = await self.open()
         self.assertFalse(self.store.satisfaction_preferences("a")["enabled"])

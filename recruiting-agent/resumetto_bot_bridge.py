@@ -7,8 +7,16 @@ candidate resolver. No identity or credential is accepted from callback data.
 import asyncio
 from dataclasses import dataclass
 
-from resumetto_feedback_adapter import ACTIONS, CALLBACK, ShortlistFeedbackSession
+from resumetto_feedback_adapter import (ACTIONS, CALLBACK, DISMISSED_OPEN, HISTORY_ACTION, HISTORY_NEXT,
+                                        RETRACT, ShortlistFeedbackSession)
 from resumetto_survey import CALLBACK as SURVEY_CALLBACK, OPEN as SURVEY_OPEN, SurveyButtons
+
+from profile_actions import CALLBACK as PROFILE_CALLBACK
+
+PROFILE_OPEN = "raf:profile:open"
+PROGRESS_OPEN = "raf:progress:open"  # Internal command marker, not a callback route.
+HISTORY_OPEN = "raf:history:open"  # Internal command marker, not a callback route.
+SETTINGS_OPEN = "raf:profile:settings"
 
 
 @dataclass(frozen=True)
@@ -47,6 +55,27 @@ class AsyncFeedbackBridge:
                 return {"status": "not_linked"}
             if callback is None:
                 return {"status": "opened", "view": binding.session.load()}
+            if callback == PROGRESS_OPEN:
+                return binding.session.load_progress()
+            if callback == HISTORY_OPEN:
+                return binding.session.load_history()
+            if callback == PROFILE_OPEN:
+                return binding.session.load_profile()
+            if callback == SETTINGS_OPEN:
+                return binding.session.profile_actions.open()
+            if isinstance(callback, tuple):
+                if len(callback) == 3 and callback[0] == "history_date":
+                    return binding.session.preview_history_date(callback[1], callback[2])
+                field, raw = callback
+                return binding.session.profile_actions.preview_terms(field, raw)
+            if HISTORY_NEXT.fullmatch(callback):
+                return binding.session.load_history(callback)
+            if HISTORY_ACTION.fullmatch(callback):
+                return binding.session.history_action(callback)
+            if PROFILE_CALLBACK.fullmatch(callback):
+                return {"status": binding.session.profile_actions.submit(callback)}
+            if callback == DISMISSED_OPEN:
+                return {"status": "dismissed", "cards": binding.session.load_dismissed()}
             if callback == SURVEY_OPEN or callback.startswith("raf:survey:"):
                 if not isinstance(binding.survey, SurveyButtons):
                     return {"status": "unavailable"}
@@ -56,7 +85,11 @@ class AsyncFeedbackBridge:
             return {"status": binding.session.submit(callback)}
         except Exception:
             # No exception details, IDs, or credentials in user-visible output.
-            return {"status": "unavailable" if callback is None else "unconfirmed"}
+            return {"status": "unavailable" if (isinstance(callback, tuple)
+                    or callback in (None, DISMISSED_OPEN, PROFILE_OPEN, SETTINGS_OPEN, PROGRESS_OPEN, HISTORY_OPEN)
+                    or (isinstance(callback, str) and (HISTORY_NEXT.fullmatch(callback)
+                        or (HISTORY_ACTION.fullmatch(callback) and not callback.startswith("raf:history:confirm:")))))
+                    else "unconfirmed"}
 
     async def _run(self, actor_id, chat_id, chat_type, callback):
         if not self._enabled:
@@ -83,6 +116,37 @@ class AsyncFeedbackBridge:
         """Call only after explicit selection of the agent shortlist."""
         return await self._run(actor_id, chat_id, chat_type, None)
 
+    async def open_progress(self, *, actor_id, chat_id, chat_type):
+        """Explicit read, with the same private-chat and revocation gate."""
+        return await self._run(actor_id, chat_id, chat_type, PROGRESS_OPEN)
+
+    async def open_history(self, *, actor_id, chat_id, chat_type):
+        """Explicit candidate-scoped read with the shared private-chat gate."""
+        return await self._run(actor_id, chat_id, chat_type, HISTORY_OPEN)
+
+    async def preview_history_date(self, *, actor_id, chat_id, chat_type, token, raw):
+        """Explicit command, no write until a fresh confirmation."""
+        if (not isinstance(token, str) or len(token) > 64
+                or not HISTORY_ACTION.fullmatch(token)
+                or not token.startswith("raf:history:confirm:")):
+            return {"status": "invalid"}
+        return await self._run(actor_id, chat_id, chat_type, ("history_date", token, raw))
+
+    async def open_profile(self, *, actor_id, chat_id, chat_type):
+        """Explicit candidate-scoped profile read under the shared authorization gate."""
+        return await self._run(actor_id, chat_id, chat_type, PROFILE_OPEN)
+
+    async def open_settings(self, *, actor_id, chat_id, chat_type):
+        return await self._run(actor_id, chat_id, chat_type, SETTINGS_OPEN)
+
+    async def preview_terms(self, *, actor_id, chat_id, chat_type, field, raw):
+        """Explicit private command, read-only until a version-bound confirmation."""
+        return await self._run(actor_id, chat_id, chat_type, (field, raw))
+
+    async def open_dismissed(self, *, actor_id, chat_id, chat_type):
+        """Explicit read of the candidate's own negative ratings."""
+        return await self._run(actor_id, chat_id, chat_type, DISMISSED_OPEN)
+
     async def open_survey(self, *, actor_id, chat_id, chat_type):
         """Only after explicit candidate command; uses shared admission and authorization."""
         return await self._run(actor_id, chat_id, chat_type, SURVEY_OPEN)
@@ -95,11 +159,19 @@ class AsyncFeedbackBridge:
         """
         if not isinstance(data, str) or not data.startswith("raf:"):
             return None
+        if data.startswith("raf:history:"):
+            if len(data) > 64 or not (HISTORY_NEXT.fullmatch(data) or HISTORY_ACTION.fullmatch(data)):
+                return {"status": "invalid"}
+            return await self._run(actor_id, chat_id, chat_type, data)
+        if data.startswith("raf:profile:"):
+            if not PROFILE_CALLBACK.fullmatch(data):
+                return {"status": "invalid"}
+            return await self._run(actor_id, chat_id, chat_type, data)
         if data.startswith("raf:survey:"):
             if len(data) > 64 or not SURVEY_CALLBACK.fullmatch(data):
                 return {"status": "invalid"}
             return await self._run(actor_id, chat_id, chat_type, data)
         match = CALLBACK.fullmatch(data) if len(data) <= 64 else None
-        if not match or match[1] not in ACTIONS:
+        if not match or (match[1] not in ACTIONS and match[1] != RETRACT):
             return {"status": "invalid"}
         return await self._run(actor_id, chat_id, chat_type, data)

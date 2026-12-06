@@ -94,9 +94,9 @@ def run_profile(api, lang="ru", ask=input, show=print):
            "Save changes? [y/N] ").strip().lower() != "y":
         return
     try:
-        saved, _ = snapshot(api.request("PUT", "/profile/preferences",
+        saved, saved_version = snapshot(api.request("PUT", "/profile/preferences",
                            {"profile": proposed, "expected_profile_version": version}))
-        if saved != proposed:
+        if saved != proposed or saved_version == version:
             raise ValueError("Unexpected saved profile")
     except HTTPError as exc:
         if exc.code == 409:

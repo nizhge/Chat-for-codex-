@@ -8,6 +8,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,6 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener, Request
 
 MAX_BODY = 1_048_576
+MAX_JSON_DEPTH = 32
 MAX_JOBS = 2000
 FRESH_SECONDS = 14 * 86400
 SNAPSHOT_RETENTION_SECONDS = 90 * 86400
@@ -106,6 +108,11 @@ def profile(raw):
          "locations": terms(raw.get("locations", [])),
          "mode": raw.get("mode", "any"),
          "paused": flag(raw.get("paused", False))}
+    # Case folding can expand Unicode (e.g. ß -> ss). Keep stored profiles
+    # readable and resubmittable by the candidate preference contract.
+    if any(len(term) > 100 for field in ("roles", "skills", "locations")
+           for term in p[field]):
+        raise ValueError("Normalized profile term exceeds 100 characters")
     if not p["roles"] or p["mode"] not in MODES:
         raise ValueError("Specify roles and a valid mode")
     return p
@@ -166,12 +173,23 @@ EXTENDED_ROLE_ALIASES = {role: tuple(other for other in group if other != role)
                          for group in EXTENDED_ROLE_ALIAS_GROUPS for role in group}
 
 
-def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True):
+def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True, canonical=True, mark_boundaries=True):
     title = j["title"].casefold()
     normalized_title = role_phrase_text(title) if normalize else title
+    canonical_title = role_phrase_text(unicodedata.normalize("NFC", title)) if normalize and canonical else None
 
     def contains(phrase, text):
-        return re.search(r"(?<!\w)" + re.escape(phrase) + r"(?!\w)", text) is not None
+        pattern = r"(?<!\w)" + re.escape(phrase) + r"(?!\w)"
+        if not (normalize and canonical and mark_boundaries):
+            return re.search(pattern, text) is not None
+        # Python's \w excludes combining marks. They are not word boundaries:
+        # rejecting adjacent marks prevents partial matches in decomposed titles.
+        for match in re.finditer(pattern, text):
+            if ((match.start() and unicodedata.category(text[match.start() - 1]).startswith("M")) or
+                    (match.end() < len(text) and unicodedata.category(text[match.end()]).startswith("M"))):
+                continue
+            return True
+        return False
 
     def matches(role):
         if contains(role, title):
@@ -182,28 +200,62 @@ def matched_roles(p, j, *, normalize=True, aliases=True, extended_aliases=True):
         candidates = ROLE_ALIASES.get(phrase, ())
         if extended_aliases:
             candidates += EXTENDED_ROLE_ALIASES.get(phrase, ())
-        return contains(phrase, normalized_title) or (aliases and any(
-            contains(other, normalized_title) for other in candidates))
+        if contains(phrase, normalized_title) or (aliases and any(
+                contains(other, normalized_title) for other in candidates)):
+            return True
+        # Canonical equivalence only; do not strip accents or expand compatibility characters.
+        return canonical_title is not None and contains(
+            role_phrase_text(unicodedata.normalize("NFC", role)), canonical_title)
 
     return [r for r in p["roles"] if matches(r)]
+
+
+def location_keys(values):
+    # Canonical equivalence only: no accent stripping, aliases or prefix matching.
+    # Keep stored terms and snapshots unchanged.
+    return {unicodedata.normalize("NFC", value) for value in values}
+
+
+def matched_skills(p, j):
+    # Match canonically equivalent terms, but retain source spellings so the
+    # returned lists partition the original source-listed skill entries.
+    keys = location_keys(p["skills"])
+    return sorted(s for s in set(j["skills"]) if unicodedata.normalize("NFC", s) in keys)
+
+
+def scoring_skills(matched):
+    # One feature per canonical skill. Prefer the composed source spelling
+    # when present; preserve the existing feature for singleton groups.
+    groups = {}
+    for skill in matched:
+        key = unicodedata.normalize("NFC", skill)
+        if key not in groups or skill == key:
+            groups[key] = skill
+    return sorted(groups.values())
+
+
+def skill_scoring_counts(matched, listed):
+    return len(location_keys(matched)), len(location_keys(listed))
 
 
 def features(p, j):
     if p["mode"] != "any" and j["mode"] != p["mode"]:
         return None
     if p["locations"]:
+        locations = location_keys(p["locations"])
         if j["mode"] == "remote":
             allowed = j.get("remote_locations")
-            if allowed is not None and not set(p["locations"]).intersection(allowed):
+            if allowed is not None and not locations.intersection(location_keys(allowed)):
                 return None
-        elif j["location"] not in p["locations"]:
+        elif not locations.intersection(location_keys([j["location"]])):
             return None
     roles = matched_roles(p, j)
-    matched = sorted(set(p["skills"]) & set(j["skills"]))
-    f = ["role:" + r for r in roles] + ["skill:" + s for s in matched]
+    matched = matched_skills(p, j)
+    f = ["role:" + r for r in roles] + ["skill:" + s for s in scoring_skills(matched)]
     if not roles and not matched:
         return None
-    coverage = len(matched) / max(1, len(j["skills"]))
+    matched_count, listed_count = skill_scoring_counts(matched, j["skills"])
+    coverage = matched_count / max(1, listed_count)
     return f, min(.98, .25 + .4 * bool(roles) + .33 * coverage), matched
 
 
@@ -329,6 +381,32 @@ CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS outcome_event_times(
   user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, event_at INTEGER NOT NULL,
   PRIMARY KEY(user,job,stage));
+-- Tokens survive clearing a date and rotate on legacy writes too.
+CREATE TABLE IF NOT EXISTS outcome_date_versions(
+  user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, token TEXT NOT NULL,
+  PRIMARY KEY(user,job,stage));
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_stage_insert AFTER INSERT ON outcomes BEGIN
+  INSERT INTO outcome_date_versions VALUES(NEW.user,NEW.job,NEW.stage,lower(hex(randomblob(32))))
+  ON CONFLICT(user,job,stage) DO UPDATE SET token=excluded.token;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_stage_delete AFTER DELETE ON outcomes BEGIN
+  DELETE FROM outcome_date_versions WHERE user=OLD.user AND job=OLD.job AND stage=OLD.stage;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_insert AFTER INSERT ON outcome_event_times BEGIN
+  UPDATE outcome_date_versions SET token=lower(hex(randomblob(32)))
+  WHERE user=NEW.user AND job=NEW.job AND stage=NEW.stage;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_update AFTER UPDATE ON outcome_event_times
+  WHEN OLD.event_at<>NEW.event_at BEGIN
+  UPDATE outcome_date_versions SET token=lower(hex(randomblob(32)))
+  WHERE user=NEW.user AND job=NEW.job AND stage=NEW.stage;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_date_version_delete AFTER DELETE ON outcome_event_times BEGIN
+  UPDATE outcome_date_versions SET token=lower(hex(randomblob(32)))
+  WHERE user=OLD.user AND job=OLD.job AND stage=OLD.stage;
+END;
+INSERT OR IGNORE INTO outcome_date_versions
+  SELECT user,job,stage,lower(hex(randomblob(32))) FROM outcomes;
 """
 
 
@@ -336,8 +414,16 @@ class StaleInteraction(Exception):
     """An optional survey callback no longer refers to the active interaction."""
 
 
+class HistoryMetadataConflict(Exception):
+    """The historical subject shown to the candidate has changed."""
+
+
 class OutcomeDateConflict(Exception):
     """The candidate's previously displayed outcome date is no longer current."""
+
+
+class OutcomeStageConflict(Exception):
+    """The candidate has already reported this stage for the source job."""
 
 
 class CurrentRatingConflict(Exception):
@@ -346,6 +432,10 @@ class CurrentRatingConflict(Exception):
 
 class ProfileEditConflict(Exception):
     """The displayed preferences no longer describe the candidate's current profile."""
+
+
+class SupersededAttempt(RuntimeError):
+    """An automatic worker no longer owns the current attempt."""
 
 
 class Store:
@@ -381,7 +471,7 @@ class Store:
         # Preserve the integer return contract for manual ingestion and callers.
         return self.ingest_report(source, items)["ingested"]
 
-    def ingest_report(self, source, items):
+    def ingest_report(self, source, items, *, attempt_token=None):
         """Return counts only after the entire validated batch commits."""
         source = identifier(source)
         if not isinstance(items, list) or len(items) > MAX_JOBS:
@@ -402,6 +492,9 @@ class Store:
         accepted = 0
         unchanged = 0
         with self.db() as db:
+            # Fence delayed feed responses in the same transaction as writes.
+            if attempt_token is not None:
+                self._require_automatic_attempt(db, attempt_token)
             for j, version, observed in jobs:
                 key, payload = j["id"], dump(j)
                 current = db.execute("SELECT revision FROM job_source_revisions WHERE id=?", (key,)).fetchone()
@@ -492,7 +585,8 @@ class Store:
                           "satisfaction_receipts", "matching_refresh_versions", "profile_generations", "profiles"):
                 db.execute("DELETE FROM " + table + " WHERE user=?", (user,))
 
-    def feedback(self, user, data, *, conditional_date=False, current_rating=False):
+    def feedback(self, user, data, *, conditional_date=False, current_rating=False,
+                 new_outcome=False):
         if not isinstance(data, dict):
             raise ValueError("Expected feedback object")
         if current_rating:
@@ -503,10 +597,25 @@ class Store:
             if expected_rating is not None and (not isinstance(expected_rating, str)
                     or not re.fullmatch(r"[0-9a-f]{64}", expected_rating)):
                 raise ValueError("Invalid rating version")
+        metadata_token = data.get("expected_history_metadata")
+        if "expected_history_metadata" in data and (
+                not (new_outcome or conditional_date) or not isinstance(metadata_token, str)
+                or not re.fullmatch(r"[0-9a-f]{64}", metadata_token)):
+            raise ValueError("Invalid history metadata token")
+        fields = set(data) - {"expected_history_metadata"}
+        if new_outcome:
+            required = {"recommendation_id", "outcome"}
+            if fields not in (required, required | {"outcome_at"}) or data["outcome"] is None:
+                raise ValueError("Expected new outcome stage")
         if conditional_date:
-            if set(data) != {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}:
+            required = {"recommendation_id", "outcome", "outcome_at", "expected_outcome_at"}
+            if fields not in (required, required | {"expected_outcome_version"}):
                 raise ValueError("Expected explicit date and prior date")
             expected = data["expected_outcome_at"]
+            if "expected_outcome_version" in data and (
+                    not isinstance(data["expected_outcome_version"], str) or
+                    not re.fullmatch(r"[0-9a-f]{64}", data["expected_outcome_version"])):
+                raise ValueError("Invalid outcome date version")
             if expected is not None and (type(expected) is not int
                                          or not 0 < expected <= int(time.time())):
                 raise ValueError("Invalid prior date")
@@ -520,8 +629,12 @@ class Store:
         if rating is None and outcome is None:
             raise ValueError("Specify rating or outcome")
         event_at = data.get("outcome_at")
-        if "outcome_at" in data and (outcome is None or type(event_at) is not int
-                                    or not 0 < event_at <= int(time.time())):
+        # Only the guarded correction route may explicitly clear a known date.
+        # Omission on legacy/new-stage routes still preserves unknown/known times.
+        clear_date = (conditional_date and outcome is not None and
+                      event_at is None and expected is not None)
+        if "outcome_at" in data and not clear_date and (
+                outcome is None or type(event_at) is not int or not 0 < event_at <= int(time.time())):
             raise ValueError("outcome_at must be past or present Unix seconds with an outcome")
         rec_id = data.get("recommendation_id")
         if not isinstance(rec_id, str):
@@ -538,15 +651,24 @@ class Store:
                     (user, rec_id, now - OUTCOME_ATTRIBUTION_SECONDS)).fetchone()
             if not rec:
                 raise LookupError("Recommendation not found")
+            if metadata_token is not None:
+                # Check under the write transaction; no read/write race and no
+                # substitution of a different recommendation or source job.
+                snapshot = rec["snapshot"] if "snapshot" in rec.keys() else None
+                source = db.execute("SELECT payload FROM jobs WHERE id=?", (rec["job"],)).fetchone()
+                metadata = self.history_metadata(rec_id, rec["job"], snapshot,
+                                                 source["payload"] if source else None)
+                if not hmac.compare_digest(metadata["history_metadata_token"], metadata_token):
+                    raise HistoryMetadataConflict()
             if current_rating:
                 # Use the same transaction and eligibility rules as the current shortlist.
                 current = db.execute(
                     "SELECT j.payload FROM shortlist s JOIN jobs j ON j.id=? "
                     "LEFT JOIN job_source_observations o ON o.id=j.id "
                     "JOIN profiles p ON p.user=s.user AND p.rev=? "
-                    "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen)>=? "
+                    "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
                     "AND json_extract(j.payload,'$.active')=1",
-                    (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS)).fetchone()
+                    (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS, now)).fetchone()
                 snapshot = json.loads(rec["snapshot"])["job"]
                 if (current is None or json.loads(current["payload"]) != snapshot or
                         self.dismissed_jobs(db, user).get(rec["job"]) == snapshot):
@@ -556,15 +678,24 @@ class Store:
                     (user, rec["job"], rec["rev"])).fetchone()
                 if (version["token"] if version else None) != expected_rating:
                     raise CurrentRatingConflict()
+            if new_outcome and db.execute(
+                    "SELECT 1 FROM outcomes WHERE user=? AND job=? AND stage=?",
+                    (user, rec["job"], outcome)).fetchone():
+                # A stale history view must not overwrite an already reported date.
+                # This check shares the BEGIN IMMEDIATE transaction with the insert.
+                raise OutcomeStageConflict()
             if conditional_date:
                 current = db.execute(
-                    "SELECT e.event_at FROM outcomes o LEFT JOIN outcome_event_times e "
+                    "SELECT e.event_at,v.token FROM outcomes o LEFT JOIN outcome_event_times e "
                     "ON e.user=o.user AND e.job=o.job AND e.stage=o.stage "
+                    "JOIN outcome_date_versions v ON v.user=o.user AND v.job=o.job AND v.stage=o.stage "
                     "WHERE o.user=? AND o.job=? AND o.stage=?",
                     (user, rec["job"], outcome)).fetchone()
                 # The comparison and write share the BEGIN IMMEDIATE transaction.
                 # A missing stage is not equivalent to an existing undated stage.
-                if current is None or current["event_at"] != expected:
+                if (current is None or current["event_at"] != expected or
+                        ("expected_outcome_version" in data and
+                         current["token"] != data["expected_outcome_version"])):
                     raise OutcomeDateConflict()
             if rating is not None:
                 prior = db.execute(
@@ -588,7 +719,10 @@ class Store:
                            (user, rec["job"], outcome, now))
                 # Legacy receipt times cannot establish when an event happened.
                 # An explicit candidate correction may backfill/replace the reported date.
-                if event_at is not None:
+                if clear_date:
+                    db.execute("DELETE FROM outcome_event_times WHERE user=? AND job=? AND stage=?",
+                               (user, rec["job"], outcome))
+                elif event_at is not None:
                     db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?) "
                                "ON CONFLICT(user,job,stage) DO UPDATE SET event_at=excluded.event_at "
                                "WHERE outcome_event_times.event_at<>excluded.event_at",
@@ -670,6 +804,12 @@ class Store:
         db.execute("INSERT INTO state VALUES('automatic_matching_attempt',?) "
                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (dump(attempt),))
 
+    def _require_automatic_attempt(self, db, token):
+        attempt = self._automatic_attempt(db)
+        if not attempt or attempt["token"] != token or attempt["state"] != "running":
+            raise SupersededAttempt("Automatic matching attempt superseded")
+        return attempt
+
     def begin_automatic_attempt(self):
         token = secrets.token_hex(32)
         with self.db() as db:
@@ -692,17 +832,16 @@ class Store:
             failures = sum("error" in result for result in feed_results.values())
             feed_status = ("all_failed" if failures == len(feed_results) else
                            "partial_failure" if failures else "all_requests_succeeded")
-        now = time.time()
         with self.db() as db:
+            now = time.time()
             attempt = None
             if attempt_token is not None:
-                attempt = self._automatic_attempt(db)
-                if not attempt or attempt["token"] != attempt_token or attempt["state"] != "running":
-                    raise RuntimeError("Automatic matching attempt superseded")
-            jobs = [json.loads(r["payload"]) for r in db.execute(
-                "SELECT j.payload FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
-                "WHERE COALESCE(o.observed_at,j.seen)>=?", (now - FRESH_SECONDS,))]
-            jobs = [j for j in jobs if j["active"]]
+                attempt = self._require_automatic_attempt(db, attempt_token)
+            job_rows = db.execute(
+                "SELECT j.payload,o.observed_at FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
+                "WHERE COALESCE(o.observed_at,j.seen) BETWEEN ? AND ?", (now - FRESH_SECONDS, now))
+            jobs = [(json.loads(r["payload"]), r["observed_at"]) for r in job_rows]
+            jobs = [(j, observed) for j, observed in jobs if j["active"]]
             for row in db.execute("SELECT * FROM profiles").fetchall():
                 user, rev, p = row["user"], row["rev"], json.loads(row["payload"])
                 db.execute("DELETE FROM shortlist WHERE user=?", (user,))
@@ -731,17 +870,20 @@ class Store:
                                         (user,)).fetchone()
                 ranked = []
                 dismissed = self.dismissed_jobs(db, user)
-                for j in jobs:
+                for j, observed in jobs:
                     if dismissed.get(j["id"]) == j:
                         continue
                     match = features(p, j)
                     if match:
                         f, base, matched = match
-                        ranked.append((score(base, f, weights), j["id"], j, f, base, matched))
-                ranked.sort(key=lambda x: (-x[0], x[1]))
-                for pos, (s, jid, j, f, base, matched) in enumerate(ranked[:30]):
+                        ranked.append((score(base, f, weights), j["id"], j, f, base, matched, observed))
+                # Only break exact relevance ties. Source observations are not
+                # independently verified; receipt-only timestamps are not comparable.
+                ranked.sort(key=lambda x: (-x[0], x[6] is None,
+                                           -(x[6] or 0), x[1]))
+                for pos, (s, jid, j, f, base, matched, _) in enumerate(ranked[:30]):
                     snapshot = {"job": j, "matched_skills": matched,
-                                "missing_or_unlisted_skills": sorted(set(j["skills"]) - set(p["skills"])),
+                                "missing_or_unlisted_skills": sorted(set(j["skills"]) - set(matched)),
                                 "draft": ("Hello, I'm interested in the " + j["title"] + " position at " +
                                           j["company"] + ". " + ("My relevant skills include " +
                                           ", ".join(matched) + ". " if matched else "") +
@@ -753,14 +895,27 @@ class Store:
                     # Only changed evidence needs a new ID on upgrade. Preserve
                     # previous snapshots and their ratings; never overwrite a
                     # skill-only explanation with newly recognized role evidence.
-                    hyphen_roles = matched_roles(p, j, aliases=False)
-                    if hyphen_roles != matched_roles(p, j, normalize=False):
+                    hyphen_roles = matched_roles(p, j, aliases=False, canonical=False)
+                    if hyphen_roles != matched_roles(p, j, normalize=False, canonical=False):
                         identity.append("role-hyphen-equivalence-v1")
-                    original_alias_roles = matched_roles(p, j, extended_aliases=False)
+                    original_alias_roles = matched_roles(p, j, extended_aliases=False, canonical=False)
                     if original_alias_roles != hyphen_roles:
                         identity.append("role-alias-equivalence-v1")
-                    if [x[5:] for x in f if x.startswith("role:")] != original_alias_roles:
+                    legacy_roles = matched_roles(p, j, canonical=False)
+                    if legacy_roles != original_alias_roles:
                         identity.append("role-alias-equivalence-v2")
+                    prior_canonical_roles = matched_roles(p, j, mark_boundaries=False)
+                    if prior_canonical_roles != legacy_roles:
+                        identity.append("role-canonical-equivalence-v1")
+                    if [x[5:] for x in f if x.startswith("role:")] != prior_canonical_roles:
+                        identity.append("role-mark-boundary-v1")
+                    if matched != sorted(set(p["skills"]) & set(j["skills"])):
+                        identity.append("skill-canonical-equivalence-v1")
+                    counts = skill_scoring_counts(matched, j["skills"])
+                    if counts != (len(matched), len(j["skills"])):
+                        identity.append("distinct-skill-scoring-v1")
+                        snapshot["skill_scoring_counts"] = {
+                            "matched": counts[0], "listed": counts[1]}
                     rid = digest(identity)
                     db.execute("INSERT OR IGNORE INTO recommendations VALUES(?,?,?,?,?,?,?,?,?,?)",
                                (rid, user, jid, rev, dump(f), base, s, version, dump(snapshot), now))
@@ -849,14 +1004,15 @@ class Store:
                     "automatic_matching_attempt": attempt_view}
 
     def _recommendations(self, db, user):
+        now = time.time()
         rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
                           "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
                           "JOIN recommendations r ON r.id=s.rec "
                           "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
                           "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
-                          "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen)>=? "
+                          "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
                           "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
-                          (user, user, time.time()-FRESH_SECONDS))
+                          (user, user, now - FRESH_SECONDS, now))
         dismissed = self.dismissed_jobs(db, user)
         results = []
         for r in rows:
@@ -879,6 +1035,8 @@ class Store:
                            "baseline_score": baseline,
                            "personalization_adjustment": round(final - baseline, 4),
                            "score_kind": "heuristic_relevance_not_probability"}
+            if "skill_scoring_counts" in snapshot:
+                explanation["distinct_skill_scoring"] = snapshot["skill_scoring_counts"]
             observed = r["source_observed_at"]
             freshness = {"basis": "source_reported_observation" if observed is not None else "receipt_only",
                          "timestamp": observed if observed is not None else r["received_at"],
@@ -888,6 +1046,19 @@ class Store:
                             "rating_version": r["rating_version"],
                             "match_explanation": explanation, "source_freshness": freshness})
         return results
+
+    @staticmethod
+    def history_metadata(rec_id, job_id, snapshot, payload):
+        """Bind the displayed identity, not current availability or outcome state."""
+        if snapshot is not None:
+            meta, basis = json.loads(snapshot)["job"], "recommendation_snapshot"
+        elif payload is not None:
+            meta, basis = json.loads(payload), "latest_source_record_not_historical"
+        else:
+            meta, basis = {}, "unavailable"
+        display = {"title": meta.get("title"), "company": meta.get("company"),
+                   "metadata_basis": basis}
+        return {**display, "history_metadata_token": digest([rec_id, job_id, display])}
 
     def recommendation_history(self, user, limit=50, after=None):
         """Bounded, candidate-scoped job history; not an active shortlist."""
@@ -929,25 +1100,21 @@ class Store:
             """, (*args, user, after, after, limit + 1)).fetchall()
             items = []
             for row in rows[:limit]:
-                if row["snapshot"] is not None:
-                    meta = json.loads(row["snapshot"])["job"]
-                    metadata_basis = "recommendation_snapshot"
-                elif row["payload"] is not None:
-                    meta = json.loads(row["payload"])
-                    metadata_basis = "latest_source_record_not_historical"
-                else:
-                    meta, metadata_basis = {}, "unavailable"
-                events = {r["stage"]: r["event_at"] for r in db.execute(
-                    "SELECT o.stage,e.event_at FROM outcomes o "
+                metadata = self.history_metadata(row["id"], row["job"],
+                                                 row["snapshot"], row["payload"])
+                stage_rows = db.execute(
+                    "SELECT o.stage,e.event_at,v.token FROM outcomes o "
                     "LEFT JOIN outcome_event_times e ON e.user=o.user AND e.job=o.job "
-                    "AND e.stage=o.stage WHERE o.user=? AND o.job=? ORDER BY o.stage",
-                    (user, row["job"]))}
+                    "AND e.stage=o.stage JOIN outcome_date_versions v "
+                    "ON v.user=o.user AND v.job=o.job AND v.stage=o.stage "
+                    "WHERE o.user=? AND o.job=? ORDER BY o.stage", (user, row["job"])).fetchall()
+                events = {r["stage"]: r["event_at"] for r in stage_rows}
+                versions = {r["stage"]: r["token"] for r in stage_rows}
                 items.append({"recommendation_id": row["id"], "source_job_id": row["job"],
-                              "title": meta.get("title"), "company": meta.get("company"),
-                              "metadata_basis": metadata_basis, "selected_at": row["selected"],
+                              **metadata, "selected_at": row["selected"],
                               "selection_time_basis": row["basis"],
                               "reported_outcomes": list(events),
-                              "outcome_event_times": events})
+                              "outcome_event_times": events, "outcome_date_versions": versions})
             return {"history": items, "kind": "historical_selections_not_current_vacancies",
                     "next_cursor": rows[limit - 1]["id"] if len(rows) > limit else None}
 
@@ -1389,6 +1556,33 @@ class NoRedirect(HTTPRedirectHandler):
         raise ValueError("Feed redirects disabled")
 
 
+def unique_feed_object(pairs):
+    """Reject ambiguous JSON objects before any request or feed writes."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def bounded_json(raw):
+    """Decode external JSON with a bounded container depth (root is depth one)."""
+    try:
+        data = json.loads(raw, object_pairs_hook=unique_feed_object)
+    except RecursionError as exc:
+        raise ValueError("JSON nesting too deep") from exc
+    stack = [(data, 1)]
+    while stack:
+        value, depth = stack.pop()
+        if isinstance(value, (dict, list)):
+            if depth > MAX_JSON_DEPTH:
+                raise ValueError("JSON nesting too deep")
+            children = value.values() if isinstance(value, dict) else value
+            stack.extend((child, depth + 1) for child in children if isinstance(child, (dict, list)))
+    return data
+
+
 def poll(store, feeds):
     # Commit the start before network or ranking work. A crash leaves an
     # unconfirmed attempt; success is committed with the shortlist.
@@ -1400,13 +1594,22 @@ def poll(store, feeds):
                 with build_opener(NoRedirect()).open(Request(url, headers={"Accept": "application/json"}),
                                                       timeout=10) as response:
                     raw = response.read(MAX_BODY + 1)
-                if len(raw) > MAX_BODY:
-                    raise ValueError("Feed too large")
-                results[source] = store.ingest_report(source, json.loads(raw))
+                    if len(raw) > MAX_BODY:
+                        raise ValueError("Feed too large")
+                    # HTTPResponse.read(amt) can return a valid JSON prefix on
+                    # premature EOF instead of raising IncompleteRead. A known
+                    # Content-Length leaves the unread byte count in length.
+                    if response.length not in (None, 0):
+                        raise ValueError("Incomplete feed response")
+                results[source] = store.ingest_report(
+                    source, bounded_json(raw), attempt_token=token)
+            except SupersededAttempt:
+                raise
             except Exception as exc:
                 # Never log feed contents, URLs, or user data.
                 results[source] = {"error": type(exc).__name__}
         with store.db() as db:
+            store._require_automatic_attempt(db, token)
             db.execute("INSERT INTO state VALUES('feeds',?) ON CONFLICT(key) DO UPDATE "
                        "SET value=excluded.value", (dump(results),))
         store.refresh(feed_results=results, attempt_token=token)
@@ -1441,6 +1644,10 @@ def configuration():
 
 def handler(store, admin, users, interval):
     class Handler(BaseHTTPRequestHandler):
+        # StreamRequestHandler.setup applies this to the accepted socket,
+        # including idle clients and incomplete headers, before dispatch.
+        timeout = 10
+
         def log_message(self, *args):
             pass
 
@@ -1454,10 +1661,20 @@ def handler(store, admin, users, interval):
             self.wfile.write(raw)
 
         def body(self):
-            length = int(self.headers.get("Content-Length", "-1"))
-            if length < 0 or length > MAX_BODY:
+            # This HTTP/1.0 handler supports only one explicit byte length.
+            lengths = self.headers.get_all("Content-Length", [])
+            if self.headers.get_all("Transfer-Encoding") is not None or len(lengths) != 1:
+                raise ValueError("Invalid request framing")
+            raw_length = lengths[0].strip(" \t")
+            if not re.fullmatch(r"[0-9]+", raw_length):
                 raise ValueError("Invalid request size")
-            data = json.loads(self.rfile.read(length))
+            length = int(raw_length)
+            if length > MAX_BODY:
+                raise ValueError("Invalid request size")
+            raw = self.rfile.read(length)
+            if len(raw) != length:
+                raise ValueError("Incomplete request body")
+            data = bounded_json(raw)
             if not isinstance(data, dict):
                 raise ValueError("Expected JSON object")
             return data
@@ -1466,7 +1683,9 @@ def handler(store, admin, users, interval):
             try:
                 if self.path == "/health" and self.command == "GET":
                     last = store.health()["last_cycle"]
-                    fresh = last is not None and time.time() - last < 3 * interval + 120
+                    now = time.time()
+                    # A future cycle after a clock rollback is not proof of readiness.
+                    fresh = last is not None and 0 < last <= now and now - last < 3 * interval + 120
                     return self.reply(200 if fresh else 503, {"healthy": fresh})
                 token = self.headers.get("Authorization", "").removeprefix("Bearer ")
                 if not self.headers.get("Authorization", "").startswith("Bearer ") or not token.isascii():
@@ -1521,6 +1740,8 @@ def handler(store, admin, users, interval):
                         return self.reply(409, {"error": "Rating changed; reopen dismissed ratings"})
                 if route == ("POST", "/feedback/current-rating"):
                     return self.reply(200, store.feedback(user, self.body(), current_rating=True))
+                if route == ("POST", "/feedback/new-outcome"):
+                    return self.reply(200, store.feedback(user, self.body(), new_outcome=True))
                 if route == ("POST", "/feedback/outcome-date"):
                     return self.reply(200, store.feedback(user, self.body(), conditional_date=True))
                 if route == ("POST", "/satisfaction"):
@@ -1542,14 +1763,22 @@ def handler(store, admin, users, interval):
                 self.reply(409, {"error": "Profile changed; reload preferences"})
             except CurrentRatingConflict:
                 self.reply(409, {"error": "Recommendation changed; reopen shortlist"})
+            except OutcomeStageConflict:
+                self.reply(409, {"error": "Stage already reported; reopen history"})
             except OutcomeDateConflict:
                 self.reply(409, {"error": "Outcome date changed; reopen history"})
+            except HistoryMetadataConflict:
+                self.reply(412, {"error": "History metadata changed; reopen history"})
             except StaleInteraction:
                 self.reply(409, {"error": "Survey interaction no longer active"})
             except LookupError:
                 self.reply(404, {"error": "Not found"})
             except (ValueError, TypeError, KeyError, OverflowError):
                 self.reply(400, {"error": "Invalid request"})
+            except TimeoutError:
+                # Let BaseHTTPRequestHandler close the timed-out connection.
+                # Do not attempt a second response on the same socket.
+                raise
             except Exception as exc:
                 print("request failed:", type(exc).__name__, flush=True)
                 self.reply(500, {"error": "Internal error"})
