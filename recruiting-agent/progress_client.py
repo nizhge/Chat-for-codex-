@@ -43,6 +43,8 @@ def progress_lines(status, lang="ru"):
              tr("Отклики (уникальные вакансии)", "Applications (unique jobs)") + f": {applied}",
              tr("Без отмеченного продолжения (не означает отказ)",
                 "No follow-up reported (not a rejection)") + f": {no_followup}"]
+    linked_counts = {}
+    unlinked_counts = {}
     for stage in STAGES:
         row = funnel["among_reported_applications"][stage]
         n = count(row["reported_jobs"])
@@ -50,10 +52,16 @@ def progress_lines(status, lang="ru"):
         unlinked = count(funnel["stage_reports_without_application"][stage])
         if n + missing != applied or n > applied - no_followup:
             raise ValueError("Invalid funnel partition")
+        linked_counts[stage] = n
+        unlinked_counts[stage] = unlinked
         ratio = f"{n}/{applied}" if applied else tr("нет знаменателя", "no denominator")
         lines.append(f"{labels[stage]}: {ratio}; " +
                      tr("без отмеченного отклика", "without a reported application") +
                      f": {unlinked}")
+
+    # Stages overlap, but every application with follow-up must appear in at least one.
+    if sum(linked_counts.values()) < applied - no_followup:
+        raise ValueError("Invalid follow-up coverage")
 
     cohort = section(status["reported_application_cohort"],
                      "candidate_reported_application_event_window")
@@ -69,11 +77,17 @@ def progress_lines(status, lang="ru"):
     lines.append(tr("Зрелые / недавние / без даты / некорректная дата",
                     "Mature / recent / undated / invalid date") +
                  f": {mature} / {recent} / {undated} / {invalid}")
+    mature_coverage = {}
     for stage in ("interview", "offer"):
         row = cohort["among_mature_applications"][stage]
         values = [count(row[k]) for k in CATEGORIES]
         if sum(values) != mature:
             raise ValueError("Invalid cohort partition")
+        reported = mature - values[-1]
+        linked = linked_counts[stage]
+        if not reported <= linked <= reported + applied - mature:
+            raise ValueError("Invalid cohort stage coverage")
+        mature_coverage[stage] = (reported, values[0] + values[1])
         ratio = f"{values[0]}/{mature}" if mature else tr("нет знаменателя", "no denominator")
         lines.append(f"{labels[stage]}: " + tr("в окне", "within window") + f" {ratio}; " +
                      tr("позже / без даты / неверная дата / не отмечено",
@@ -92,6 +106,12 @@ def progress_lines(status, lang="ru"):
         duration = timing["median_applied_to_" + stage + "_seconds"]
         if pairs + missing + reversed_order != total:
             raise ValueError("Invalid timing partition")
+        linked = linked_counts[stage]
+        if total != linked + unlinked_counts[stage]:
+            raise ValueError("Invalid timing stage total")
+        reported, valid = mature_coverage[stage]
+        if not valid <= pairs <= valid + linked - reported:
+            raise ValueError("Invalid timing pair coverage")
         if pairs:
             if type(duration) not in (int, float) or not 0 <= duration <= 253402300799:
                 raise ValueError("Invalid median")

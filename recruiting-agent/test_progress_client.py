@@ -1,4 +1,5 @@
 """Synthetic progress view tests against actual Store output."""
+import copy
 import tempfile
 import unittest
 from pathlib import Path
@@ -85,3 +86,44 @@ class ProgressTests(unittest.TestCase):
                     run_progress(api, "en", lines.append)
                 self.assertEqual(lines, [])
                 api.request.assert_called_once_with("GET", "/status")
+
+    def test_inconsistent_sections_never_display_partial_report(self):
+        with patch("agent.time.time", return_value=1705000000):
+            self.store.ingest("demo", [{"id": str(i), "title": "Product Manager",
+                                       "company": "Synthetic", "url": "https://example.org/" + str(i)}
+                                      for i in (1, 2, 3)])
+            self.store.refresh()
+            recs = {x["job"]["id"]: x["recommendation_id"] for x in self.store.recommendations("a")}
+            for job, stage, stamp in (("demo:1", "applied", 1700000000),
+                                      ("demo:1", "interview", 1700007200),
+                                      ("demo:2", "applied", 1704990000),
+                                      ("demo:3", "offer", None)):
+                data = {"recommendation_id": recs[job], "outcome": stage}
+                if stamp is not None:
+                    data["outcome_at"] = stamp
+                self.store.feedback("a", data)
+            status = self.store.status("a")
+        self.assertTrue(progress_lines(status, "en"))
+        self.assertTrue(progress_lines(status, "ru"))
+        mutations = (
+            ("follow-up coverage", lambda s: s["reported_application_funnel"].update(no_followup_reported=0)),
+            ("cohort stage coverage", lambda s: s["reported_application_cohort"]["among_mature_applications"]
+             ["offer"].update(not_reported=0, within_window=1)),
+            ("timing stage total", lambda s: s["offer_timing"].update(offers_reported=2, missing_event_times=2)),
+            ("timing pair coverage", lambda s: s["interview_timing"].update(
+                paired_interviews=0, missing_event_times=1, median_applied_to_interview_seconds=None)),
+            ("timing pair coverage", lambda s: s["offer_timing"].update(
+                paired_offers=1, missing_event_times=0, median_applied_to_offer_seconds=0)),
+        )
+        for lang in ("en", "ru"):
+            for marker, mutate in mutations:
+                with self.subTest(lang=lang, marker=marker):
+                    malformed = copy.deepcopy(status)
+                    mutate(malformed)
+                    api = Mock()
+                    api.request.return_value = malformed
+                    lines = []
+                    with self.assertRaisesRegex(ValueError, marker):
+                        run_progress(api, lang, lines.append)
+                    self.assertEqual(lines, [])
+                    api.request.assert_called_once_with("GET", "/status")
