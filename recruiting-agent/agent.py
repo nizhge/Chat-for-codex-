@@ -1157,8 +1157,24 @@ class Store:
                     cte + "SELECT 1 FROM ranked WHERE n=1 AND id=?", (*args, after)).fetchone():
                 raise LookupError("History cursor not found")
             rows = db.execute(cte + """
-                SELECT h.*,r.snapshot,j.payload,d.title AS archived_title,d.company AS archived_company
-                FROM ranked h
+                , identity_labels AS (
+                    SELECT e.job,
+                           COALESCE(json_extract(CASE WHEN json_valid(r.snapshot) THEN r.snapshot END,
+                               '$.job.title'),d.title) AS title,
+                           COALESCE(json_extract(CASE WHEN json_valid(r.snapshot) THEN r.snapshot END,
+                               '$.job.company'),d.company) AS company
+                    FROM eligible e
+                    LEFT JOIN recommendations r ON r.id=e.id AND r.user=?
+                    LEFT JOIN outcome_attribution_display d ON d.id=e.id AND d.user=? AND d.job=e.job
+                ), distinct_labels AS (
+                    SELECT DISTINCT job,title,company FROM identity_labels
+                    WHERE typeof(title)='text' AND typeof(company)='text'
+                ), ambiguous_jobs AS (
+                    SELECT job FROM distinct_labels GROUP BY job HAVING COUNT(*)>1
+                )
+                SELECT h.*,r.snapshot,j.payload,d.title AS archived_title,d.company AS archived_company,
+                       a.job IS NOT NULL AS source_identity_ambiguous
+                FROM ranked h LEFT JOIN ambiguous_jobs a ON a.job=h.job
                 LEFT JOIN recommendations r ON r.id=h.id AND r.user=?
                 LEFT JOIN jobs j ON j.id=h.job
                 LEFT JOIN outcome_attribution_display d ON d.id=h.id AND d.user=?
@@ -1166,7 +1182,7 @@ class Store:
                 WHERE h.n=1 AND (? IS NULL OR (h.selected,h.id) <
                     (SELECT selected,id FROM ranked WHERE n=1 AND id=?))
                 ORDER BY h.selected DESC,h.id DESC LIMIT ?
-            """, (*args, user, user, after, after, limit + 1)).fetchall()
+            """, (*args, user, user, user, user, after, after, limit + 1)).fetchall()
             items = []
             for row in rows[:limit]:
                 archived = ({"title": row["archived_title"], "company": row["archived_company"]}
@@ -1185,6 +1201,9 @@ class Store:
                               **metadata, "selected_at": row["selected"],
                               "selection_time_basis": row["basis"],
                               "selection_time_provenance": row["provenance"],
+                              # Distinct recorded labels are evidence of ambiguity,
+                              # not proof that a provider reused the opening ID.
+                              "source_identity_ambiguous": bool(row["source_identity_ambiguous"]),
                               "reported_outcomes": list(events),
                               "outcome_event_times": events, "outcome_date_versions": versions})
             return {"history": items, "kind": "historical_selections_not_current_vacancies",

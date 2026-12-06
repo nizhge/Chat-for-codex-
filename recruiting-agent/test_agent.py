@@ -260,6 +260,30 @@ class RecruitingTests(unittest.TestCase):
                 self.assertIsNone(db.execute("SELECT id FROM outcome_attribution WHERE id=?", (rid,)).fetchone())
             self.assertEqual(restarted.status("alice")["outcomes"], {"applied": 1, "interview": 1})
 
+    def test_history_warns_about_distinct_labels_without_splitting_outcomes(self):
+        self.s.save_profile("alice", self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        old = self.s.recommendations("alice")[0]["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": old, "outcome": "applied"})
+        self.assertFalse(self.s.recommendation_history("alice")["history"][0]["source_identity_ambiguous"])
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [dict(self.j, company="Different synthetic company")])
+        self.s.refresh()
+        for store in (self.s, Store(Path(self.tmp.name) / "data.sqlite")):
+            alice = store.recommendation_history("alice")["history"]
+            self.assertEqual(len(alice), 1)
+            self.assertTrue(alice[0]["source_identity_ambiguous"])
+            self.assertEqual(alice[0]["reported_outcomes"], ["applied"])
+            self.assertEqual(store.status("alice")["outcomes"], {"applied": 1})
+            self.assertFalse(store.recommendation_history("bob")["history"][0]["source_identity_ambiguous"])
+        with self.s.db() as db:
+            db.execute("DELETE FROM recommendations WHERE id=?", (old,))
+        self.assertTrue(self.s.recommendation_history("alice")["history"][0]["source_identity_ambiguous"])
+        with self.s.db() as db:
+            db.execute("DELETE FROM outcome_attribution WHERE id=?", (old,))
+        self.assertFalse(self.s.recommendation_history("alice")["history"][0]["source_identity_ambiguous"])
+
     def test_legacy_snapshot_gets_conservative_outcome_attribution_on_prune(self):
         start = 1700000000
         day = 86400

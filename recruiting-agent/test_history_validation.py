@@ -178,12 +178,33 @@ class HistoryValidationTests(unittest.TestCase):
         self.assertIn("Source job ID: demo:456", output)
         self.assertEqual([call[0] for call in cli.calls], ["GET"])
 
+    def test_changed_source_identity_is_disclosed_before_outcome_selection(self):
+        row = dict(item("a", ["applied"]), source_job_id="demo:one", source_identity_ambiguous=True)
+        payload = response([row])
+        api = FakeAPI(payload)
+        session = ShortlistFeedbackSession(api)
+        view = session.load_history()
+        choice = session.history_action(view["actions"][0]["data"])
+        for result in (view, choice):
+            self.assertIn("grouped by source ID", result["reports"]["en"])
+            self.assertIn("сгруппированы по ID источника", result["reports"]["ru"])
+        output = []
+        cli = FakeAPI(payload)
+        answers = iter(["1", "q"])
+        run_history(cli, "en", ask=lambda _: next(answers), show=output.append)
+        self.assertTrue(any("grouped by source ID" in line for line in output))
+        self.assertEqual([call[0] for call in cli.calls], ["GET"])
+        self.assertEqual([call[0] for call in api.calls], ["GET"])
+        with self.assertRaises(ValueError):
+            page(FakeAPI(response([dict(row, source_identity_ambiguous="false")])))
+
     def test_long_source_references_and_legacy_ids_stay_bounded(self):
         from history_client import STAGES
         rows = []
         for i, key in enumerate("abcdef0123"):
             row = dict(item(key, STAGES), title="😀"*200, company="😀"*200,
                        source_job_id="s"*100 + ":" + "x"*99 + str(i),
+                       source_identity_ambiguous=True,
                        outcome_event_times={stage: 1700000000 for stage in STAGES})
             rows.append(row)
         refs = [history_reference(row, compact=True) for row in rows]

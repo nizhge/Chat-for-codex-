@@ -65,7 +65,16 @@ def history_identity_line(item, lang):
         label = "Метка рекомендации" if ru else "Recommendation ref"
     identity = label + ": " + history_reference(item)
     selection = history_selection_line(item, lang)
-    return identity + ("\n" + selection if selection else "")
+    warning = history_identity_warning(item, lang)
+    return identity + ("\n" + selection if selection else "") + ("\n" + warning if warning else "")
+
+
+def history_identity_warning(item, lang):
+    if not item.get("source_identity_ambiguous"):
+        return ""
+    return ("Менялись название или компания; этапы сгруппированы по ID источника, не по отдельной вакансии."
+            if lang == "ru" else
+            "Title or company changed; stages are grouped by source ID, not individual opening.")
 
 
 def history_selection_line(item, lang):
@@ -117,6 +126,8 @@ def page(api, cursor=None):
                 or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}:[a-zA-Z0-9_.-]{1,100}",
                                     item["source_job_id"])):
             raise ValueError("Invalid source job identity")
+        if "source_identity_ambiguous" in item and type(item["source_identity_ambiguous"]) is not bool:
+            raise ValueError("Invalid source identity ambiguity")
         if "selected_at" in item or "selection_time_basis" in item:
             stamp = item.get("selected_at")
             if (type(stamp) not in (int, float) or not 0 < stamp <= 253402300799
@@ -179,6 +190,8 @@ def telegram_history_page(api, cursor=None, *, include_items=False):
             lines.append("История пуста." if ru else "No historical recommendations.")
         for i, item in enumerate(items, 1):
             marker = "" if item["metadata_basis"] == "recommendation_snapshot" else "*"
+            if item.get("source_identity_ambiguous"):
+                marker += "!"
             lines.append(f"{i}. {short(item.get('title'))} / {short(item.get('company'))}{marker}"
                          f" | Ref: {history_reference(item, compact=True)}")
             dates = item.get("outcome_event_times", {})
@@ -194,6 +207,8 @@ def telegram_history_page(api, cursor=None, *, include_items=False):
                                                "No reported stages."))
         if any(item["metadata_basis"] != "recommendation_snapshot" for item in items):
             lines.append("* Метаданные не исторические." if ru else "* Not historical metadata.")
+        if any(item.get("source_identity_ambiguous") for item in items):
+            lines.append("! " + history_identity_warning({"source_identity_ambiguous": True}, lang))
         if next_cursor is not None:
             lines.append("Есть более ранние записи." if ru else "More historical records exist.")
         if cursor is not None:
@@ -254,9 +269,13 @@ def run_history(api, lang="ru", ask=input, show=print):
             basis = item["metadata_basis"]
             marker = "" if basis == "recommendation_snapshot" else (
                 " [метаданные не исторические]" if ru else " [not historical metadata]")
+            if item.get("source_identity_ambiguous"):
+                marker += " [!]"
             reported = ", ".join(labels[s] for s in item["reported_outcomes"]) or "—"
             show(f"{index}. {safe_text(item.get('title'))} / {safe_text(item.get('company'))}"
                  f"{marker} | {reported} | Ref: {history_reference(item)}")
+        if any(item.get("source_identity_ambiguous") for item in items):
+            show("! " + history_identity_warning({"source_identity_ambiguous": True}, lang))
         choice = ask("Номер вакансии, n — далее, q — выход: " if ru else
                      "Job number, n next, q quit: ").strip().lower()
         if choice == "n" and next_cursor is not None:
