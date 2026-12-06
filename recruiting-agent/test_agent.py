@@ -284,6 +284,50 @@ class RecruitingTests(unittest.TestCase):
             db.execute("DELETE FROM outcome_attribution WHERE id=?", (old,))
         self.assertFalse(self.s.recommendation_history("alice")["history"][0]["source_identity_ambiguous"])
 
+    def test_damaged_history_labels_do_not_hide_other_outcomes(self):
+        from agent import HistoryMetadataConflict
+
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j, dict(self.j, id="two")])
+        self.s.refresh()
+        def history(user="alice"):
+            return {item["source_job_id"]: item
+                    for item in self.s.recommendation_history(user)["history"]}
+
+        original = history()["demo:one"]
+        rid = original["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": rid, "outcome": "applied"})
+        self.s.ingest("demo", [dict(self.j, company="New synthetic company")])
+        with self.s.db() as db:
+            db.execute("UPDATE recommendations SET snapshot=? WHERE id=?", ("{", rid))
+        fallback = history()["demo:one"]
+        self.assertEqual(fallback["metadata_basis"], "latest_source_record_not_historical")
+        self.assertEqual(fallback["company"], "New synthetic company")
+        self.assertEqual(fallback["reported_outcomes"], ["applied"])
+        self.assertEqual(history()["demo:two"]["metadata_basis"], "recommendation_snapshot")
+        self.assertEqual(history("bob")["demo:one"]["company"], self.j["company"])
+        self.assertNotEqual(fallback["history_metadata_token"], original["history_metadata_token"])
+        event = {"recommendation_id": rid, "outcome": "interview"}
+        with self.assertRaises(HistoryMetadataConflict):
+            self.s.feedback("alice", dict(event, expected_history_metadata=original["history_metadata_token"]),
+                            new_outcome=True)
+        self.s.feedback("alice", dict(event, expected_history_metadata=fallback["history_metadata_token"]),
+                        new_outcome=True)
+        with self.s.db() as db:
+            db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", ("{",))
+        missing = history()["demo:one"]
+        self.assertEqual(missing["metadata_basis"], "unavailable")
+        self.assertIsNone(missing["title"])
+        self.assertIsNone(missing["company"])
+        self.assertEqual(missing["reported_outcomes"], ["applied", "interview"])
+        with self.s.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT snapshot FROM recommendations WHERE id=?", (rid,)).fetchone()[0], "{")
+        # An independently retained historical pair is preferred to live labels.
+        archived = {"title": self.j["title"], "company": self.j["company"]}
+        recovered = Store.history_metadata(rid, "demo:one", "{", None, archived)
+        self.assertEqual(recovered["history_metadata_token"], original["history_metadata_token"])
+
     def test_legacy_snapshot_gets_conservative_outcome_attribution_on_prune(self):
         start = 1700000000
         day = 86400

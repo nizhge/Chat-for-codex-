@@ -1109,16 +1109,37 @@ class Store:
     @staticmethod
     def history_metadata(rec_id, job_id, snapshot, payload, archived=None):
         """Bind the displayed identity, not current availability or outcome state."""
-        if snapshot is not None:
-            meta, basis = json.loads(snapshot)["job"], "recommendation_snapshot"
-        elif archived is not None:
-            meta, basis = archived, "recommendation_snapshot"
-        elif payload is not None:
-            meta, basis = json.loads(payload), "latest_source_record_not_historical"
-        else:
-            meta, basis = {}, "unavailable"
-        display = {"title": meta.get("title"), "company": meta.get("company"),
-                   "metadata_basis": basis}
+        def decode(raw, *, nested=False):
+            if raw is None:
+                return None
+            try:
+                value = json.loads(raw)
+            except (ValueError, TypeError, RecursionError):
+                return None
+            return value.get("job") if nested and isinstance(value, dict) else (None if nested else value)
+
+        def labels(value):
+            if not isinstance(value, dict):
+                return None
+            result = {key: value.get(key) for key in ("title", "company")}
+            if any(not isinstance(label, str) or not label.strip() or len(label) > 200
+                   for label in result.values()):
+                return None
+            try:
+                for label in result.values():
+                    label.encode("utf-8")
+            except UnicodeEncodeError:
+                return None
+            return result
+
+        # A damaged snapshot must not make every historical outcome inaccessible.
+        # Never combine labels from different records or present live data as history.
+        meta = labels(decode(snapshot, nested=True)) or labels(archived)
+        basis = "recommendation_snapshot"
+        if meta is None:
+            meta = labels(decode(payload))
+            basis = "latest_source_record_not_historical" if meta is not None else "unavailable"
+        display = {**(meta or {"title": None, "company": None}), "metadata_basis": basis}
         return {**display, "history_metadata_token": digest([rec_id, job_id, display])}
 
     def recommendation_history(self, user, limit=50, after=None):
