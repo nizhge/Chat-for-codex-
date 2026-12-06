@@ -392,6 +392,14 @@ CREATE TABLE IF NOT EXISTS model_history(user TEXT NOT NULL, rev TEXT NOT NULL, 
 CREATE TABLE IF NOT EXISTS outcome_event_times(
   user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, event_at INTEGER NOT NULL,
   PRIMARY KEY(user,job,stage));
+-- Keep event dates tied to the stage lifetime, including legacy writers.
+-- Separate triggers also install on databases with existing version triggers.
+CREATE TRIGGER IF NOT EXISTS outcome_event_time_stage_insert AFTER INSERT ON outcomes BEGIN
+  DELETE FROM outcome_event_times WHERE user=NEW.user AND job=NEW.job AND stage=NEW.stage;
+END;
+CREATE TRIGGER IF NOT EXISTS outcome_event_time_stage_delete AFTER DELETE ON outcomes BEGIN
+  DELETE FROM outcome_event_times WHERE user=OLD.user AND job=OLD.job AND stage=OLD.stage;
+END;
 -- Tokens survive clearing a date and rotate on legacy writes too.
 CREATE TABLE IF NOT EXISTS outcome_date_versions(
   user TEXT NOT NULL, job TEXT NOT NULL, stage TEXT NOT NULL, token TEXT NOT NULL,

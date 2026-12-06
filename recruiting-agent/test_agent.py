@@ -1821,6 +1821,58 @@ class RecruitingTests(unittest.TestCase):
             check("alice", 1, 0, 30)
             check("bob", 1, 0, 50)
 
+    def test_outcome_stage_lifecycle_clears_dates_even_for_legacy_writers(self):
+        now = 1705000000
+        with self.s.db() as db:
+            # Simulate an older schema, including valid dates and an orphan.
+            for action in ("insert", "delete"):
+                db.execute("DROP TRIGGER outcome_event_time_stage_" + action)
+            keys = [("alice", "demo:one", "interview"),
+                    ("alice", "demo:one", "applied"),
+                    ("bob", "demo:one", "interview"),
+                    ("alice", "demo:two", "interview")]
+            for key in keys:
+                db.execute("INSERT INTO outcomes VALUES(?,?,?,?)", (*key, now))
+                db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?)", (*key, now - 10))
+            orphan = ("alice", "demo:orphan", "offer")
+            db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?)", (*orphan, now - 20))
+
+        reopened = Store(Path(self.tmp.name) / "data.sqlite")
+        key = keys[0]
+        where = " WHERE user=? AND job=? AND stage=?"
+
+        def date(db, key):
+            row = db.execute("SELECT event_at FROM outcome_event_times" + where, key).fetchone()
+            return row[0] if row else None
+
+        def version(db, key):
+            row = db.execute("SELECT token FROM outcome_date_versions" + where, key).fetchone()
+            return row[0] if row else None
+
+        with reopened.db() as db:
+            original = version(db, key)
+            self.assertIsNotNone(original)
+            self.assertEqual(date(db, key), now - 10)
+            db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)", (*key, now))
+            self.assertEqual(date(db, key), now - 10)
+            self.assertEqual(version(db, key), original)
+            db.execute("DELETE FROM outcomes" + where, key)
+            self.assertIsNone(date(db, key))
+            self.assertIsNone(version(db, key))
+            db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)", (*key, now))
+            self.assertIsNone(date(db, key))
+            self.assertNotEqual(version(db, key), original)
+            db.execute("INSERT OR IGNORE INTO outcomes VALUES(?,?,?,?)", (*orphan, now))
+            self.assertIsNone(date(db, orphan))
+            for other in keys[1:]:
+                self.assertEqual(date(db, other), now - 10)
+            db.execute("INSERT INTO outcome_event_times VALUES(?,?,?,?)", (*key, now - 5))
+
+        with Store(Path(self.tmp.name) / "data.sqlite").db(readonly=True) as db:
+            self.assertEqual(date(db, key), now - 5)
+            self.assertIsNone(date(db, orphan))
+            self.assertEqual(db.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
     def test_outcome_date_validation_and_legacy_database(self):
         self.s.save_profile("alice", self.p)
         self.s.ingest("demo", [self.j])
