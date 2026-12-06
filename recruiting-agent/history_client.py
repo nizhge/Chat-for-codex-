@@ -46,8 +46,11 @@ def safe_text(value):
 
 
 def history_reference(item, *, compact=False):
-    """Source job identity (legacy: recommendation ID), never a credential."""
-    key = item.get("source_job_id", item["recommendation_id"])
+    """Source identity, or a bounded display-only reference for legacy rows."""
+    if "source_job_id" not in item:
+        # Keep the internal recommendation/cursor ID out of displayed messages.
+        return "rec-" + hashlib.sha256(item["recommendation_id"].encode("ascii")).hexdigest()[:16]
+    key = item["source_job_id"]
     if compact and len(key) > 24:
         # Stable bounded visual hint; the selected view shows the exact ID.
         return key[:10] + "…" + hashlib.sha256(key.encode("ascii")).hexdigest()[:12]
@@ -59,7 +62,7 @@ def history_identity_line(item, lang):
     if "source_job_id" in item:
         label = "ID вакансии в источнике" if ru else "Source job ID"
     else:
-        label = "ID рекомендации" if ru else "Recommendation ID"
+        label = "Метка рекомендации" if ru else "Recommendation ref"
     return label + ": " + history_reference(item)
 
 
@@ -130,7 +133,7 @@ def telegram_history_page(api, cursor=None, *, include_items=False):
 
     def short(value):
         text = safe_text(value)
-        return text if len(text) <= 24 else text[:23] + "…"
+        return text if len(text) <= 32 else text[:31] + "…"
 
     reports = {}
     for lang in ("ru", "en"):

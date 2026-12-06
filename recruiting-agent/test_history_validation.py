@@ -194,11 +194,21 @@ class HistoryValidationTests(unittest.TestCase):
             self.assertLessEqual(len(report.encode("utf-16-le")) // 2, 4096)
             self.assertTrue(all(ref in report for ref in refs))
         legacy = item("a")
-        self.assertEqual(history_reference(legacy), "a"*64)
+        legacy_ref = history_reference(legacy)
+        self.assertRegex(legacy_ref, r"^rec-[0-9a-f]{16}$")
+        self.assertEqual(legacy_ref, history_reference(legacy, compact=True))
+        self.assertNotEqual(legacy_ref, history_reference(item("b")))
         session = ShortlistFeedbackSession(FakeAPI(response([legacy])))
         view = session.load_history()
         choice = session.history_action(view["actions"][0]["data"])
-        self.assertIn("Recommendation ID: " + "a"*64, choice["reports"]["en"])
+        confirm = session.history_action(choice["actions"][2]["data"])
+        for result in (view, choice, confirm):
+            for report in result["reports"].values():
+                self.assertNotIn("a"*64, report)
+                self.assertIn(legacy_ref, report)
+            self.assertTrue(all("a"*64 not in button["data"] for button in result["actions"]))
+        self.assertIn("Recommendation ref: " + legacy_ref, choice["reports"]["en"])
+        self.assertIn("Метка рекомендации: " + legacy_ref, choice["reports"]["ru"])
 
     def test_distinct_continuations_remain_available(self):
         first = response([item("a")], "a"*64)
