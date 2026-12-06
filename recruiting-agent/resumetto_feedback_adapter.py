@@ -10,7 +10,7 @@ import threading
 import time
 from urllib.error import HTTPError
 
-from history_client import safe_text, telegram_history_page
+from history_client import STAGES, STAGES_RU, safe_text, telegram_history_page
 from profile_client import snapshot
 from profile_actions import ProfileActions
 from progress_client import progress_lines
@@ -29,6 +29,7 @@ ACTIONS = {
 RETRACT = "retract"
 DISMISSED_OPEN = "raf:dismissed:open"
 HISTORY_NEXT = re.compile(r"raf:history:next:[0-9a-f]{24}")
+HISTORY_ACTION = re.compile(r"raf:history:(pick|stage|confirm|cancel):[0-9a-f]{24}")
 CALLBACK = re.compile(r"raf:([a-z_]+):([0-9a-f]{24})")
 HEX = re.compile(r"[0-9a-f]{64}")
 STATES = ("ready", "profile_required", "paused", "awaiting_refresh", "no_current_matches")
@@ -79,6 +80,8 @@ class ShortlistFeedbackSession:
         self._pending = {}
         self._expires = 0
         self._history_next = None
+        self._history_actions = {}
+        self._history_expires = 0
         self.profile_actions = ProfileActions(api, clock=clock)
 
     def clear(self):
@@ -86,6 +89,7 @@ class ShortlistFeedbackSession:
         with self._lock:
             self._pending.clear()
             self._history_next = None
+            self._history_actions.clear()
 
     def load(self):
         """Explicitly open current agent cards; supersede the preceding view."""
@@ -148,8 +152,9 @@ class ShortlistFeedbackSession:
             # Starting over or consuming a valid button supersedes the old page.
             # A failed read never implicitly restarts or retries.
             self._history_next = None
+            self._history_actions.clear()
             try:
-                reports, next_cursor = telegram_history_page(self._api, cursor)
+                reports, next_cursor, items = telegram_history_page(self._api, cursor, include_items=True)
             except HTTPError as exc:
                 status = exc.code
                 exc.close()
@@ -162,7 +167,73 @@ class ShortlistFeedbackSession:
                 if next_button == callback:
                     raise ValueError("History callback collision")
                 self._history_next = (next_button, next_cursor, self._clock() + 600)
-            return {"status": "history", "reports": reports, "next": next_button}
+            self._history_expires = self._clock() + 600
+            buttons = []
+            for index, item in enumerate(items, 1):
+                if any(stage not in item["reported_outcomes"] for stage in STAGES):
+                    buttons.append(self._history_button("pick", item, None,
+                        f"{index}. Отметить этап", f"{index}. Report stage"))
+            return {"status": "history", "reports": reports, "next": next_button,
+                    "actions": buttons}
+
+    def _history_button(self, kind, item, stage, ru, en):
+        """Caller holds the session lock; no recommendation ID in callback."""
+        data = "raf:history:" + kind + ":" + secrets.token_hex(12)
+        if data in self._history_actions:
+            raise ValueError("History action collision")
+        self._history_actions[data] = (kind, item, stage)
+        return {"data": data, "ru": ru, "en": en}
+
+    def history_action(self, callback):
+        """Explicit new-stage confirmation; event time remains unknown."""
+        with self._lock:
+            if self._clock() >= self._history_expires:
+                self._history_actions.clear()
+            pending = self._history_actions.get(callback)
+            if pending is None:
+                return {"status": "reopen_history"}
+            kind, item, stage = pending
+            self._history_actions.clear()
+            self._history_next = None
+            if kind == "cancel":
+                return {"status": "history_cancelled"}
+            # Show the full bounded metadata for review, not just the page abbreviation.
+            subject = safe_text(item.get("title")) + " / " + safe_text(item.get("company"))
+            if item["metadata_basis"] != "recommendation_snapshot":
+                subject += " *"
+            if kind == "pick":
+                buttons = [self._history_button("stage", item, s, ru, s)
+                           for s, ru in zip(STAGES, STAGES_RU)
+                           if s not in item["reported_outcomes"]]
+                buttons.append(self._history_button("cancel", item, None, "Отмена", "Cancel"))
+                return {"status": "history_choice", "next": None, "actions": buttons,
+                        "reports": {"ru": subject + ("\n* Метаданные не исторические." if subject.endswith(" *") else "") +
+                                    "\nВыберите новый этап.",
+                                    "en": subject + ("\n* Not historical metadata." if subject.endswith(" *") else "") +
+                                    "\nSelect a new stage."}}
+            if kind == "stage":
+                ru_stage = STAGES_RU[STAGES.index(stage)]
+                buttons = [self._history_button("confirm", item, stage, "Подтвердить", "Confirm"),
+                           self._history_button("cancel", item, stage, "Отмена", "Cancel")]
+                return {"status": "history_confirm", "next": None, "actions": buttons,
+                        "reports": {"ru": subject + ("\n* Метаданные не исторические." if item["metadata_basis"] != "recommendation_snapshot" else "") + "\nЭтап: " + ru_stage +
+                                    "\nДата события неизвестна. Подтвердите запись со своих слов.",
+                                    "en": subject + ("\n* Not historical metadata." if item["metadata_basis"] != "recommendation_snapshot" else "") + "\nStage: " + stage +
+                                    "\nEvent date unknown. Confirm your self-reported event."}}
+            if kind != "confirm":
+                return {"status": "invalid"}
+            try:
+                result = self._api.request("POST", "/feedback/new-outcome",
+                    {"recommendation_id": item["recommendation_id"], "outcome": stage})
+                return {"status": "history_saved" if result.get("accepted") is True
+                        else "history_unconfirmed"}
+            except HTTPError as exc:
+                status = exc.code
+                exc.close()
+                return {"status": "reopen_history" if status in (404, 409)
+                        else "history_unconfirmed"}
+            except (Exception, KeyboardInterrupt):
+                return {"status": "history_unconfirmed"}
 
     def load_profile(self):
         """Explicit read only; never expose the version or candidate credential."""

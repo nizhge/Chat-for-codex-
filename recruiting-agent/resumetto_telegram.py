@@ -6,7 +6,7 @@ The host supplies a trusted bridge and its authoritative consent-aware resolver.
 """
 import re
 
-from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, HISTORY_NEXT, RETRACT, STATES
+from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, HISTORY_ACTION, HISTORY_NEXT, RETRACT, STATES
 from shortlist_client import attempt_labels, cycle_labels, display_url
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
@@ -47,6 +47,11 @@ STATUS = {
                "This button is stale. Reopen /agent_matches."),
     "reopen_history": ("История изменилась или кнопка устарела. Откройте /agent_matches history.",
                        "History changed or the button expired. Reopen /agent_matches history."),
+    "history_saved": ("Этап сохранён со слов кандидата, дата неизвестна. Откройте /agent_matches history.",
+                      "Candidate-reported stage saved, date unknown. Reopen /agent_matches history."),
+    "history_cancelled": ("Отменено. Ничего не сохранено.", "Cancelled. Nothing was saved."),
+    "history_unconfirmed": ("Сохранение не подтверждено. Проверьте /agent_matches history; повторной отправки не было.",
+                            "Save unconfirmed. Check /agent_matches history; no write was retried."),
     "reopen_survey": ("Кнопка опроса устарела. Откройте /agent_matches survey заново.",
                       "This survey button is stale. Reopen /agent_matches survey."),
     "reopen_dismissed": ("Кнопка устарела. Откройте /agent_matches undo заново.",
@@ -420,7 +425,7 @@ class TelegramFeedbackHandlers:
         await self._open_page(message, identity, page)
 
     async def _history_result(self, message, result):
-        if not isinstance(result, dict) or result.get("status") != "history":
+        if not isinstance(result, dict) or result.get("status") not in ("history", "history_choice", "history_confirm"):
             await self._status(message, result)
             return
         try:
@@ -430,9 +435,19 @@ class TelegramFeedbackHandlers:
                     or (next_button is not None and (not isinstance(next_button, str)
                         or not HISTORY_NEXT.fullmatch(next_button)))):
                 raise ValueError("Invalid history view")
-            keyboard = None if next_button is None else self.markup([[self.button(
+            rows = [] if next_button is None else [[self.button(
                 "Более ранние записи" if self.lang == "ru" else "Earlier records",
-                callback_data=next_button)]])
+                callback_data=next_button)]]
+            actions = result["actions"]
+            if not isinstance(actions, list) or len(actions) > 10:
+                raise ValueError("Invalid history actions")
+            for action in actions:
+                data, label = action["data"], action[self.lang]
+                if (not isinstance(data, str) or not HISTORY_ACTION.fullmatch(data)
+                        or not isinstance(label, str) or not label.strip() or len(label) > 64):
+                    raise ValueError("Invalid history action")
+                rows.append([self.button(label, callback_data=data)])
+            keyboard = self.markup(rows) if rows else None
         except (ValueError, TypeError, KeyError, AttributeError):
             await self._status(message, {"status": "unavailable"})
             return

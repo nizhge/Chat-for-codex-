@@ -694,7 +694,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn("offer: unknown", text)
             self.assertNotIn(rec, text)
             self.assertNotIn("https://example.org", text)
-            self.assertIsNone(m.reply_text.call_args.kwargs["reply_markup"])
+            self.assertEqual(m.reply_text.call_args.kwargs["reply_markup"][0][0]["text"], "1. Report stage")
             self.assertIsNone(m.reply_text.call_args.kwargs["parse_mode"])
             h_ru = TelegramFeedbackHandlers(bridge, lang="ru", button=button, markup=list)
             u, m = update(actor=2)
@@ -791,7 +791,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             u.callback_query.answer.assert_awaited_once()
             self.assertIn("Earlier synthetic selection", m.reply_text.call_args.args[0])
             self.assertNotIn("First synthetic selection", m.reply_text.call_args.args[0])
-            self.assertIsNone(m.reply_text.call_args.kwargs["reply_markup"])
+            self.assertEqual(m.reply_text.call_args.kwargs["reply_markup"][0][0]["text"], "1. Report stage")
             self.assertEqual(request.call_args.args, ("GET", path + "&after=" + cursor))
             u, m = update(callback=token)
             await h.callback(u, None)
@@ -833,6 +833,117 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             await h.callback(u, None)
             self.assertIn("No authorized link", m.reply_text.call_args.args[0])
             self.assertEqual(request.call_count, 6)
+
+    async def test_history_new_stage_explicit_confirmation_unknown_date(self):
+        api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
+        other = CandidateAPI("http://127.0.0.1:8765", "b"*32)
+        grants = {1: BindingGrant(1, "a"*64, api), 2: BindingGrant(2, "b"*64, other)}
+        resolver = LinkedCandidateResolver(grants.get)
+        h = self.handlers(AsyncFeedbackBridge(resolver, enabled=True))
+        rid = "c"*64
+        payload = {"kind": "historical_selections_not_current_vacancies", "next_cursor": None,
+                   "history": [{"recommendation_id": rid, "title": "Synthetic role",
+                                "company": "Example", "metadata_basis": "recommendation_snapshot",
+                                "reported_outcomes": ["applied"]}]}
+        path = "/recommendations/history?limit=10"
+        def response(method, url, data=None):
+            if method == "GET":
+                self.assertEqual(url, path)
+                return payload
+            self.assertEqual((method, url, data), ("POST", "/feedback/new-outcome",
+                             {"recommendation_id": rid, "outcome": "interview"}))
+            return {"accepted": True}
+        async def click(token, actor=1, chat_type="private"):
+            u, m = update(actor=actor, callback=token, chat_type=chat_type)
+            await h.callback(u, None)
+            return m
+        def action(m, label):
+            return next(b["callback_data"] for row in m.reply_text.call_args.kwargs["reply_markup"]
+                        for b in row if b["text"] == label)
+        async def preview():
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            pick = action(m, "1. Report stage")
+            self.assertNotIn(rid, pick)
+            m = await click(pick)
+            self.assertNotIn("applied", [b["text"] for row in m.reply_text.call_args.kwargs["reply_markup"]
+                                         for b in row])
+            m = await click(action(m, "interview"))
+            self.assertIn("Synthetic role", m.reply_text.call_args.args[0])
+            self.assertIn("Event date unknown", m.reply_text.call_args.args[0])
+            self.assertNotIn(rid, m.reply_text.call_args.args[0])
+            return action(m, "Confirm"), action(m, "Cancel")
+        with patch.object(api, "request", side_effect=response) as request, patch.object(other, "request") as foreign:
+            confirm, cancel = await preview()
+            request.assert_called_once_with("GET", path)
+            await click(confirm, actor=2)
+            await click(confirm, chat_type="group")
+            foreign.assert_not_called()
+            request.assert_called_once_with("GET", path)
+            m = await click(cancel)
+            self.assertIn("Nothing was saved", m.reply_text.call_args.args[0])
+            await click(confirm)
+            self.assertEqual(request.call_count, 1)
+            confirm, _ = await preview()
+            m = await click(confirm)
+            self.assertIn("stage saved", m.reply_text.call_args.args[0])
+            self.assertEqual(request.call_count, 3)
+            await click(confirm)
+            self.assertEqual(request.call_count, 3)
+            confirm, _ = await preview()
+            request.side_effect = HTTPError(path, 409, "already reported", {}, None)
+            m = await click(confirm)
+            self.assertIn("Reopen /agent_matches history", m.reply_text.call_args.args[0])
+            await click(confirm)
+            self.assertEqual(request.call_count, 5)
+            request.side_effect = response
+            confirm, _ = await preview()
+            session = resolver(1).session
+            with patch.object(session, "_clock", return_value=session._clock() + 601):
+                await click(confirm)
+            self.assertEqual(request.call_count, 6)
+            confirm, _ = await preview()
+            grants.pop(1)
+            await click(confirm)
+            self.assertEqual(request.call_count, 7)
+
+    async def test_http_history_new_stage_preserves_unknown_date_and_scope(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        store = Store(Path(tmp.name) / "db.sqlite", "synthetic")
+        for actor in ("a", "b"):
+            store.save_profile(actor, {"roles": ["product manager"]})
+        store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                              "company": "Synthetic", "url": "https://example.org/job"}])
+        store.refresh()
+        server = ThreadingHTTPServer(("127.0.0.1", 0),
+                                     handler(store, "z"*32, {"a": "a"*32, "b": "b"*32}, 300))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        def stop():
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+        self.addCleanup(stop)
+        api = CandidateAPI(f"http://127.0.0.1:{server.server_port}", "a"*32)
+        resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "a"*64, api)
+                                           if actor == 1 else None)
+        h = TelegramFeedbackHandlers(AsyncFeedbackBridge(resolver, enabled=True),
+                                     lang="ru", button=button, markup=list)
+        u, m = update()
+        await h.open(u, Obj(args=["history"]))
+        for label in ("1. Отметить этап", "Интервью", "Подтвердить"):
+            token = next(b["callback_data"] for row in m.reply_text.call_args.kwargs["reply_markup"]
+                         for b in row if b["text"] == label)
+            u, m = update(callback=token)
+            await h.callback(u, None)
+            if label != "Подтвердить":
+                self.assertFalse(store.status("a")["outcomes"].get("interview"))
+        self.assertIn("Этап сохранён", m.reply_text.call_args.args[0])
+        self.assertEqual(store.status("a")["outcomes"].get("interview"), 1)
+        self.assertFalse(store.status("b")["outcomes"].get("interview"))
+        history = store.recommendation_history("a")["history"]
+        self.assertIsNone(history[0]["outcome_event_times"]["interview"])
 
     async def test_progress_invalid_payload_never_renders_partial_report(self):
         api = CandidateAPI("http://127.0.0.1:8765", "a"*32)

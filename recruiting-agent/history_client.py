@@ -55,7 +55,7 @@ def page(api, cursor=None):
     return items, next_cursor
 
 
-def telegram_history_page(api, cursor=None):
+def telegram_history_page(api, cursor=None, *, include_items=False):
     """One validated page; the continuation stays in the authorized session."""
     items, next_cursor = page(api, cursor)
     if len({item["recommendation_id"] for item in items}) != len(items):
@@ -99,13 +99,13 @@ def telegram_history_page(api, cursor=None):
         if cursor is not None:
             lines.append("К началу: /agent_matches history." if ru else
                          "Back to the start: /agent_matches history.")
-        lines.append("Для изменения этапов: history_client.py." if ru else
-                     "To edit stages: history_client.py.")
+        lines.append("Для точных дат: history_client.py." if ru else
+                     "For exact dates: history_client.py.")
         report = "\n".join(lines)
         if len(report.encode("utf-16-le")) // 2 > 4096:
             raise ValueError("History exceeds Telegram limit")
         reports[lang] = report
-    return reports, next_cursor
+    return (reports, next_cursor, items) if include_items else (reports, next_cursor)
 
 
 def telegram_history_reports(api):
