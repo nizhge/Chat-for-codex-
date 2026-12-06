@@ -49,6 +49,10 @@ STATUS = {
                        "History changed or the button expired. Reopen /agent_matches history."),
     "history_saved": ("Этап сохранён со слов кандидата, дата неизвестна. Откройте /agent_matches history.",
                       "Candidate-reported stage saved, date unknown. Reopen /agent_matches history."),
+    "history_dated_saved": ("Этап и дата сохранены со слов кандидата. Откройте /agent_matches history.",
+                            "Candidate-reported stage and date saved. Reopen /agent_matches history."),
+    "history_invalid_date": ("Некорректное время. Укажите прошедшее время с UTC-смещением. Ничего не сохранено.",
+                             "Invalid event time. Specify a past time with UTC offset. Nothing was saved."),
     "history_cancelled": ("Отменено. Ничего не сохранено.", "Cancelled. Nothing was saved."),
     "history_unconfirmed": ("Сохранение не подтверждено. Проверьте /agent_matches history; повторной отправки не было.",
                             "Save unconfirmed. Check /agent_matches history; no write was retried."),
@@ -353,6 +357,11 @@ class TelegramFeedbackHandlers:
         if identity is None or getattr(update, "callback_query", None) is not None:
             return
         args = getattr(context, "args", None)
+        if (isinstance(args, list) and len(args) == 3 and args[0] == "date"
+                and all(isinstance(arg, str) for arg in args)):
+            result = await self.bridge.preview_history_date(**identity, token=args[1], raw=args[2])
+            await self._history_result(message, result)
+            return
         if args == ["history"]:
             await self._history_result(message, await self.bridge.open_history(**identity))
             return

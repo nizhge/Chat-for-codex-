@@ -99,8 +99,8 @@ def telegram_history_page(api, cursor=None, *, include_items=False):
         if cursor is not None:
             lines.append("К началу: /agent_matches history." if ru else
                          "Back to the start: /agent_matches history.")
-        lines.append("Для точных дат: history_client.py." if ru else
-                     "For exact dates: history_client.py.")
+        lines.append("Для исправления ранее указанных дат: history_client.py." if ru else
+                     "To correct previously reported dates: history_client.py.")
         report = "\n".join(lines)
         if len(report.encode("utf-16-le")) // 2 > 4096:
             raise ValueError("History exceeds Telegram limit")

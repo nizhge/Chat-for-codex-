@@ -64,6 +64,8 @@ class AsyncFeedbackBridge:
             if callback == SETTINGS_OPEN:
                 return binding.session.profile_actions.open()
             if isinstance(callback, tuple):
+                if len(callback) == 3 and callback[0] == "history_date":
+                    return binding.session.preview_history_date(callback[1], callback[2])
                 field, raw = callback
                 return binding.session.profile_actions.preview_terms(field, raw)
             if HISTORY_NEXT.fullmatch(callback):
@@ -121,6 +123,14 @@ class AsyncFeedbackBridge:
     async def open_history(self, *, actor_id, chat_id, chat_type):
         """Explicit candidate-scoped read with the shared private-chat gate."""
         return await self._run(actor_id, chat_id, chat_type, HISTORY_OPEN)
+
+    async def preview_history_date(self, *, actor_id, chat_id, chat_type, token, raw):
+        """Explicit command, no write until a fresh confirmation."""
+        if (not isinstance(token, str) or len(token) > 64
+                or not HISTORY_ACTION.fullmatch(token)
+                or not token.startswith("raf:history:confirm:")):
+            return {"status": "invalid"}
+        return await self._run(actor_id, chat_id, chat_type, ("history_date", token, raw))
 
     async def open_profile(self, *, actor_id, chat_id, chat_type):
         """Explicit candidate-scoped profile read under the shared authorization gate."""

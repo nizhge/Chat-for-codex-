@@ -945,6 +945,64 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         history = store.recommendation_history("a")["history"]
         self.assertIsNone(history[0]["outcome_event_times"]["interview"])
 
+    async def test_history_explicit_date_bound_to_preview_and_candidate(self):
+        api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
+        other = CandidateAPI("http://127.0.0.1:8765", "b"*32)
+        grants = {1: BindingGrant(1, "a"*64, api), 2: BindingGrant(2, "b"*64, other)}
+        resolver = LinkedCandidateResolver(grants.get)
+        h = self.handlers(AsyncFeedbackBridge(resolver, enabled=True))
+        rid = "c"*64
+        payload = {"kind": "historical_selections_not_current_vacancies", "next_cursor": None,
+                   "history": [{"recommendation_id": rid, "title": "Synthetic role",
+                                "company": "Example", "metadata_basis": "recommendation_snapshot",
+                                "reported_outcomes": []}]}
+        path = "/recommendations/history?limit=10"
+
+        def action(m, label):
+            return next(b["callback_data"] for row in m.reply_text.call_args.kwargs["reply_markup"]
+                        for b in row if b["text"] == label)
+
+        async def click(token):
+            u, m = update(callback=token)
+            await h.callback(u, None)
+            return m
+
+        async def date(token, raw, actor=1, chat_type="private"):
+            u, m = update(actor=actor, chat_type=chat_type)
+            await h.open(u, Obj(args=["date", token, raw]))
+            return m
+
+        with patch.object(api, "request", side_effect=[payload, {"accepted": True}]) as request, \
+                patch.object(other, "request") as foreign:
+            u, m = update()
+            await h.open(u, Obj(args=["history"]))
+            m = await click(action(m, "1. Report stage"))
+            m = await click(action(m, "interview"))
+            old = action(m, "Confirm")
+            self.assertIn("/agent_matches date " + old, m.reply_text.call_args.args[0])
+            self.assertNotIn(rid, m.reply_text.call_args.args[0])
+            raw = "2024-01-01T12:00+03:00"
+            await date(old, raw, actor=2)
+            await date(old, raw, chat_type="group")
+            foreign.assert_not_called()
+            for bad in ("2024-01-01T12:00+02:60", "2099-01-01T12:00Z", "2024-01-01"):
+                invalid = await date(old, bad)
+                self.assertIn("Invalid event time", invalid.reply_text.call_args.args[0])
+            request.assert_called_once_with("GET", path)
+            dated = await date(old, raw)
+            self.assertIn("2024-01-01T09:00:00+00:00", dated.reply_text.call_args.args[0])
+            fresh = action(dated, "Confirm")
+            self.assertNotEqual(old, fresh)
+            await click(old)
+            await date(old, raw)
+            request.assert_called_once_with("GET", path)
+            result = await click(fresh)
+            self.assertIn("stage and date saved", result.reply_text.call_args.args[0])
+            self.assertEqual(request.call_args.args, ("POST", "/feedback/new-outcome",
+                {"recommendation_id": rid, "outcome": "interview", "outcome_at": 1704099600}))
+            await click(fresh)
+            self.assertEqual(request.call_count, 2)
+
     async def test_progress_invalid_payload_never_renders_partial_report(self):
         api = CandidateAPI("http://127.0.0.1:8765", "a"*32)
         resolver = LinkedCandidateResolver(lambda actor: BindingGrant(actor, "b"*64, api))
