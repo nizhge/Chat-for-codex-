@@ -14,6 +14,28 @@ STAGES_RU = ("Отклик", "Ответ", "Интервью", "Оффер", "О
 KIND = "historical_selections_not_current_vacancies"
 
 
+class HistoryTraversalError(ValueError):
+    pass
+
+
+class HistoryTraversal:
+    """Bounded, in-memory identity set for one explicit history traversal."""
+    MAX_ITEMS = 10_000
+
+    def __init__(self):
+        self._ids = set()
+        self._jobs = set()
+
+    def accept(self, items):
+        ids = {item["recommendation_id"] for item in items}
+        jobs = {item["source_job_id"] for item in items if "source_job_id" in item}
+        if (self._ids & ids or self._jobs & jobs
+                or len(self._ids) + len(ids) > self.MAX_ITEMS):
+            raise HistoryTraversalError("History traversal changed or exceeded its bound")
+        self._ids.update(ids)
+        self._jobs.update(jobs)
+
+
 def safe_text(value):
     """Source metadata is untrusted terminal text, never instructions or links."""
     if not isinstance(value, str) or not value:
@@ -45,6 +67,10 @@ def page(api, cursor=None):
                 or item.get("metadata_basis") not in (
                     "recommendation_snapshot", "latest_source_record_not_historical", "unavailable")):
             raise ValueError("Invalid history item")
+        if "source_job_id" in item and (not isinstance(item["source_job_id"], str)
+                or not re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}:[a-zA-Z0-9_.-]{1,100}",
+                                    item["source_job_id"])):
+            raise ValueError("Invalid source job identity")
         if "outcome_event_times" in item:
             dates = item["outcome_event_times"]
             if (not isinstance(dates, dict) or set(dates) != set(item["reported_outcomes"])
@@ -61,6 +87,9 @@ def page(api, cursor=None):
     ids = {item["recommendation_id"] for item in items}
     if len(ids) != len(items):
         raise ValueError("Duplicate history item")
+    jobs = [item["source_job_id"] for item in items if "source_job_id" in item]
+    if len(set(jobs)) != len(jobs):
+        raise ValueError("Duplicate history job")
     if cursor is not None and cursor in ids:
         raise ValueError("History page repeats its cursor")
     if any(len(set(item["reported_outcomes"])) != len(item["reported_outcomes"])
@@ -142,11 +171,17 @@ def run_history(api, lang="ru", ask=input, show=print):
     ru = lang == "ru"
     labels = dict(zip(STAGES, STAGES_RU if ru else STAGES))
     cursor = None
+    traversal = HistoryTraversal()
     show("История рекомендаций — не список актуальных вакансий." if ru else
          "Recommendation history — not a list of current vacancies.")
     while True:
         try:
             items, next_cursor = page(api, cursor)
+            traversal.accept(items)
+        except HistoryTraversalError:
+            show("История изменилась или превышен предел просмотра. Откройте её заново." if ru else
+                 "History changed or browsing limit reached. Reopen history.")
+            return
         except HTTPError as exc:
             if cursor is not None and exc.code == 404:
                 show("История изменилась. Откройте её заново." if ru else

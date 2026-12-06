@@ -11,7 +11,8 @@ import time
 from datetime import datetime, timezone
 from urllib.error import HTTPError
 
-from history_client import STAGES, STAGES_RU, event_timestamp, safe_text, telegram_history_page
+from history_client import (STAGES, STAGES_RU, HistoryTraversal, HistoryTraversalError,
+                            event_timestamp, safe_text, telegram_history_page)
 from profile_client import snapshot
 from profile_actions import ProfileActions
 from progress_client import progress_lines
@@ -83,6 +84,7 @@ class ShortlistFeedbackSession:
         self._history_next = None
         self._history_actions = {}
         self._history_expires = 0
+        self._history_traversal = HistoryTraversal()
         self.profile_actions = ProfileActions(api, clock=clock)
 
     def clear(self):
@@ -91,6 +93,7 @@ class ShortlistFeedbackSession:
             self._pending.clear()
             self._history_next = None
             self._history_actions.clear()
+            self._history_traversal = HistoryTraversal()
 
     def load(self):
         """Explicitly open current agent cards; supersede the preceding view."""
@@ -150,12 +153,18 @@ class ShortlistFeedbackSession:
                         or self._clock() >= pending[2]):
                     return {"status": "reopen_history"}
                 cursor = pending[1]
+            else:
+                self._history_traversal = HistoryTraversal()
             # Starting over or consuming a valid button supersedes the old page.
             # A failed read never implicitly restarts or retries.
             self._history_next = None
             self._history_actions.clear()
             try:
                 reports, next_cursor, items = telegram_history_page(self._api, cursor, include_items=True)
+                self._history_traversal.accept(items)
+            except HistoryTraversalError:
+                self._history_traversal = HistoryTraversal()
+                return {"status": "reopen_history"}
             except HTTPError as exc:
                 status = exc.code
                 exc.close()
@@ -272,6 +281,7 @@ class ShortlistFeedbackSession:
             kind, item, stage, stamp, correcting = pending
             self._history_actions.clear()
             self._history_next = None
+            self._history_traversal = HistoryTraversal()
             if kind == "cancel":
                 return {"status": "history_cancelled"}
             # Show the full bounded metadata for review, not just the page abbreviation.

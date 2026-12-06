@@ -1,7 +1,9 @@
 """Synthetic malformed history responses must never enable outcome writes."""
 import unittest
 
-from history_client import KIND, page, run_history, telegram_history_page
+from history_client import (KIND, HistoryTraversal, HistoryTraversalError, page,
+                            run_history, telegram_history_page)
+from resumetto_feedback_adapter import ShortlistFeedbackSession
 
 
 def item(key, stages=()):
@@ -69,3 +71,63 @@ class HistoryValidationTests(unittest.TestCase):
         self.assertIn("interview", reports["en"])
         self.assertEqual(len(items), 2)
         self.assertIsNone(cursor)
+
+    def test_nonadjacent_duplicate_invalidates_traversal_in_both_clients(self):
+        for repeated in (item("a"), dict(item("c"), source_job_id="demo:one")):
+            with self.subTest(repeated=repeated):
+                first = response([dict(item("a"), source_job_id="demo:one")], "a"*64)
+                second = response([dict(item("b"), source_job_id="demo:two")], "b"*64)
+                third = response([repeated])
+                cli = FakeAPI(first, second, third)
+                prompts, shown = [], []
+
+                def ask(prompt):
+                    prompts.append(prompt)
+                    return "n"
+
+                run_history(cli, "en", ask=ask, show=shown.append)
+                self.assertEqual(len(prompts), 2)
+                self.assertIn("Reopen history", shown[-1])
+                self.assertEqual([call[0] for call in cli.calls], ["GET"]*3)
+
+                api = FakeAPI(first, second, third, first)
+                session = ShortlistFeedbackSession(api)
+                first_view = session.load_history()
+                second_view = session.load_history(first_view["next"])
+                result = session.load_history(second_view["next"])
+                self.assertEqual(result, {"status": "reopen_history"})
+                self.assertEqual(session.history_action(second_view["actions"][0]["data"]),
+                                 {"status": "reopen_history"})
+                self.assertEqual(session.load_history(second_view["next"]),
+                                 {"status": "reopen_history"})
+                self.assertEqual(session.load_history()["status"], "history")
+                self.assertEqual([call[0] for call in api.calls], ["GET"]*4)
+
+    def test_history_job_identity_and_bounded_state(self):
+        for jobs in (["demo:one", "demo:one"], ["invalid", "demo:two"]):
+            with self.subTest(jobs=jobs):
+                with self.assertRaises(ValueError):
+                    page(FakeAPI(response([dict(item("a"), source_job_id=jobs[0]),
+                                           dict(item("b"), source_job_id=jobs[1])])))
+        traversal = HistoryTraversal()
+        traversal.MAX_ITEMS = 1
+        traversal.accept([item("a")])
+        with self.assertRaises(HistoryTraversalError):
+            traversal.accept([item("b")])
+        self.assertEqual(traversal._ids, {"a"*64})
+
+    def test_distinct_continuations_remain_available(self):
+        first = response([item("a")], "a"*64)
+        second = response([item("b")], "b"*64)
+        third = response([item("c")])
+        cli = FakeAPI(first, second, third)
+        answers = iter(["n", "n", "q"])
+        run_history(cli, "en", ask=lambda _: next(answers), show=lambda _: None)
+        self.assertEqual([call[0] for call in cli.calls], ["GET"]*3)
+        session = ShortlistFeedbackSession(FakeAPI(first, second, third))
+        view = session.load_history()
+        view = session.load_history(view["next"])
+        view = session.load_history(view["next"])
+        self.assertEqual(view["status"], "history")
+        self.assertIsNone(view["next"])
+        self.assertEqual(len(view["actions"]), 1)
