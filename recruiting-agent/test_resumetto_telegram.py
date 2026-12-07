@@ -96,6 +96,20 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         _, rows = render_view(unsafe, "en", button, list)
         self.assertEqual(len(rows), 4)
 
+    def test_integrity_warning_empty_and_partial(self):
+        for lang, warning in (("en", "Shortlist incomplete"), ("ru", "Подборка неполная")):
+            for n in (0, 1):
+                value = dict(view(n), shortlist_invalid_records=1)
+                message, keyboard = render_view(value, lang, button, list)
+                self.assertIn(warning, message)
+                self.assertNotIn("No current recommendations", message)
+                self.assertEqual("<b>Synthetic</b>" in message, bool(n))
+                self.assertEqual(any(b.get("callback_data", "").startswith("raf:good:")
+                                     for row in keyboard for b in row), bool(n))
+            for invalid in (True, None, 0, -1, 31, "1"):
+                with self.assertRaises(ValueError):
+                    render_view(dict(view(0), shortlist_invalid_records=invalid), lang, button, list)
+
     def test_invalid_source_host_does_not_hide_cards_or_other_source_links(self):
         shortlist = view(5)
         urls = ("https://./job", "https://example.org/job?a=1&b=2",
@@ -113,7 +127,7 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
             self.assertLessEqual(len(message.encode("utf-16-le")) // 2, 4096)
 
     def test_missing_source_status_is_visible_and_bounded_on_every_page(self):
-        shortlist = view(30)
+        shortlist = dict(view(30), shortlist_invalid_records=1)
         urls = (None, "", "https://example..org/job",
                 "https://пример.рф/job", "https://example.org/job?a=1&b=2")
         for i, card in enumerate(shortlist["cards"]):

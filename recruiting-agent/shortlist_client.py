@@ -284,6 +284,18 @@ def attempt_labels(attempt, state, lang):
     return [messages[attempt["state"]][0 if lang == "ru" else 1]] if attempt["state"] in messages else []
 
 
+def integrity_labels(payload, state, lang):
+    """Optional additive evidence; do not expose raw records or imply no matches."""
+    if "shortlist_invalid_records" not in payload:
+        return []
+    count = payload["shortlist_invalid_records"]
+    if (type(count) is not int or not 1 <= count <= 30 or
+            state not in ("ready", "awaiting_refresh", "no_current_matches")):
+        raise ValueError("Invalid shortlist integrity evidence")
+    return [f"Подборка неполная: повреждённых записей {count}. Проверьте позже." if lang == "ru" else
+            f"Shortlist incomplete: {count} invalid records. Check again later."]
+
+
 def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
     ru = lang == "ru"
     payload = api.request("GET", "/recommendations")
@@ -299,6 +311,7 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
     cycle_lines = cycle_labels(payload['matching_cycle'], state, lang) if 'matching_cycle' in payload else []
     attempt = payload.get("automatic_matching_attempt")
     attempt_lines = attempt_labels(attempt, state, lang)
+    integrity_lines = integrity_labels(payload, state, lang)
     # Validate the complete response before displaying any recommendations.
     lines = []
     ids = set()
@@ -328,9 +341,9 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
             lines.append("Ссылка источника недоступна." if ru else "Source link unavailable.")
     show("Текущие рекомендации; открытость вакансий независимо не проверена." if ru else
          "Current recommendations; vacancy availability is not independently verified.")
-    for line in cycle_lines + attempt_lines:
+    for line in cycle_lines + attempt_lines + integrity_lines:
         show(line)
-    if not lines:
+    if not lines and not integrity_lines:
         show("Пока нет рекомендаций." if ru else "No current recommendations.")
         details = {
             "profile_required": ("Сначала настройте профиль кандидата.", "Set up your candidate profile first."),

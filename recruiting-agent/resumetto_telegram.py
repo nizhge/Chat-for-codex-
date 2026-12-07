@@ -7,7 +7,7 @@ The host supplies a trusted bridge and its authoritative consent-aware resolver.
 import re
 
 from resumetto_feedback_adapter import ACTIONS, CALLBACK, DISMISSED_OPEN, HISTORY_ACTION, HISTORY_NEXT, RETRACT, STATES
-from shortlist_client import attempt_labels, cycle_labels, display_url
+from shortlist_client import attempt_labels, cycle_labels, display_url, integrity_labels
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
 from profile_actions import CALLBACK as PROFILE_CALLBACK, TERM_FIELDS
@@ -130,7 +130,7 @@ def card_explanation(card, lang):
     return [bounded_text(label, units) for label in labels]
 
 
-def card_source_context(card, lang):
+def card_source_context(card, lang, units=75):
     evidence = card.get("source_context")
     labels = evidence.get(lang) if isinstance(evidence, dict) else None
     if (not isinstance(labels, list) or not 2 <= len(labels) <= 4
@@ -138,7 +138,7 @@ def card_source_context(card, lang):
         labels = (["Условия работы по источнику недоступны.",
                    "Актуальность по источнику неизвестна."] if lang == "ru" else
                   ["Source work conditions unavailable.", "Source freshness unknown."])
-    return [bounded_text(label, 75) for label in labels]
+    return [bounded_text(label, units) for label in labels]
 
 
 def render_view(view, lang, button, markup, *, page=1):
@@ -160,13 +160,16 @@ def render_view(view, lang, button, markup, *, page=1):
                   "Current preferences: /agent_matches profile.")[idx])
     lines.extend(cycle_labels(view.get("matching_cycle"), state, lang))
     lines.extend(attempt_labels(view.get("automatic_matching_attempt"), state, lang))
+    integrity = integrity_labels(view, state, lang)
+    lines.extend(integrity)
     pages = max(1, (len(cards) + MAX_VISIBLE - 1) // MAX_VISIBLE)
     if page > pages:
         raise PageOutOfRange("Page no longer available")
     survey_row = [button(("Оценить сервис", "Rate the product")[idx], callback_data=SURVEY_OPEN)]
     progress_hint = ("Мой прогресс: /agent_matches progress.", "My progress: /agent_matches progress.")[idx]
     if not cards:
-        lines.append(EMPTY[state][idx])
+        if not integrity:
+            lines.append(EMPTY[state][idx])
         lines.append(progress_hint)
         return "\n".join(lines), markup([survey_row])
     seen = set()
@@ -198,7 +201,8 @@ def render_view(view, lang, button, markup, *, page=1):
         company_units = 65 - len(suffix.encode("utf-16-le")) // 2
         lines.append(f"{i}. {bounded_text(card.get('title'))} / "
                      f"{bounded_text(card.get('company'), company_units)}{suffix}")
-        lines.extend(card_source_context(card, lang))
+        # Reserve room for integrity warnings even on a full page of long labels.
+        lines.extend(card_source_context(card, lang, units=67 if integrity else 75))
         lines.extend(card_explanation(card, lang))
         for actions in (("good", "not_fit"), ("wrong_role", "wrong_skills"),
                         ("location", "other")):

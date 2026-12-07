@@ -56,6 +56,26 @@ class FeedbackAdapterTests(unittest.TestCase):
                              ("a", 0, "wrong_role"))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
 
+    def test_all_invalid_shortlist_records_are_distinct_from_normal_empty(self):
+        a, b = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.b)
+        old = a.load()["cards"][0]["callbacks"]
+        with self.store.db() as db:
+            rid, score = db.execute("SELECT id,score FROM recommendations WHERE user='a'").fetchone()
+            db.execute("UPDATE recommendations SET score=2 WHERE id=?", (rid,))
+        degraded = a.load()
+        self.assertEqual(degraded["cards"], [])
+        self.assertEqual(degraded["shortlist_invalid_records"], 1)
+        self.assertNotIn("shortlist_invalid_records", b.load())
+        self.assertEqual(a.submit(old["good"]), "reopen")
+        with self.store.db() as db:
+            db.execute("UPDATE recommendations SET score=? WHERE id=?", (score, rid))
+        restored = a.load()
+        self.assertNotIn("shortlist_invalid_records", restored)
+        self.assertEqual(a.submit(restored["cards"][0]["callbacks"]["wrong_role"]), "saved")
+        empty = a.load()
+        self.assertEqual(empty["cards"], [])
+        self.assertNotIn("shortlist_invalid_records", empty)
+
     def test_conflict_reopen_does_not_overwrite_newer_rating(self):
         a, competing = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.a)
         old = a.load()["cards"][0]["callbacks"]

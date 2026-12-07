@@ -1202,6 +1202,8 @@ class RecruitingTests(unittest.TestCase):
                 self.assertEqual(set(current()), {"demo:two"})
                 self.assertEqual(set(current("bob")), {"demo:one", "demo:two"})
                 self.assertEqual(self.s.recommendation_view("alice")["matching_state"], "ready")
+                self.assertEqual(self.s.recommendation_view("alice")["shortlist_invalid_records"], 1)
+                self.assertNotIn("shortlist_invalid_records", self.s.recommendation_view("bob"))
                 with self.assertRaises(CurrentRatingConflict):
                     self.s.feedback("alice", rating, current_rating=True)
                 with self.s.db() as db:
@@ -1215,6 +1217,8 @@ class RecruitingTests(unittest.TestCase):
             db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", ("{",))
         self.assertEqual(set(current()), {"demo:two"})
         self.assertEqual(set(current("bob")), {"demo:two"})
+        for user in ("alice", "bob"):
+            self.assertEqual(self.s.recommendation_view(user)["shortlist_invalid_records"], 1)
         with self.assertRaises(CurrentRatingConflict):
             self.s.feedback("alice", rating, current_rating=True)
         with self.s.db() as db:
@@ -1255,6 +1259,8 @@ class RecruitingTests(unittest.TestCase):
                     self.assertEqual(set(current("bob")), {"demo:one", "demo:two"})
                     view = self.s.recommendation_view("alice")
                     self.assertEqual(view["matching_state"], "ready")
+                    self.assertEqual(view["shortlist_invalid_records"], 1)
+                    self.assertNotIn("shortlist_invalid_records", self.s.recommendation_view("bob"))
                     json.dumps(view, allow_nan=False)
                     with self.assertRaises(CurrentRatingConflict):
                         self.s.feedback("alice", rating, current_rating=True)

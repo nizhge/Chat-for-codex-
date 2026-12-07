@@ -1080,7 +1080,7 @@ class Store:
 
     def recommendations(self, user):
         with self.db(readonly=True) as db:
-            return self._recommendations(db, user)
+            return self._recommendations(db, user)[0]
 
     def recommendation_view(self, user, interval=300):
         """Candidate-scoped shortlist and readiness from one read transaction."""
@@ -1090,7 +1090,7 @@ class Store:
                 "FROM profiles p LEFT JOIN profile_edit_versions v ON v.user=p.user "
                 "LEFT JOIN matching_refresh_versions m ON m.user=p.user WHERE p.user=?",
                 (user,)).fetchone()
-            items = self._recommendations(db, user)
+            items, invalid_records = self._recommendations(db, user)
             if row is None:
                 state = "profile_required"
             elif json.loads(row["payload"])["paused"]:
@@ -1127,31 +1127,42 @@ class Store:
                         if phase == "running" and age >= 3 * interval + 120:
                             phase = "completion_unconfirmed"
                         attempt_view = {"started_at": int(stamp), "state": phase}
-            return {"recommendations": items, "matching_state": state, "matching_cycle": cycle,
-                    "automatic_matching_attempt": attempt_view}
+            result = {"recommendations": items, "matching_state": state, "matching_cycle": cycle,
+                      "automatic_matching_attempt": attempt_view}
+            # Additive diagnostics; no candidate identifiers or raw damaged values.
+            if invalid_records and state not in ("paused", "profile_required"):
+                result["shortlist_invalid_records"] = invalid_records
+            return result
 
     def _recommendations(self, db, user):
         now = time.time()
         rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
+                          "json_valid(j.payload) AS source_json_valid,"
                           "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
                           "JOIN recommendations r ON r.id=s.rec "
                           "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
                           "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
                           "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
-                          "AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.active') END=1 ORDER BY s.position",
+                          "AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.active') ELSE 1 END=1 ORDER BY s.position",
                           (user, user, now - FRESH_SECONDS, now))
         dismissed = self.dismissed_jobs(db, user)
-        results = []
+        results, invalid_records = [], 0
         for r in rows:
+            if not r["source_json_valid"]:
+                invalid_records += 1
+                continue
+            current_job = stored_object(r["current_job"])
             decoded = current_snapshot(r["snapshot"], r["features"], r["job"])
-            if (decoded is None or not unit_score(r["base"]) or
-                    not unit_score(r["score"])):
+            if current_job is None or decoded is None:
+                invalid_records += 1
                 continue
             snapshot, evidence = decoded
-            # A source edit or damaged payload can invalidate eligibility and the draft.
-            # Do not serve the old snapshot or mutate its historical feedback evidence.
-            if (snapshot["job"] != stored_object(r["current_job"]) or
+            # A normal source edit or dismissal is not a data-integrity failure.
+            if (snapshot["job"] != current_job or
                     dismissed.get(r["job"]) == snapshot["job"]):
+                continue
+            if not unit_score(r["base"]) or not unit_score(r["score"]):
+                invalid_records += 1
                 continue
             # Explain the evidence actually used for this stored recommendation.
             # Do not recompute it against a newer profile or model.
@@ -1176,7 +1187,7 @@ class Store:
                             "model_version": r["version"], **snapshot,
                             "rating_version": r["rating_version"],
                             "match_explanation": explanation, "source_freshness": freshness})
-        return results
+        return results, invalid_records
 
     @staticmethod
     def history_metadata(rec_id, job_id, snapshot, payload, archived=None):

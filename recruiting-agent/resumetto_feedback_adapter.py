@@ -17,7 +17,8 @@ from history_client import (STAGES, STAGES_RU, HistoryTraversal, HistoryTraversa
 from profile_client import snapshot
 from profile_actions import ProfileActions
 from progress_client import progress_lines
-from shortlist_client import display_url, freshness_label, match_labels, skill_detail_labels, work_labels
+from shortlist_client import (display_url, freshness_label, integrity_labels, match_labels,
+                              skill_detail_labels, work_labels)
 
 # Separate namespace: never consume Resumetto's existing vf:/va: callbacks.
 # New buttons express relevance only, not saving, opening contacts or applying.
@@ -105,6 +106,7 @@ class ShortlistFeedbackSession:
             if (not isinstance(items, list) or len(items) > 30 or state not in STATES
                     or (state == "ready") != bool(items)):
                 raise ValueError("Invalid shortlist contract")
+            integrity_labels(raw, state, "en")
             seen, pending, cards = set(), {}, []
             for rec in items:
                 if not isinstance(rec, dict) or not isinstance(rec.get("job"), dict):
@@ -131,9 +133,12 @@ class ShortlistFeedbackSession:
             # Publish callbacks only after validating the complete view.
             self._pending = pending
             self._expires = self._clock() + 600
-            return {"matching_state": state, "cards": cards,
+            view = {"matching_state": state, "cards": cards,
                     "matching_cycle": raw.get("matching_cycle"),
                     "automatic_matching_attempt": raw.get("automatic_matching_attempt")}
+            if "shortlist_invalid_records" in raw:
+                view["shortlist_invalid_records"] = raw["shortlist_invalid_records"]
+            return view
 
     def load_progress(self):
         """One candidate-scoped read; expose only validated localized summaries."""

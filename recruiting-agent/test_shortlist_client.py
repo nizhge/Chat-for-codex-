@@ -53,6 +53,31 @@ class ShortlistRenderTests(unittest.TestCase):
         run_shortlist(FakeAPI([]), "en", out.append)
         self.assertEqual(out[-1], "No current recommendations.")
 
+    def test_integrity_evidence_distinguishes_empty_and_partial_shortlists(self):
+        class IntegrityAPI(FakeAPI):
+            def request(self, method, path):
+                return dict(super().request(method, path),
+                            matching_state="ready" if self.items else "no_current_matches",
+                            shortlist_invalid_records=self.count)
+
+        for lang, warning in (("en", "Shortlist incomplete"), ("ru", "Подборка неполная")):
+            for items in ([], [rec("receipt_only", 1700000000)]):
+                api = IntegrityAPI(items)
+                api.count = 1
+                out = []
+                run_shortlist(api, lang, out.append)
+                self.assertTrue(any(line.startswith(warning) for line in out))
+                self.assertFalse(any("Adjust preferences" in line or "изменить настройки" in line
+                                     for line in out))
+                self.assertEqual(any("Synthetic" in line for line in out), bool(items))
+            for invalid in (True, None, 0, -1, 31, "1"):
+                api = IntegrityAPI([])
+                api.count = invalid
+                out = []
+                with self.assertRaises(ValueError):
+                    run_shortlist(api, lang, out.append)
+                self.assertEqual(out, [])
+
     def test_cycle_evidence_warns_without_suggesting_profile_changes(self):
         class CycleAPI(FakeAPI):
             def __init__(self, cycle):
