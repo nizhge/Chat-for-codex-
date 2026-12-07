@@ -1439,6 +1439,78 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual({r["job"]["id"] for r in self.s.recommendations("alice")},
                          {"other:one", "demo:new"})
 
+    def test_same_revision_repair_requires_recorded_payload_evidence(self):
+        self.s.save_profile("alice", self.p)
+        observed = 1700000000
+        original = dict(self.j, source_revision=2, source_observed_at=observed)
+        with patch("agent.time.time", return_value=observed):
+            self.s.ingest("demo", [original])
+            self.s.refresh()
+            rec = self.s.recommendations("alice")[0]["recommendation_id"]
+        with self.s.db() as db:
+            payload = db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0]
+        for damaged in ("{", json.dumps(dict(json.loads(payload), active=False)), None):
+            with self.subTest(damaged=damaged):
+                with self.s.db() as db:
+                    if damaged is None:
+                        db.execute("DELETE FROM jobs WHERE id='demo:one'")
+                    else:
+                        db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", (damaged,))
+                restarted = Store(self.s.path)
+                with patch("agent.time.time", return_value=observed + 10):
+                    # A conflict, missing observation or old observation cannot repair.
+                    conflict = dict(original, active=False)
+                    for invalid in (conflict, dict(original, source_observed_at=observed-1),
+                                    dict(self.j, source_revision=2)):
+                        with self.assertRaises(ValueError):
+                            restarted.ingest("demo", [dict(original, id="rollback"), invalid])
+                    self.assertEqual(restarted.ingest("demo", [dict(self.j, source_revision=1)]), 0)
+                    report = restarted.ingest_report("demo", [original])
+                    self.assertEqual(report, {"received": 1, "ingested": 1, "ignored_stale": 0,
+                                              "unchanged": 0, "new_or_changed": 1})
+                    restarted.refresh()
+                    self.assertEqual(restarted.recommendations("alice")[0]["recommendation_id"], rec)
+                    self.assertEqual(restarted.ingest_report("demo", [original])["unchanged"], 1)
+                with restarted.db() as db:
+                    self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='demo:rollback'").fetchone())
+                    self.assertIsNone(db.execute(
+                        "SELECT id FROM job_source_payload_digests WHERE id='demo:rollback'").fetchone())
+                    self.assertEqual(db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0], payload)
+                    self.assertEqual(db.execute("SELECT observed_at FROM job_source_observations "
+                                                "WHERE id='demo:one'").fetchone()[0], observed)
+
+    def test_revision_payload_evidence_does_not_guess_legacy_or_rollback_content(self):
+        original = dict(self.j, source_revision=2)
+        self.s.ingest("demo", [original])
+        # Simulate upgrade from an old schema without evidence.
+        with self.s.db() as db:
+            db.execute("DROP TABLE job_source_payload_digests")
+            payload = db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0]
+            db.execute("UPDATE jobs SET payload='{' WHERE id='demo:one'")
+        restarted = Store(self.s.path)
+        with self.assertRaises(ValueError):
+            restarted.ingest("demo", [original])
+        with restarted.db() as db:
+            db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", (payload,))
+        self.assertEqual(restarted.ingest_report("demo", [original])["unchanged"], 1)
+        # A rollback writer may legitimately advance the revision without a digest.
+        closed_payload = json.dumps(dict(json.loads(payload), active=False),
+                                    sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+        with restarted.db() as db:
+            db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", (closed_payload,))
+            db.execute("UPDATE job_source_revisions SET revision=3 WHERE id='demo:one'")
+        with self.assertRaises(ValueError):
+            restarted.ingest("demo", [dict(original, source_revision=3)])
+        closed = dict(original, source_revision=3, active=False)
+        self.assertEqual(restarted.ingest_report("demo", [closed])["unchanged"], 1)
+        # A locally modified but valid-shaped payload cannot authorize a conflict.
+        with restarted.db() as db:
+            db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", (payload,))
+        with self.assertRaises(ValueError):
+            restarted.ingest("demo", [dict(original, source_revision=3)])
+        self.assertEqual(restarted.ingest("demo", [closed]), 1)
+        self.assertEqual(restarted.ingest("demo", [dict(original, source_revision=4)]), 1)
+
     def test_ingest_report_distinguishes_empty_stale_and_mixed_batches(self):
         self.assertEqual(self.s.ingest_report("demo", []),
                          {"received": 0, "ingested": 0, "ignored_stale": 0, "unchanged": 0, "new_or_changed": 0})

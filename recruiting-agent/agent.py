@@ -398,6 +398,9 @@ CREATE TABLE IF NOT EXISTS matching_refresh_versions(user TEXT PRIMARY KEY, toke
 CREATE TABLE IF NOT EXISTS profile_generations(user TEXT PRIMARY KEY, token TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, payload TEXT NOT NULL, seen REAL NOT NULL);
 CREATE TABLE IF NOT EXISTS job_source_revisions(id TEXT PRIMARY KEY, revision INTEGER NOT NULL);
+-- Record only accepted normalized content; never backfill from possibly damaged jobs.
+CREATE TABLE IF NOT EXISTS job_source_payload_digests(
+  id TEXT PRIMARY KEY, revision INTEGER NOT NULL, digest TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS job_source_observations(id TEXT PRIMARY KEY, observed_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS models(user TEXT PRIMARY KEY, rev TEXT NOT NULL, weights TEXT NOT NULL,
   version TEXT NOT NULL, evidence TEXT NOT NULL, report TEXT NOT NULL);
@@ -632,14 +635,24 @@ class Store:
                     raise ValueError("source_observed_at required and must not decrease for timestamped job")
                 old = db.execute("SELECT payload FROM jobs WHERE id=?", (key,)).fetchone()
                 same_payload = old is not None and old["payload"] == payload
-                if current and version == current["revision"] and not same_payload:
-                    raise ValueError("Conflicting payload for source_revision")
+                payload_digest = hashlib.sha256(payload.encode()).hexdigest() if version is not None else None
+                if current and version == current["revision"]:
+                    # A matching independently stored digest permits repair of the
+                    # local payload, not a change to the source's revision contract.
+                    # Legacy/rollback writers lack evidence for their new revisions.
+                    proof = db.execute(
+                        "SELECT digest FROM job_source_payload_digests WHERE id=? AND revision=?",
+                        (key, version)).fetchone()
+                    if (proof is not None and proof["digest"] != payload_digest) or (proof is None and not same_payload):
+                        raise ValueError("Conflicting payload for source_revision")
                 unchanged += int(same_payload)
                 db.execute("INSERT INTO jobs VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
                            "payload=excluded.payload,seen=max(jobs.seen,excluded.seen)", (key, payload, now))
                 if version is not None:
                     db.execute("INSERT INTO job_source_revisions VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
                                "revision=excluded.revision", (key, version))
+                    db.execute("INSERT INTO job_source_payload_digests VALUES(?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                               "revision=excluded.revision,digest=excluded.digest", (key, version, payload_digest))
                 if observed is not None:
                     db.execute("INSERT INTO job_source_observations VALUES(?,?) ON CONFLICT(id) DO UPDATE SET "
                                "observed_at=excluded.observed_at", (key, observed))
