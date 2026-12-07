@@ -1271,6 +1271,69 @@ class RecruitingTests(unittest.TestCase):
         restarted = Store(Path(self.tmp.name) / "data.sqlite")
         self.assertNotIn("source_integrity_degraded", restarted.recommendation_view("alice"))
 
+    def test_matching_and_current_rating_check_revision_bound_payload_evidence(self):
+        from agent import CurrentRatingConflict
+
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        original = dict(self.j, source_revision=2)
+        self.s.ingest("demo", [original, dict(self.j, id="two")])
+        self.s.refresh()
+        first = next(r for r in self.s.recommendations("alice") if r["job"]["id"] == "demo:one")
+        rating = {"recommendation_id": first["recommendation_id"], "rating": 1,
+                  "expected_rating_version": first["rating_version"]}
+        with self.s.db() as db:
+            payload = db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0]
+            proof = db.execute("SELECT digest FROM job_source_payload_digests "
+                               "WHERE id='demo:one'").fetchone()[0]
+        for damaged in (dict(json.loads(payload), title="Product Manager II"),
+                        dict(json.loads(payload), active=False)):
+            with self.subTest(damaged=damaged):
+                raw = json.dumps(damaged, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+                with self.s.db() as db:
+                    db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", (raw,))
+                for user in ("alice", "bob"):
+                    view = self.s.recommendation_view(user)
+                    self.assertEqual([r["job"]["id"] for r in view["recommendations"]], ["demo:two"])
+                    self.assertEqual(view["shortlist_invalid_records"], 1)
+                with self.assertRaises(CurrentRatingConflict):
+                    self.s.feedback("alice", rating, current_rating=True)
+                self.s.refresh()
+                for user in ("alice", "bob"):
+                    view = self.s.recommendation_view(user)
+                    self.assertEqual([r["job"]["id"] for r in view["recommendations"]], ["demo:two"])
+                    self.assertIs(view["source_integrity_degraded"], True)
+                with self.s.db() as db:
+                    self.assertEqual(db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0], raw)
+                restarted = Store(self.s.path)
+                self.assertEqual(restarted.ingest_report("demo", [original])["new_or_changed"], 1)
+                restarted.refresh()
+                restored = restarted.recommendation_view("alice")
+                self.assertNotIn("source_integrity_degraded", restored)
+                self.assertEqual(next(r for r in restored["recommendations"] if r["job"]["id"] == "demo:one")
+                                 ["recommendation_id"], first["recommendation_id"])
+        # A wrong digest with an otherwise unchanged payload must also block rating.
+        with self.s.db() as db:
+            db.execute("UPDATE job_source_payload_digests SET digest='bad' WHERE id='demo:one'")
+        with self.assertRaises(CurrentRatingConflict):
+            self.s.feedback("alice", rating, current_rating=True)
+        self.assertEqual(self.s.recommendation_view("alice")["shortlist_invalid_records"], 1)
+        with self.s.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+            db.execute("UPDATE job_source_payload_digests SET digest=? WHERE id='demo:one'", (proof,))
+            # Old code can legitimately advance a revision without recording a new proof.
+            db.execute("UPDATE job_source_revisions SET revision=3 WHERE id='demo:one'")
+        self.s.refresh()
+        self.assertNotIn("source_integrity_degraded", self.s.recommendation_view("alice"))
+        self.assertEqual(self.s.feedback("alice", rating, current_rating=True), {"accepted": True})
+        # A genuine source closure is an ordinary exclusion, not corruption.
+        self.s.ingest("demo", [dict(original, source_revision=4, active=False)])
+        view = self.s.recommendation_view("alice")
+        self.assertEqual([r["job"]["id"] for r in view["recommendations"]], ["demo:two"])
+        self.assertNotIn("shortlist_invalid_records", view)
+        self.s.refresh()
+        self.assertNotIn("source_integrity_degraded", self.s.recommendation_view("alice"))
+
     def test_damaged_numeric_shortlist_scores_are_hidden_and_cannot_be_rated(self):
         from agent import CurrentRatingConflict, unit_score
         import json

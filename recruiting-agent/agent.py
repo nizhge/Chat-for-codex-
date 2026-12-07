@@ -68,6 +68,18 @@ def digest(value):
     return hashlib.sha256(dump(value).encode()).hexdigest()
 
 
+def source_payload_intact(raw, proof):
+    """A matching-revision digest is local evidence, not source authentication."""
+    if proof is None:
+        return True
+    if not isinstance(raw, str):
+        return False
+    try:
+        return hashlib.sha256(raw.encode()).hexdigest() == proof
+    except UnicodeError:
+        return False
+
+
 def stored_object(raw):
     try:
         value = json.loads(raw)
@@ -804,8 +816,10 @@ class Store:
             if current_rating:
                 # Use the same transaction and eligibility rules as the current shortlist.
                 current = db.execute(
-                    "SELECT j.payload FROM shortlist s JOIN jobs j ON j.id=? "
+                    "SELECT j.payload,d.digest AS source_digest FROM shortlist s JOIN jobs j ON j.id=? "
                     "LEFT JOIN job_source_observations o ON o.id=j.id "
+                    "LEFT JOIN job_source_revisions sr ON sr.id=j.id "
+                    "LEFT JOIN job_source_payload_digests d ON d.id=j.id AND d.revision=sr.revision "
                     "JOIN profiles p ON p.user=s.user AND p.rev=? "
                     "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
                     "AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.active') END=1",
@@ -813,6 +827,7 @@ class Store:
                 decoded = current_snapshot(rec["snapshot"], rec["features"], rec["job"])
                 if (current is None or decoded is None or
                         not unit_score(rec["base"]) or not unit_score(rec["score"]) or
+                        not source_payload_intact(current["payload"], current["source_digest"]) or
                         stored_object(current["payload"]) != decoded[0]["job"] or
                         self.dismissed_jobs(db, user).get(rec["job"]) == decoded[0]["job"]):
                     raise CurrentRatingConflict()
@@ -988,11 +1003,15 @@ class Store:
             if attempt_token is not None:
                 attempt = self._require_automatic_attempt(db, attempt_token)
             job_rows = db.execute(
-                "SELECT j.id,j.payload,o.observed_at FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
+                "SELECT j.id,j.payload,o.observed_at,d.digest AS source_digest FROM jobs j "
+                "LEFT JOIN job_source_observations o ON o.id=j.id "
+                "LEFT JOIN job_source_revisions sr ON sr.id=j.id "
+                "LEFT JOIN job_source_payload_digests d ON d.id=j.id AND d.revision=sr.revision "
                 "WHERE COALESCE(o.observed_at,j.seen) BETWEEN ? AND ?", (now - FRESH_SECONDS, now))
             jobs, source_invalid = [], 0
             for row in job_rows:
-                j = stored_job(row["payload"], row["id"])
+                j = (stored_job(row["payload"], row["id"])
+                     if source_payload_intact(row["payload"], row["source_digest"]) else None)
                 if j is None:
                     source_invalid += 1
                 elif j["active"]:
@@ -1189,21 +1208,29 @@ class Store:
     def _recommendations(self, db, user):
         now = time.time()
         rows = db.execute("SELECT r.*,j.payload AS current_job,j.seen AS received_at,"
-                          "json_valid(j.payload) AS source_json_valid,"
+                          "json_valid(j.payload) AS source_json_valid,d.digest AS source_digest,"
                           "o.observed_at AS source_observed_at,v.token AS rating_version FROM shortlist s "
                           "JOIN recommendations r ON r.id=s.rec "
                           "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
+                          "LEFT JOIN job_source_revisions sr ON sr.id=j.id "
+                          "LEFT JOIN job_source_payload_digests d ON d.id=j.id AND d.revision=sr.revision "
                           "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
                           "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
-                          "AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.active') ELSE 1 END=1 ORDER BY s.position",
+                          "AND (d.digest IS NOT NULL OR CASE WHEN json_valid(j.payload) "
+                          "THEN json_extract(j.payload,'$.active') ELSE 1 END=1) ORDER BY s.position",
                           (user, user, now - FRESH_SECONDS, now))
         dismissed = self.dismissed_jobs(db, user)
         results, invalid_records = [], 0
         for r in rows:
-            if not r["source_json_valid"]:
+            if (not r["source_json_valid"] or
+                    not source_payload_intact(r["current_job"], r["source_digest"])):
                 invalid_records += 1
                 continue
             current_job = stored_object(r["current_job"])
+            # A verified legitimate closure is not a damaged shortlist record.
+            if (r["source_digest"] is not None and current_job is not None
+                    and current_job.get("active") is False):
+                continue
             decoded = current_snapshot(r["snapshot"], r["features"], r["job"])
             if current_job is None or decoded is None:
                 invalid_records += 1
