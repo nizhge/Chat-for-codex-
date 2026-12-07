@@ -697,28 +697,53 @@ class Store:
                 "new_or_changed": accepted - unchanged}
 
     @staticmethod
-    def _profile_snapshot(db, user):
+    def _profile_row(db, user):
         row = db.execute(
-            "SELECT p.payload,v.token FROM profiles p JOIN profile_edit_versions v "
+            "SELECT p.payload,p.rev,v.token FROM profiles p JOIN profile_edit_versions v "
             "ON v.user=p.user WHERE p.user=?", (user,)).fetchone()
         if row is None:
             raise LookupError("Profile not found")
-        return {"profile": json.loads(row["payload"]), "profile_version": row["token"]}
+        if not isinstance(row["token"], str) or not re.fullmatch(r"[0-9a-f]{64}", row["token"]):
+            raise ProfileEditConflict()
+        return row
+
+    @staticmethod
+    def _profile_snapshot(db, user):
+        row = Store._profile_row(db, user)
+        p = stored_profile(row["payload"], row["rev"])
+        if p is None:
+            raise ProfileEditConflict()
+        return {"profile": p, "profile_version": row["token"]}
 
     def get_profile(self, user):
         with self.db(readonly=True) as db:
             return self._profile_snapshot(db, user)
 
-    def edit_profile(self, user, data):
-        if (not isinstance(data, dict) or set(data) != {"profile", "expected_profile_version"}
+    def get_profile_recovery(self, user):
+        """Expose only a version for explicit replacement, never damaged preferences."""
+        with self.db(readonly=True) as db:
+            row = self._profile_row(db, user)
+            if stored_profile(row["payload"], row["rev"]) is not None:
+                raise ProfileEditConflict()
+            return {"profile_integrity_degraded": True, "profile_version": row["token"]}
+
+    def edit_profile(self, user, data, *, recovery=False):
+        required = {"profile", "expected_profile_version"}
+        if recovery:
+            required.add("confirm_recovery")
+        if (not isinstance(data, dict) or set(data) != required
+                or (recovery and data["confirm_recovery"] is not True)
                 or not isinstance(data["profile"], dict)
                 or set(data["profile"]) != {"roles", "skills", "locations", "mode", "paused"}
                 or not isinstance(data["expected_profile_version"], str)
                 or not re.fullmatch(r"[0-9a-f]{64}", data["expected_profile_version"])):
             raise ValueError("Expected complete profile and displayed version")
-        return self.save_profile(user, data["profile"], expected_version=data["expected_profile_version"])
+        return self.save_profile(user, data["profile"], expected_version=data["expected_profile_version"],
+                                 recovery=recovery)
 
-    def save_profile(self, user, raw, *, expected_version=None):
+    def save_profile(self, user, raw, *, expected_version=None, recovery=False):
+        if recovery and expected_version is None:
+            raise ProfileEditConflict()
         p = profile(raw)
         rev = revision(p)
         payload = dump(p)
@@ -726,10 +751,13 @@ class Store:
             current = db.execute("SELECT payload,rev FROM profiles WHERE user=?", (user,)).fetchone()
             if expected_version is not None:
                 try:
-                    existing = self._profile_snapshot(db, user)
+                    existing = self._profile_row(db, user)
                 except LookupError:
                     raise ProfileEditConflict() from None
-                if existing["profile_version"] != expected_version:
+                # Check the edit token and the current integrity state in the same
+                # write transaction. Normal edits cannot silently repair corruption.
+                degraded = stored_profile(existing["payload"], existing["rev"]) is None
+                if existing["token"] != expected_version or degraded != recovery:
                     raise ProfileEditConflict()
             # A retry of an equivalent normalized profile must not empty the shortlist.
             # Check inside the same transaction as refresh and profile changes.
@@ -2044,6 +2072,10 @@ def handler(store, admin, users, interval):
                     return self.reply(200, store.get_profile(user))
                 if route == ("PUT", "/profile/preferences"):
                     return self.reply(200, store.edit_profile(user, self.body()))
+                if route == ("GET", "/profile/recovery"):
+                    return self.reply(200, store.get_profile_recovery(user))
+                if route == ("PUT", "/profile/recovery"):
+                    return self.reply(200, store.edit_profile(user, self.body(), recovery=True))
                 if route == ("PUT", "/profile"):
                     return self.reply(200, store.save_profile(user, self.body()))
                 if route == ("DELETE", "/profile"):

@@ -707,6 +707,76 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertIn(migrated.get_profile("a")["profile"]["mode"], ("remote", "onsite"))
         self.assertEqual(migrated.get_profile("b")["profile"]["mode"], "any")
 
+    def test_profile_recovery_is_explicit_scoped_and_preserves_history(self):
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                   "company": "Synthetic", "url": "https://example.org/one"}])
+        self.store.refresh()
+        before = self.request("GET", "/profile")[1]
+        other = self.request("GET", "/profile", user="b")
+        other_shortlist = self.request("GET", "/recommendations", user="b")[1]["recommendations"]
+        rec = self.request("GET", "/recommendations")[1]["recommendations"][0]["recommendation_id"]
+        self.assertEqual(self.request("POST", "/feedback",
+                                      {"recommendation_id": rec, "rating": 1})[0], 200)
+        self.assertEqual(self.request("POST", "/feedback",
+                                      {"recommendation_id": rec, "outcome": "interview"})[0], 200)
+        with self.store.db() as db:
+            db.execute("UPDATE profiles SET payload=? WHERE user='a'", ("synthetic-broken-json",))
+        path = "/profile/recovery"
+        self.assertEqual(self.request("GET", "/profile")[0], 409)
+        status, state = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(state), {"profile_integrity_degraded", "profile_version"})
+        self.assertIs(state["profile_integrity_degraded"], True)
+        self.assertNotEqual(state["profile_version"], before["profile_version"])
+        self.assertEqual(self.request("GET", path, user="b")[0], 409)
+        self.assertEqual(self.request("GET", path, user="admin")[0], 404)
+        self.assertEqual(self.request("GET", path, user="missing")[0], 401)
+        data = {"profile": dict(before["profile"], mode="remote"),
+                "expected_profile_version": state["profile_version"], "confirm_recovery": True}
+        ordinary = {k: v for k, v in data.items() if k != "confirm_recovery"}
+        self.assertEqual(self.request("PUT", "/profile/preferences", ordinary)[0], 409)
+        self.assertEqual(self.request("PUT", path, ordinary)[0], 400)
+        self.assertEqual(self.request("PUT", path, dict(data, confirm_recovery=1))[0], 400)
+        self.assertEqual(self.request("PUT", path, dict(data, profile={"roles": ["pm"]}))[0], 400)
+        self.assertEqual(self.request("PUT", path, dict(data, expected_profile_version=
+                                                       before["profile_version"]))[0], 409)
+        self.assertEqual(self.request("PUT", path, data, user="b")[0], 409)
+        self.assertEqual(self.request("PUT", path, data, user="admin")[0], 404)
+        self.assertEqual(self.request("PUT", path, data, user="missing")[0], 401)
+        status, saved = self.request("PUT", path, data)
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["profile"], data["profile"])
+        self.assertNotEqual(saved["profile_version"], state["profile_version"])
+        self.assertEqual(self.request("PUT", path, data)[0], 409)
+        self.assertEqual(self.request("GET", path)[0], 409)
+        self.assertEqual(self.request("GET", "/profile", user="b"), other)
+        self.assertEqual(self.request("GET", "/recommendations", user="b")[1]["recommendations"],
+                         other_shortlist)
+        self.assertEqual(Store(self.store.path, "release-1").get_profile("a"), saved)
+        with self.store.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM outcomes WHERE user='a' AND stage='interview'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM ratings WHERE user='a'").fetchone()[0], 1)
+
+    def test_profile_recovery_rechecks_damage_and_version_under_concurrency(self):
+        before = self.store.get_profile("a")
+        with self.store.db() as db:
+            db.execute("UPDATE profiles SET rev='synthetic-invalid-revision' WHERE user='a'")
+        path = "/profile/recovery"
+        status, state = self.request("GET", path)
+        self.assertEqual(status, 200)
+        data = {"profile": before["profile"], "expected_profile_version": state["profile_version"],
+                "confirm_recovery": True}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.request, "PUT", path,
+                        dict(data, profile=dict(before["profile"], mode=mode)))
+                       for mode in ("remote", "onsite")]
+            self.assertEqual(sorted(f.result()[0] for f in futures), [200, 409])
+        self.assertEqual(self.request("GET", path)[0], 409)
+        self.assertEqual(self.request("GET", "/profile")[0], 200)
+        self.assertEqual(self.request("DELETE", "/profile")[0], 200)
+        self.assertEqual(self.request("PUT", path, data)[0], 409)
+        self.assertEqual(self.request("GET", path)[0], 404)
+
     def test_negative_rating_retraction_is_versioned_and_isolated(self):
         job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
                "url": "https://example.org/job"}
