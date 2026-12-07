@@ -114,3 +114,39 @@ class ProfileActionsTests(unittest.TestCase):
         self.assertEqual(self.actions.submit(expired["cancel_callback"]), "reopen_settings")
         self.assertEqual(self.actions.submit(expired["callback"]), "reopen_settings")
         self.assertEqual(self.api.request.call_count, 3)
+
+    def test_recovery_explicit_preview_and_one_shot(self):
+        self.api.request.return_value = {"profile_integrity_degraded": True, "profile_version": "a" * 64}
+        view = self.actions.preview_recovery("Analyst | Python, SQL | - | remote | n")
+        proposed = dict(self.profile, skills=["python", "sql"], locations=[])
+        self.assertEqual(view["profile"], proposed)
+        self.assertNotIn("profile_version", view)
+        self.api.request.assert_called_once_with("GET", "/profile/recovery")
+        self.api.request.return_value = {"profile": proposed, "profile_version": "b" * 64}
+        self.assertEqual(self.actions.submit(view["callback"]), "recovery_saved")
+        self.api.request.assert_called_with("PUT", "/profile/recovery", {
+            "profile": proposed, "expected_profile_version": "a" * 64, "confirm_recovery": True})
+        self.assertEqual(self.actions.submit(view["callback"]), "reopen_settings")
+        self.assertEqual(self.api.request.call_count, 2)
+
+    def test_recovery_invalid_healthy_cancel_expire_and_conflict(self):
+        for raw in ("", "- | - | - | remote | n", "analyst | | - | remote | n",
+                    "analyst | - | - | remote", "analyst | - | - | remote | maybe",
+                    "ana\u202elyst | - | - | remote | n", "analyst | a,,b | - | remote | n"):
+            self.assertEqual(self.actions.preview_recovery(raw), {"status": "invalid_recovery"})
+        self.api.request.assert_not_called()
+        raw = "analyst | - | - | remote | n"
+        self.api.request.return_value = {"profile_integrity_degraded": False, "profile_version": "a" * 64}
+        self.assertEqual(self.actions.preview_recovery(raw), {"status": "recovery_unavailable"})
+        self.api.request.return_value["profile_integrity_degraded"] = True
+        view = self.actions.preview_recovery(raw)
+        self.assertEqual(self.actions.submit(view["cancel_callback"]), "settings_cancelled")
+        self.assertEqual(self.actions.submit(view["callback"]), "reopen_settings")
+        view = self.actions.preview_recovery(raw)
+        self.now += 600
+        self.assertEqual(self.actions.submit(view["callback"]), "reopen_settings")
+        view = self.actions.preview_recovery(raw)
+        self.api.request.side_effect = HTTPError("https://example.org", 409, "conflict", {}, None)
+        self.assertEqual(self.actions.submit(view["callback"]), "recovery_unavailable")
+        self.assertEqual(self.actions.submit(view["callback"]), "reopen_settings")
+        self.assertEqual(sum(c.args[0] == "PUT" for c in self.api.request.call_args_list), 1)

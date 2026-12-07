@@ -67,6 +67,8 @@ class AsyncFeedbackBridge:
                 if len(callback) == 3 and callback[0] == "history_date":
                     return binding.session.preview_history_date(callback[1], callback[2])
                 field, raw = callback
+                if field == "recover":
+                    return binding.session.profile_actions.preview_recovery(raw)
                 return binding.session.profile_actions.preview_terms(field, raw)
             if HISTORY_NEXT.fullmatch(callback):
                 return binding.session.load_history(callback)
@@ -142,6 +144,10 @@ class AsyncFeedbackBridge:
     async def preview_terms(self, *, actor_id, chat_id, chat_type, field, raw):
         """Explicit private command, read-only until a version-bound confirmation."""
         return await self._run(actor_id, chat_id, chat_type, (field, raw))
+
+    async def preview_recovery(self, *, actor_id, chat_id, chat_type, raw):
+        """Explicit full replacement preview through the shared authorization gate."""
+        return await self._run(actor_id, chat_id, chat_type, ("recover", raw))
 
     async def open_dismissed(self, *, actor_id, chat_id, chat_type):
         """Explicit read of the candidate's own negative ratings."""

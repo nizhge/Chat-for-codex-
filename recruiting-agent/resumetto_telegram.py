@@ -11,6 +11,7 @@ from shortlist_client import attempt_labels, cycle_labels, display_url, integrit
 from history_client import safe_text
 from resumetto_survey import OPEN as SURVEY_OPEN, render_survey
 from profile_actions import CALLBACK as PROFILE_CALLBACK, TERM_FIELDS
+from profile_client import snapshot
 
 COMMAND = "agent_matches"
 PREFIX = "raf:"
@@ -28,6 +29,19 @@ STATUS = {
                   "Rating removed. The vacancy may return after refresh if eligible and fresh."),
     "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, history, undo или survey.",
                      "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, history, undo or survey."),
+    "invalid_recovery": (
+        "Восстановление: /agent_matches recover должности | навыки | локации | remote | n. "
+        "Списки через запятую; - явно очищает навыки или локации. Формат any/remote/hybrid/onsite, пауза y/n. "
+        "Все поля обязательны. Для длинных списков используйте терминал.",
+        "Recovery: /agent_matches recover roles | skills | locations | remote | n. "
+        "Comma-separated lists; - explicitly clears skills or locations. Mode any/remote/hybrid/onsite, pause y/n. "
+        "All fields required. Use the terminal for long lists."),
+    "recovery_unavailable": ("Восстановление недоступно или профиль изменился. Проверьте настройки и откройте восстановление заново.",
+                             "Recovery unavailable or profile changed. Check settings and reopen recovery."),
+    "recovery_saved": ("Предпочтения восстановлены. История сохранена; подбор обновится в следующем цикле.",
+                       "Preferences recovered. History preserved; matching updates on the next cycle."),
+    "recovery_unconfirmed": ("Восстановление не подтверждено. Проверьте настройки; повторной отправки не было.",
+                             "Recovery unconfirmed. Check settings; no write was retried."),
     "invalid_terms": ("Укажите список через запятую без пустых элементов; - очищает навыки или локации. Слишком длинный список измените в терминале.",
                       "Enter comma-separated terms without empty items; - clears skills or locations. Use the terminal for very long lists."),
     "settings_cancelled": ("Изменение отменено. Ничего не сохранено.",
@@ -170,6 +184,9 @@ def render_view(view, lang, button, markup, *, page=1):
     if not cards:
         if not integrity:
             lines.append(EMPTY[state][idx])
+        if view.get("profile_integrity_degraded") is True:
+            lines.append(("Восстановление: /agent_matches recover.",
+                          "Recovery: /agent_matches recover.")[idx])
         lines.append(progress_hint)
         return "\n".join(lines), markup([survey_row])
     seen = set()
@@ -308,6 +325,34 @@ def render_terms_preview(view, lang, button, markup):
                          [button("Отменить" if ru else "Cancel", callback_data=cancel)]])
 
 
+def render_recovery_preview(view, lang, button, markup):
+    # Validate shape again at the presentation boundary; no raw version displayed.
+    profile, _ = snapshot({"profile": view["profile"], "profile_version": "0" * 64})
+    token, cancel = view["callback"], view["cancel_callback"]
+    if (not isinstance(token, str) or not PROFILE_CALLBACK.fullmatch(token)
+            or not isinstance(cancel, str) or not PROFILE_CALLBACK.fullmatch(cancel)
+            or token == cancel):
+        raise ValueError("Invalid recovery callbacks")
+    ru = lang == "ru"
+    lines = ["Полная замена повреждённых предпочтений. История сохранится." if ru else
+             "Replace all damaged preferences. History will be preserved."]
+    labels = ("Должности", "Навыки", "Локации") if ru else ("Roles", "Skills", "Locations")
+    for field, label in zip(TERM_FIELDS, labels):
+        terms = profile[field]
+        if any(not term.isprintable() for term in terms):
+            raise ValueError("Invisible recovery term")
+        lines.append(label + ": " + (", ".join(terms) or "—"))
+    lines.append(("Формат: " if ru else "Mode: ") + profile["mode"])
+    lines.append(("Пауза: " + ("да" if profile["paused"] else "нет")) if ru else
+                 "Paused: " + ("yes" if profile["paused"] else "no"))
+    lines.append("Кнопки действуют 10 минут." if ru else "Buttons expire in 10 minutes.")
+    text = "\n".join(lines)
+    if len(text.encode("utf-16-le")) // 2 > 4096:
+        raise ValueError("Recovery preview exceeds Telegram limit")
+    return text, markup([[button("Восстановить" if ru else "Recover preferences", callback_data=token)],
+                         [button("Отменить" if ru else "Cancel", callback_data=cancel)]])
+
+
 def render_dismissed(cards, lang, button, markup):
     if not isinstance(cards, list) or len(cards) > 30:
         raise ValueError("Invalid dismissed ratings")
@@ -421,6 +466,19 @@ class TelegramFeedbackHandlers:
             try:
                 text, keyboard = render_terms_preview(result, self.lang, self.button, self.markup)
             except (ValueError, TypeError, KeyError):
+                await self._status(message, {"status": "unavailable"})
+                return
+            await self._reply(message, text, keyboard)
+            return
+        if (isinstance(args, list) and args and args[0] == "recover"
+                and all(isinstance(arg, str) for arg in args)):
+            result = await self.bridge.preview_recovery(**identity, raw=" ".join(args[1:]))
+            if not isinstance(result, dict) or result.get("status") != "recovery_preview":
+                await self._status(message, result)
+                return
+            try:
+                text, keyboard = render_recovery_preview(result, self.lang, self.button, self.markup)
+            except (ValueError, TypeError, KeyError, AttributeError):
                 await self._status(message, {"status": "unavailable"})
                 return
             await self._reply(message, text, keyboard)

@@ -11,7 +11,8 @@ from urllib.error import HTTPError
 
 from agent import Store, handler
 from resumetto_binding import BindingGrant, LinkedCandidateResolver
-from resumetto_bot_bridge import AsyncFeedbackBridge
+from resumetto_bot_bridge import AsyncFeedbackBridge, CandidateBinding
+from resumetto_feedback_adapter import ShortlistFeedbackSession
 from resumetto_feedback_adapter import ACTIONS, DISMISSED_OPEN, explanation_labels
 from resumetto_telegram import TelegramFeedbackHandlers, install, render_view, render_dismissed, render_profile
 from survey_client import CandidateAPI
@@ -45,6 +46,38 @@ def view(n=1):
 class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
     def handlers(self, bridge):
         return TelegramFeedbackHandlers(bridge, lang="en", button=button, markup=list)
+
+    async def test_private_recovery_preview_confirmation_and_session_isolation(self):
+        api, other = Mock(), Mock()
+        api.request.return_value = {"profile_integrity_degraded": True, "profile_version": "a" * 64}
+        bindings = {1: CandidateBinding(1, ShortlistFeedbackSession(api)),
+                    2: CandidateBinding(2, ShortlistFeedbackSession(other))}
+        handlers = self.handlers(AsyncFeedbackBridge(bindings.get, enabled=True))
+        ctx = Obj(args=["recover", "analyst", "|", "python", "|", "-", "|", "remote", "|", "n"])
+        group, _ = update(chat_type="group")
+        await handlers.open(group, ctx)
+        api.request.assert_not_called()
+        cmd, msg = update()
+        await handlers.open(cmd, ctx)
+        api.request.assert_called_once_with("GET", "/profile/recovery")
+        reply = msg.reply_text.call_args
+        self.assertIn("Roles: analyst", reply.args[0])
+        self.assertIn("Paused: no", reply.args[0])
+        self.assertNotIn("a" * 64, reply.args[0])
+        token = reply.kwargs["reply_markup"][0][0]["callback_data"]
+        foreign, _ = update(actor=2, callback=token)
+        await handlers.callback(foreign, Obj())
+        other.request.assert_not_called()
+        proposed = {"roles": ["analyst"], "skills": ["python"], "locations": [],
+                    "mode": "remote", "paused": False}
+        api.request.return_value = {"profile": proposed, "profile_version": "b" * 64}
+        confirm, result = update(callback=token)
+        await handlers.callback(confirm, Obj())
+        api.request.assert_called_with("PUT", "/profile/recovery", {
+            "profile": proposed, "expected_profile_version": "a" * 64, "confirm_recovery": True})
+        self.assertIn("Preferences recovered", result.reply_text.call_args.args[0])
+        await handlers.callback(confirm, Obj())
+        self.assertEqual(api.request.call_count, 2)
 
     def test_disabled_and_scoped_registration(self):
         app, bridge = Mock(), Mock()

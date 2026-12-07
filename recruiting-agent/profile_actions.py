@@ -88,6 +88,58 @@ class ProfileActions:
                     "previous_count": len(current[field]), "callback": "raf:profile:" + token,
                     "cancel_callback": "raf:profile:" + cancel}
 
+    def preview_recovery(self, raw):
+        """Read-only full replacement preview for a damaged profile."""
+        with self._lock:
+            self._pending.clear()
+            try:
+                if (not isinstance(raw, str) or len(raw) > 3000
+                        or not raw.isprintable()):
+                    raise ValueError("Invalid recovery input")
+                parts = [part.strip() for part in raw.split("|")]
+                if len(parts) != 5 or parts[3] not in MODES or parts[4] not in ("y", "n"):
+                    raise ValueError("All five fields required")
+                proposed = {}
+                for field, part in zip(TERM_FIELDS, parts[:3]):
+                    if part == "-" and field != "roles":
+                        proposed[field] = []
+                    else:
+                        if not part or part == "-" or any(not v.strip() for v in part.split(",")):
+                            raise ValueError("Explicit terms required")
+                        proposed[field] = read_terms(part, False)
+                        if any(not v.isprintable() for v in proposed[field]):
+                            raise ValueError("Invisible terms")
+                proposed.update(mode=parts[3], paused=parts[4] == "y")
+                # Reserve room for localized labels; never abbreviate a confirmation.
+                if sum(len(", ".join(proposed[k]).encode("utf-16-le")) // 2
+                       for k in TERM_FIELDS) > 3000:
+                    raise ValueError("Preview too long")
+            except ValueError:
+                return {"status": "invalid_recovery"}
+            try:
+                state = self._api.request("GET", "/profile/recovery")
+            except HTTPError as exc:
+                status = exc.code
+                exc.close()
+                if status in (404, 409):
+                    return {"status": "recovery_unavailable"}
+                raise
+            if (not isinstance(state, dict)
+                    or set(state) != {"profile_integrity_degraded", "profile_version"}
+                    or state["profile_integrity_degraded"] is not True
+                    or not isinstance(state["profile_version"], str)
+                    or not re.fullmatch(r"[0-9a-f]{64}", state["profile_version"])):
+                return {"status": "recovery_unavailable"}
+            version = state["profile_version"]
+            token, cancel = secrets.token_hex(12), secrets.token_hex(12)
+            if token == cancel:
+                raise ValueError("Callback collision")
+            self._pending = {token: (proposed, version, True), cancel: (None, version, True)}
+            self._expires = self._clock() + 600
+            return {"status": "recovery_preview", "profile": proposed,
+                    "callback": "raf:profile:" + token,
+                    "cancel_callback": "raf:profile:" + cancel}
+
     def submit(self, data):
         match = CALLBACK.fullmatch(data) if isinstance(data, str) else None
         if not match:
@@ -100,18 +152,24 @@ class ProfileActions:
                 return "reopen_settings"
             # Any selected change consumes the entire view, including on failure.
             self._pending.clear()
-            proposed, version = item
+            proposed, version, *recovery = item
             if proposed is None:
                 return "settings_cancelled"
+            route = "/profile/recovery" if recovery else "/profile/preferences"
+            body = {"profile": proposed, "expected_profile_version": version}
+            if recovery:
+                body["confirm_recovery"] = True
+            success = "recovery_saved" if recovery else "settings_saved"
+            uncertain = "recovery_unconfirmed" if recovery else "settings_unconfirmed"
             try:
-                saved, saved_version = snapshot(self._api.request("PUT", "/profile/preferences", {
-                    "profile": proposed, "expected_profile_version": version}))
-                # Every button changes a field, so a confirmed save must rotate the version.
-                return ("settings_saved" if saved == proposed and saved_version != version
-                        else "settings_unconfirmed")
+                saved, saved_version = snapshot(self._api.request("PUT", route, body))
+                # Every confirmed save must rotate the version.
+                return success if saved == proposed and saved_version != version else uncertain
             except HTTPError as exc:
                 status = exc.code
                 exc.close()
-                return "reopen_settings" if status in (404, 409) else "settings_unconfirmed"
+                if status in (404, 409):
+                    return "recovery_unavailable" if recovery else "reopen_settings"
+                return uncertain
             except (Exception, KeyboardInterrupt):
-                return "settings_unconfirmed"
+                return uncertain
