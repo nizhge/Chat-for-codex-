@@ -136,8 +136,9 @@ class ShortlistFeedbackSession:
             view = {"matching_state": state, "cards": cards,
                     "matching_cycle": raw.get("matching_cycle"),
                     "automatic_matching_attempt": raw.get("automatic_matching_attempt")}
-            if "shortlist_invalid_records" in raw:
-                view["shortlist_invalid_records"] = raw["shortlist_invalid_records"]
+            for key in ("shortlist_invalid_records", "source_integrity_degraded"):
+                if key in raw:
+                    view[key] = raw[key]
             return view
 
     def load_progress(self):

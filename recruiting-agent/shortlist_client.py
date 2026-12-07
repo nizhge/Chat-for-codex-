@@ -286,12 +286,24 @@ def attempt_labels(attempt, state, lang):
 
 def integrity_labels(payload, state, lang):
     """Optional additive evidence; do not expose raw records or imply no matches."""
-    if "shortlist_invalid_records" not in payload:
-        return []
-    count = payload["shortlist_invalid_records"]
-    if (type(count) is not int or not 1 <= count <= 30 or
+    count = payload.get("shortlist_invalid_records")
+    if "shortlist_invalid_records" in payload and (
+            type(count) is not int or not 1 <= count <= 30 or
             state not in ("ready", "awaiting_refresh", "no_current_matches")):
         raise ValueError("Invalid shortlist integrity evidence")
+    source = "source_integrity_degraded" in payload
+    if source and (payload["source_integrity_degraded"] is not True or
+                   state not in ("ready", "no_current_matches")):
+        raise ValueError("Invalid source integrity evidence")
+    # Keep one bounded warning when both kinds of degradation occur.
+    if source:
+        if count is not None:
+            return [f"Подборка неполная: источник и {count} записей. Проверьте позже." if lang == "ru" else
+                    f"Shortlist incomplete: source and {count} records. Check again later."]
+        return ["Подборка неполная: повреждены данные источника. Проверьте позже." if lang == "ru" else
+                "Shortlist incomplete: invalid source data. Check again later."]
+    if count is None:
+        return []
     return [f"Подборка неполная: повреждённых записей {count}. Проверьте позже." if lang == "ru" else
             f"Shortlist incomplete: {count} invalid records. Check again later."]
 

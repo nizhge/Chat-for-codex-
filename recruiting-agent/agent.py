@@ -101,6 +101,35 @@ def current_snapshot(raw, feature_json, job_id):
     return snapshot, evidence
 
 
+def stored_job(raw, job_id):
+    """Validate stored matching inputs without renormalizing historical jobs."""
+    j = stored_object(raw)
+    required = {"id", "source", "title", "company", "url", "skills", "mode", "location", "active"}
+    if j is None or not required <= j.keys() or j.keys() - required - {"remote_locations"}:
+        return None
+    def valid_text(value):
+        if not isinstance(value, str) or not value.strip():
+            return False
+        try:
+            value.encode("utf-8")
+        except UnicodeError:
+            return False
+        return True
+    def strings(value):
+        return isinstance(value, list) and all(valid_text(v) for v in value)
+    if (not all(valid_text(j[k]) for k in ("id", "source", "title", "company", "url", "mode", "location"))
+            or j["id"] != job_id or not ID.fullmatch(j["source"])
+            or not job_id.startswith(j["source"] + ":")
+            or not ID.fullmatch(job_id[len(j["source"]) + 1:])
+            or j["mode"] not in MODES or type(j["active"]) is not bool
+            or not strings(j["skills"])):
+        return None
+    if "remote_locations" in j and (j["mode"] != "remote" or not strings(j["remote_locations"])
+                                    or not j["remote_locations"]):
+        return None
+    return j
+
+
 def unit_score(value):
     """Stored heuristic scores must be finite numeric values in [0, 1]."""
     return type(value) in (int, float) and 0 <= value <= 1
@@ -946,10 +975,15 @@ class Store:
             if attempt_token is not None:
                 attempt = self._require_automatic_attempt(db, attempt_token)
             job_rows = db.execute(
-                "SELECT j.payload,o.observed_at FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
+                "SELECT j.id,j.payload,o.observed_at FROM jobs j LEFT JOIN job_source_observations o ON o.id=j.id "
                 "WHERE COALESCE(o.observed_at,j.seen) BETWEEN ? AND ?", (now - FRESH_SECONDS, now))
-            jobs = [(json.loads(r["payload"]), r["observed_at"]) for r in job_rows]
-            jobs = [(j, observed) for j, observed in jobs if j["active"]]
+            jobs, source_invalid = [], 0
+            for row in job_rows:
+                j = stored_job(row["payload"], row["id"])
+                if j is None:
+                    source_invalid += 1
+                elif j["active"]:
+                    jobs.append((j, row["observed_at"]))
             for row in db.execute("SELECT * FROM profiles").fetchall():
                 user, rev, p = row["user"], row["rev"], json.loads(row["payload"])
                 db.execute("DELETE FROM shortlist WHERE user=?", (user,))
@@ -1074,7 +1108,8 @@ class Store:
             # separately reported admin feed attempt (which can precede a failure).
             db.execute("INSERT INTO state VALUES('matching_cycle_evidence',?) "
                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                       (dump({"cycle": now, "feed_status": feed_status}),))
+                       (dump({"cycle": now, "feed_status": feed_status,
+                               "source_integrity_degraded": bool(source_invalid)}),))
             if attempt is not None:
                 self._write_automatic_attempt(db, dict(attempt, state="completed"))
 
@@ -1103,6 +1138,7 @@ class Store:
             else:
                 state = "no_current_matches"
             cycle = None
+            source_degraded = False
             if (state in ("ready", "no_current_matches") and row["current_version"] is not None
                     and row["current_version"] == row["completed_version"]):
                 evidence = {r["key"]: r["value"] for r in db.execute(
@@ -1116,6 +1152,7 @@ class Store:
                         cycle = {"evaluated_at": int(stamp),
                                  "freshness": "recent" if age < 3 * interval + 120 else "stale",
                                  "feed_status": recorded["feed_status"]}
+                        source_degraded = recorded.get("source_integrity_degraded") is True
             attempt_view = None
             if state not in ("paused", "profile_required"):
                 attempt = self._automatic_attempt(db)
@@ -1132,6 +1169,8 @@ class Store:
             # Additive diagnostics; no candidate identifiers or raw damaged values.
             if invalid_records and state not in ("paused", "profile_required"):
                 result["shortlist_invalid_records"] = invalid_records
+            if source_degraded:
+                result["source_integrity_degraded"] = True
             return result
 
     def _recommendations(self, db, user):

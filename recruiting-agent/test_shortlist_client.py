@@ -78,6 +78,29 @@ class ShortlistRenderTests(unittest.TestCase):
                     run_shortlist(api, lang, out.append)
                 self.assertEqual(out, [])
 
+    def test_source_integrity_warning_is_localized_and_validated(self):
+        from shortlist_client import integrity_labels
+
+        class SourceAPI(FakeAPI):
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state="no_current_matches",
+                            source_integrity_degraded=True)
+
+        for lang, phrase in (("en", "invalid source data"), ("ru", "повреждены данные источника")):
+            out = []
+            run_shortlist(SourceAPI([]), lang, out.append)
+            self.assertTrue(any(phrase in line for line in out))
+            self.assertFalse(any("Adjust preferences" in line or "изменить настройки" in line for line in out))
+            both = integrity_labels({"source_integrity_degraded": True, "shortlist_invalid_records": 30},
+                                    "ready", lang)
+            self.assertEqual(len(both), 1)
+            self.assertIn("30", both[0])
+        for value in (False, None, 1, "true"):
+            with self.assertRaises(ValueError):
+                integrity_labels({"source_integrity_degraded": value}, "ready", "en")
+        with self.assertRaises(ValueError):
+            integrity_labels({"source_integrity_degraded": True}, "paused", "en")
+
     def test_cycle_evidence_warns_without_suggesting_profile_changes(self):
         class CycleAPI(FakeAPI):
             def __init__(self, cycle):

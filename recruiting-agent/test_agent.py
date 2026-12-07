@@ -1230,6 +1230,47 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(current()["demo:one"], original)
         self.assertEqual(restarted.feedback("alice", rating, current_rating=True), {"accepted": True})
 
+    def test_refresh_isolates_damaged_stored_source_jobs(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.save_profile("carol", dict(self.p, roles=["unrelated"], skills=[]))
+        self.s.save_profile("paused", dict(self.p, paused=True))
+        self.s.ingest("demo", [self.j, dict(self.j, id="two"), dict(self.j, id="closed", active=False)])
+        self.s.refresh()
+        original = self.s.recommendations("alice")
+        with self.s.db() as db:
+            payload = db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0]
+        j = json.loads(payload)
+        broken = ["{", "[]", "{}"] + [json.dumps(dict(j, **change)) for change in (
+            {"id": "demo:other"}, {"source": "wrong"}, {"mode": []}, {"active": 1},
+            {"title": 5}, {"skills": [5]}, {"remote_locations": []},
+            {"company": chr(0xd800)}, {"location": None})]
+        for raw in broken:
+            with self.subTest(raw=raw):
+                with self.s.db() as db:
+                    db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", (raw,))
+                token = self.s.begin_automatic_attempt()
+                self.s.refresh(feed_results={}, attempt_token=token)
+                for user in ("alice", "bob"):
+                    view = self.s.recommendation_view(user)
+                    self.assertEqual([v["job"]["id"] for v in view["recommendations"]], ["demo:two"])
+                    self.assertIs(view["source_integrity_degraded"], True)
+                    self.assertEqual(view["automatic_matching_attempt"]["state"], "completed")
+                empty = self.s.recommendation_view("carol")
+                self.assertEqual(empty["matching_state"], "no_current_matches")
+                self.assertIs(empty["source_integrity_degraded"], True)
+                for user in ("paused", "missing"):
+                    self.assertNotIn("source_integrity_degraded", self.s.recommendation_view(user))
+                with self.s.db() as db:
+                    self.assertEqual(db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0], raw)
+                    db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", (payload,))
+                self.s.refresh()
+                self.assertNotIn("source_integrity_degraded", self.s.recommendation_view("alice"))
+                self.assertEqual([v["recommendation_id"] for v in self.s.recommendations("alice")],
+                                 [v["recommendation_id"] for v in original])
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        self.assertNotIn("source_integrity_degraded", restarted.recommendation_view("alice"))
+
     def test_damaged_numeric_shortlist_scores_are_hidden_and_cannot_be_rated(self):
         from agent import CurrentRatingConflict, unit_score
         import json
