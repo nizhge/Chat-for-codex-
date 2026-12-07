@@ -98,13 +98,24 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
 
 
     def test_profile_integrity_warning_is_candidate_scoped_empty_state(self):
-        value = dict(view(0), matching_state="awaiting_refresh", profile_integrity_degraded=True)
-        for lang, phrase in (("en", "Recovery required"), ("ru", "Требуется восстановление")):
+        # A skipped, damaged profile has no completed matching-cycle evidence.
+        # The global automatic-attempt state may still be present.
+        value = dict(view(0), matching_state="awaiting_refresh", matching_cycle=None,
+                     profile_integrity_degraded=True)
+        for lang, phrase, empty in (
+                ("en", "Recovery required", "No current recommendations"),
+                ("ru", "Требуется восстановление", "Нет подходящих вакансий")):
             message, keyboard = render_view(value, lang, button, list)
             self.assertIn(phrase, message)
-            self.assertNotIn("No current recommendations", message)
+            self.assertNotIn(empty, message)
+            self.assertNotIn("Last completed matching cycle" if lang == "en" else
+                             "Последний завершённый подбор", message)
             self.assertFalse(any(b.get("callback_data", "").startswith("raf:good:")
                                  for row in keyboard for b in row))
+            # Never accept stale completion evidence for a skipped profile.
+            impossible = dict(value, matching_cycle=view(0)["matching_cycle"])
+            with self.assertRaisesRegex(ValueError, "Invalid matching cycle evidence"):
+                render_view(impossible, lang, button, list)
 
     def test_integrity_warning_empty_and_partial(self):
         for lang, warning in (("en", "Shortlist incomplete"), ("ru", "Подборка неполная")):
