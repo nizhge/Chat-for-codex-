@@ -1173,6 +1173,59 @@ class RecruitingTests(unittest.TestCase):
         self.s.refresh()
         self.assertEqual(self.s.recommendations("alice"), [])
 
+    def test_damaged_current_snapshot_or_source_does_not_hide_healthy_shortlist(self):
+        from agent import CurrentRatingConflict
+
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j, dict(self.j, id="two")])
+        self.s.refresh()
+
+        def current(user="alice"):
+            return {item["job"]["id"]: item for item in self.s.recommendations(user)}
+
+        original = current()["demo:one"]
+        rid = original["recommendation_id"]
+        rating = {"recommendation_id": rid, "rating": 1,
+                  "expected_rating_version": original["rating_version"]}
+        with self.s.db() as db:
+            row = db.execute("SELECT snapshot,features FROM recommendations WHERE id=?", (rid,)).fetchone()
+            snapshot, evidence = row["snapshot"], row["features"]
+            payload = db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0]
+
+        for column, broken in (("snapshot", "{"), ("snapshot", "[]"),
+                               ("snapshot", "{}"), ("features", "[2]"),
+                               ("features", "{")):
+            with self.subTest(column=column, broken=broken):
+                with self.s.db() as db:
+                    db.execute("UPDATE recommendations SET " + column + "=? WHERE id=?", (broken, rid))
+                self.assertEqual(set(current()), {"demo:two"})
+                self.assertEqual(set(current("bob")), {"demo:one", "demo:two"})
+                self.assertEqual(self.s.recommendation_view("alice")["matching_state"], "ready")
+                with self.assertRaises(CurrentRatingConflict):
+                    self.s.feedback("alice", rating, current_rating=True)
+                with self.s.db() as db:
+                    self.assertEqual(db.execute("SELECT " + column + " FROM recommendations WHERE id=?",
+                                                (rid,)).fetchone()[0], broken)
+                    db.execute("UPDATE recommendations SET snapshot=?,features=? WHERE id=?",
+                               (snapshot, evidence, rid))
+                self.assertEqual(current()["demo:one"], original)
+
+        with self.s.db() as db:
+            db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", ("{",))
+        self.assertEqual(set(current()), {"demo:two"})
+        self.assertEqual(set(current("bob")), {"demo:two"})
+        with self.assertRaises(CurrentRatingConflict):
+            self.s.feedback("alice", rating, current_rating=True)
+        with self.s.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT payload FROM jobs WHERE id='demo:one'").fetchone()[0], "{")
+            db.execute("UPDATE jobs SET payload=? WHERE id='demo:one'", (payload,))
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        self.assertEqual(restarted.recommendations("alice"), self.s.recommendations("alice"))
+        self.assertEqual(current()["demo:one"], original)
+        self.assertEqual(restarted.feedback("alice", rating, current_rating=True), {"accepted": True})
+
     def test_negative_feedback_hides_and_refills_shortlist(self):
         self.s.save_profile("alice", self.p)
         self.s.save_profile("bob", self.p)

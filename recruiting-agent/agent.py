@@ -68,6 +68,39 @@ def digest(value):
     return hashlib.sha256(dump(value).encode()).hexdigest()
 
 
+def stored_object(raw):
+    try:
+        value = json.loads(raw)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def current_snapshot(raw, feature_json, job_id):
+    """Decode the minimum stored evidence needed for the shortlist and rating."""
+    snapshot = stored_object(raw)
+    if snapshot is None or not isinstance(snapshot.get("job"), dict):
+        return None
+    job = snapshot["job"]
+    if job.get("id") != job_id:
+        return None
+
+    def strings(value):
+        return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+    try:
+        evidence = json.loads(feature_json)
+    except (ValueError, TypeError, RecursionError):
+        return None
+    if (not strings(evidence) or not strings(job.get("skills")) or
+            not strings(snapshot.get("matched_skills")) or
+            not strings(snapshot.get("missing_or_unlisted_skills")) or
+            not isinstance(snapshot.get("draft"), str) or
+            snapshot.get("draft_requires_review") is not True):
+        return None
+    return snapshot, evidence
+
+
 def clean(value, limit=200):
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ValueError("Invalid or missing text field")
@@ -715,11 +748,12 @@ class Store:
                     "LEFT JOIN job_source_observations o ON o.id=j.id "
                     "JOIN profiles p ON p.user=s.user AND p.rev=? "
                     "WHERE s.user=? AND s.rec=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
-                    "AND json_extract(j.payload,'$.active')=1",
+                    "AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.active') END=1",
                     (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS, now)).fetchone()
-                snapshot = json.loads(rec["snapshot"])["job"]
-                if (current is None or json.loads(current["payload"]) != snapshot or
-                        self.dismissed_jobs(db, user).get(rec["job"]) == snapshot):
+                decoded = current_snapshot(rec["snapshot"], rec["features"], rec["job"])
+                if (current is None or decoded is None or
+                        stored_object(current["payload"]) != decoded[0]["job"] or
+                        self.dismissed_jobs(db, user).get(rec["job"]) == decoded[0]["job"]):
                     raise CurrentRatingConflict()
                 version = db.execute(
                     "SELECT token FROM rating_versions WHERE user=? AND job=? AND rev=?",
@@ -1070,20 +1104,23 @@ class Store:
                           "JOIN jobs j ON j.id=r.job LEFT JOIN job_source_observations o ON o.id=j.id "
                           "LEFT JOIN rating_versions v ON v.user=r.user AND v.job=r.job AND v.rev=r.rev "
                           "WHERE s.user=? AND r.user=? AND COALESCE(o.observed_at,j.seen) BETWEEN ? AND ? "
-                          "AND json_extract(j.payload,'$.active')=1 ORDER BY s.position",
+                          "AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.active') END=1 ORDER BY s.position",
                           (user, user, now - FRESH_SECONDS, now))
         dismissed = self.dismissed_jobs(db, user)
         results = []
         for r in rows:
-            snapshot = json.loads(r["snapshot"])
-            # A source edit can invalidate eligibility, scoring and the draft.
+            decoded = current_snapshot(r["snapshot"], r["features"], r["job"])
+            if decoded is None:
+                continue
+            snapshot, evidence = decoded
+            # A source edit or damaged payload can invalidate eligibility and the draft.
             # Do not serve the old snapshot or mutate its historical feedback evidence.
-            if (snapshot["job"] != json.loads(r["current_job"]) or
+            if (snapshot["job"] != stored_object(r["current_job"]) or
                     dismissed.get(r["job"]) == snapshot["job"]):
                 continue
             # Explain the evidence actually used for this stored recommendation.
             # Do not recompute it against a newer profile or model.
-            matched_roles = [f[5:] for f in json.loads(r["features"]) if f.startswith("role:")]
+            matched_roles = [f[5:] for f in evidence if f.startswith("role:")]
             listed = len(snapshot["job"]["skills"])
             matched = len(snapshot["matched_skills"])
             baseline = round(r["base"], 4)
