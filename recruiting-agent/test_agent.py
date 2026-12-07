@@ -1226,6 +1226,54 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(current()["demo:one"], original)
         self.assertEqual(restarted.feedback("alice", rating, current_rating=True), {"accepted": True})
 
+    def test_damaged_numeric_shortlist_scores_are_hidden_and_cannot_be_rated(self):
+        from agent import CurrentRatingConflict, unit_score
+        import json
+
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        self.s.ingest("demo", [self.j, dict(self.j, id="two")])
+        self.s.refresh()
+
+        def current(user="alice"):
+            return {item["job"]["id"]: item for item in self.s.recommendations(user)}
+
+        original = current()["demo:one"]
+        rid = original["recommendation_id"]
+        rating = {"recommendation_id": rid, "rating": 1,
+                  "expected_rating_version": original["rating_version"]}
+        with self.s.db() as db:
+            row = db.execute("SELECT base,score FROM recommendations WHERE id=?", (rid,)).fetchone()
+            baseline, final = row["base"], row["score"]
+
+        for column in ("base", "score"):
+            for broken in ("invalid", b"invalid", -0.1, 1.1, float("inf"), float("-inf")):
+                with self.subTest(column=column, broken=broken):
+                    with self.s.db() as db:
+                        db.execute("UPDATE recommendations SET " + column + "=? WHERE id=?", (broken, rid))
+                    self.assertEqual(set(current()), {"demo:two"})
+                    self.assertEqual(set(current("bob")), {"demo:one", "demo:two"})
+                    view = self.s.recommendation_view("alice")
+                    self.assertEqual(view["matching_state"], "ready")
+                    json.dumps(view, allow_nan=False)
+                    with self.assertRaises(CurrentRatingConflict):
+                        self.s.feedback("alice", rating, current_rating=True)
+                    with self.s.db() as db:
+                        self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+                        self.assertEqual(db.execute("SELECT " + column + " FROM recommendations WHERE id=?",
+                                                    (rid,)).fetchone()[0], broken)
+                        db.execute("UPDATE recommendations SET base=?,score=? WHERE id=?",
+                                   (baseline, final, rid))
+                    self.assertEqual(current()["demo:one"], original)
+
+        for value in (float("nan"), True, None):
+            self.assertFalse(unit_score(value))
+        for value in (0, 1, 0.5):
+            self.assertTrue(unit_score(value))
+        restarted = Store(Path(self.tmp.name) / "data.sqlite")
+        self.assertEqual(restarted.recommendations("alice"), self.s.recommendations("alice"))
+        self.assertEqual(restarted.feedback("alice", rating, current_rating=True), {"accepted": True})
+
     def test_negative_feedback_hides_and_refills_shortlist(self):
         self.s.save_profile("alice", self.p)
         self.s.save_profile("bob", self.p)

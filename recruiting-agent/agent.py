@@ -101,12 +101,17 @@ def current_snapshot(raw, feature_json, job_id):
     return snapshot, evidence
 
 
+def unit_score(value):
+    """Stored heuristic scores must be finite numeric values in [0, 1]."""
+    return type(value) in (int, float) and 0 <= value <= 1
+
+
 def learning_evidence(rows):
     """Keep only usable, correctly bound historical rating evidence."""
     valid, invalid = [], 0
     for row in rows:
         if (current_snapshot(row["snapshot"], row["features"], row["job"]) is None or
-                type(row["base"]) not in (int, float) or not 0 <= row["base"] <= 1 or
+                not unit_score(row["base"]) or
                 type(row["rating"]) is not int or row["rating"] not in (0, 1)):
             invalid += 1
             continue
@@ -765,6 +770,7 @@ class Store:
                     (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS, now)).fetchone()
                 decoded = current_snapshot(rec["snapshot"], rec["features"], rec["job"])
                 if (current is None or decoded is None or
+                        not unit_score(rec["base"]) or not unit_score(rec["score"]) or
                         stored_object(current["payload"]) != decoded[0]["job"] or
                         self.dismissed_jobs(db, user).get(rec["job"]) == decoded[0]["job"]):
                     raise CurrentRatingConflict()
@@ -1138,7 +1144,8 @@ class Store:
         results = []
         for r in rows:
             decoded = current_snapshot(r["snapshot"], r["features"], r["job"])
-            if decoded is None:
+            if (decoded is None or not unit_score(r["base"]) or
+                    not unit_score(r["score"])):
                 continue
             snapshot, evidence = decoded
             # A source edit or damaged payload can invalidate eligibility and the draft.
