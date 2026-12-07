@@ -6,7 +6,7 @@ from threading import Barrier
 import unittest
 from unittest.mock import patch
 from pathlib import Path
-from agent import SCHEMA, Store, learn, holdout, features, profile, job, score, matched_roles
+from agent import SCHEMA, Store, learn, holdout, features, profile, job, score, matched_roles, digest
 
 
 class RecruitingTests(unittest.TestCase):
@@ -1049,7 +1049,8 @@ class RecruitingTests(unittest.TestCase):
         # Synthetic incumbent, not measured learning evidence. Refresh uses this
         # unchanged-evidence model to exercise score clipping and attribution.
         with self.s.db() as db:
-            db.execute("UPDATE models SET weights=? WHERE user=?", (json.dumps({"bias": .25}), "alice"))
+            db.execute("UPDATE models SET weights=?,version=? WHERE user=?",
+                       (json.dumps({"bias": .25}), digest({"bias": .25}), "alice"))
         self.assertEqual(self.s.recommendations("alice")[0], old)
         self.s.refresh()
         rec = self.s.recommendations("alice")[0]
@@ -1879,6 +1880,59 @@ class RecruitingTests(unittest.TestCase):
                 self.assertEqual(restarted.status("alice")["model_version"], learned)
                 self.assertTrue(restarted.status("alice")["evaluation"]["promoted"])
                 self.assertEqual(restarted.recommendations("bob"), bob)
+
+    def test_corrupt_model_recovers_from_baseline_without_affecting_other_candidates(self):
+        for user in ("alice", "bob"):
+            self.s.save_profile(user, self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        baseline = self.s.status("alice")["model_version"]
+        bob = self.s.recommendations("bob")
+        alice = self.s.recommendations("alice")[0]
+        rid = alice["recommendation_id"]
+        self.s.feedback("alice", {"recommendation_id": rid, "rating": 1, "outcome": "interview"})
+        self.s.refresh()
+        for raw, version in (
+                ("{", baseline), ("[]", baseline), ("null", baseline),
+                ('{"bias":"bad"}', baseline), ('{"bias":true}', baseline),
+                ('{"bias":NaN}', baseline), ('{"bias":Infinity}', baseline),
+                ('{"bias":0.3}', digest({"bias": .3})),
+                ('{"bias":0.2}', baseline), ('{"\\ud800":0.1}', baseline)):
+            with self.subTest(raw=raw):
+                with self.s.db() as db:
+                    db.execute("UPDATE models SET weights=?,version=? WHERE user='alice'",
+                               (raw, version))
+                restarted = Store(self.s.path)
+                status = restarted.status("alice")
+                self.assertTrue(status["model_integrity_degraded"])
+                self.assertIsNone(status["model_version"])
+                self.assertIsNone(status["evaluation"])
+                self.assertEqual(status["outcomes"], {"interview": 1})
+                restarted.refresh()
+                status = restarted.status("alice")
+                self.assertEqual(status["model_version"], baseline)
+                self.assertTrue(status["evaluation"]["recovered_invalid_model"])
+                self.assertNotIn("model_integrity_degraded", status)
+                self.assertEqual(restarted.recommendations("alice")[0]["recommendation_id"], rid)
+                self.assertEqual(restarted.recommendations("bob"), bob)
+                with restarted.db() as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings WHERE user='alice'").fetchone()[0], 1)
+                    self.assertEqual(db.execute("SELECT weights FROM models WHERE user='alice'").fetchone()[0], "{}")
+        with self.s.db() as db:
+            db.execute("UPDATE models SET report='{' WHERE user='alice'")
+        self.assertTrue(self.s.status("alice")["model_integrity_degraded"])
+        self.s.refresh()
+        self.assertTrue(self.s.status("alice")["evaluation"]["recovered_invalid_model"])
+        # Correcting a rating must commit even if the incumbent became corrupt.
+        with self.s.db() as db:
+            db.execute("UPDATE models SET weights='{' WHERE user='alice'")
+        self.s.feedback("alice", {"recommendation_id": rid, "rating": 0})
+        self.assertIsNone(self.s.status("alice")["model_version"])
+        self.assertEqual(self.s.status("alice")["outcomes"], {"interview": 1})
+        self.assertEqual(self.s.recommendations("bob"), bob)
+        self.s.refresh()
+        self.assertEqual(self.s.recommendations("alice"), [])
+        self.assertEqual(self.s.recommendations("bob"), bob)
 
     def test_corrected_rating_invalidates_only_affected_learned_model(self):
         self.s.save_profile("alice", self.p)

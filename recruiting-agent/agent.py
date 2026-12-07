@@ -147,6 +147,18 @@ def unit_score(value):
     return type(value) in (int, float) and 0 <= value <= 1
 
 
+def stored_weights(raw, version):
+    """Validate a persisted incumbent against the learner's bounds and version."""
+    weights = stored_object(raw)
+    if weights is None or any(type(v) not in (int, float) or not -.25 <= v <= .25
+                              for v in weights.values()):
+        return None
+    try:
+        return weights if digest(weights) == version else None
+    except (UnicodeError, ValueError):
+        return None
+
+
 def learning_evidence(rows):
     """Keep only usable, correctly bound historical rating evidence."""
     valid, invalid = [], 0
@@ -937,9 +949,10 @@ class Store:
     @staticmethod
     def invalidate_learned_model(db, user, rev):
         """Discard incumbent scores derived from replaced or withdrawn evidence."""
-        model = db.execute("SELECT weights FROM models WHERE user=? AND rev=?",
+        model = db.execute("SELECT weights,version FROM models WHERE user=? AND rev=?",
                            (user, rev)).fetchone()
-        if model is not None and json.loads(model["weights"]):
+        # A damaged model must not prevent a candidate from correcting feedback.
+        if model is not None and stored_weights(model["weights"], model["version"]) != {}:
             db.execute("DELETE FROM models WHERE user=? AND rev=?", (user, rev))
             db.execute("DELETE FROM shortlist WHERE user=?", (user,))
 
@@ -1027,9 +1040,13 @@ class Store:
                     "AND r.rev=f.rev AND r.job=f.job "
                     "WHERE f.user=? AND f.rev=? ORDER BY f.job", (user, rev)))
                 old = db.execute("SELECT * FROM models WHERE user=? AND rev=?", (user, rev)).fetchone()
-                weights = json.loads(old["weights"]) if old else {}
+                incumbent = stored_weights(old["weights"], old["version"]) if old else {}
+                damaged_model = old is not None and (incumbent is None or stored_object(old["report"]) is None)
+                # A corrupt incumbent is never used to score or challenge a new model.
+                # Rebuild from valid ratings against the original baseline gate.
+                weights = {} if damaged_model else incumbent
                 evidence = digest({"valid": rows, "invalid_evidence": invalid}) if invalid else digest(rows)
-                if not old or old["evidence"] != evidence:
+                if not old or damaged_model or old["evidence"] != evidence:
                     previous = weights
                     if invalid:
                         # Even a previously promoted incumbent may depend on the
@@ -1040,6 +1057,8 @@ class Store:
                                   "promoted": False, "invalid_evidence": invalid}
                     else:
                         weights, report = learn(rows, weights)
+                    if damaged_model:
+                        report["recovered_invalid_model"] = True
                     version = digest(weights)
                     db.execute("INSERT INTO models VALUES(?,?,?,?,?,?) ON CONFLICT(user) "
                                "DO UPDATE SET rev=excluded.rev,weights=excluded.weights,"
@@ -1814,16 +1833,22 @@ class Store:
 
     def status(self, user):
         with self.db(readonly=True) as db:
-            model = db.execute("SELECT version,report FROM models WHERE user=?", (user,)).fetchone()
+            model = db.execute("SELECT version,weights,report FROM models WHERE user=?", (user,)).fetchone()
+            valid_weights = model is not None and stored_weights(model["weights"], model["version"]) is not None
+            evaluation = stored_object(model["report"]) if valid_weights else None
+            degraded = model is not None and (not valid_weights or evaluation is None)
             counts = {r["stage"]: r["n"] for r in db.execute(
                 "SELECT stage,COUNT(*) n FROM outcomes WHERE user=? GROUP BY stage", (user,))}
             as_of = int(time.time())
-            return {"release": self.release, "model_version": model["version"] if model else None,
-                    "evaluation": json.loads(model["report"]) if model else None, "outcomes": counts,
+            result = {"release": self.release, "model_version": model["version"] if valid_weights else None,
+                    "evaluation": evaluation, "outcomes": counts,
                     "interview_timing": self.interview_timing(db, user, as_of=as_of),
                     "offer_timing": self.application_timing(db, user, "offer", as_of=as_of),
                     "reported_application_funnel": self.reported_application_funnel(db, user),
                     "reported_application_cohort": self.reported_application_cohort(db, user, as_of)}
+            if degraded:
+                result["model_integrity_degraded"] = True
+            return result
 
     def health(self):
         with self.db(readonly=True) as db:
