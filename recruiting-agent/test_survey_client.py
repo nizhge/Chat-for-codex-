@@ -11,6 +11,7 @@ from agent import Store, handler
 from survey_client import CandidateAPI, SurveySession, run_interaction
 from history_client import run_history, page, event_timestamp, safe_text
 from shortlist_client import run_shortlist
+from profile_client import run_recovery
 
 
 class SurveyClientTests(unittest.TestCase):
@@ -841,6 +842,23 @@ class SurveyClientTests(unittest.TestCase):
             self.a.api.request("GET", "/admin/satisfaction")
         with self.assertRaises(ValueError):
             CandidateAPI(self.origin, "abc\ninjected")
+
+    def test_explicit_recovery_client_over_actual_http(self):
+        with self.store.db() as db:
+            db.execute("UPDATE profiles SET payload=? WHERE user=?", ("{broken", "a"))
+        original_b = self.b.api.request("GET", "/profile")
+        answers = iter(["Analyst", "-", "-", "remote", "n", "y"])
+        out = []
+        run_recovery(self.a.api, "en", ask=lambda _: next(answers), show=out.append)
+        self.assertIn("Preferences recovered. Matching will update on the next cycle.", out)
+        saved = self.a.api.request("GET", "/profile")["profile"]
+        self.assertEqual(saved, {"roles": ["analyst"], "skills": [], "locations": [],
+                                 "mode": "remote", "paused": False})
+        self.assertEqual(self.b.api.request("GET", "/profile"), original_b)
+        out.clear()
+        run_recovery(self.a.api, "en", ask=lambda _: self.fail("Healthy profile prompted"),
+                     show=out.append)
+        self.assertEqual(out, ["Recovery unavailable. Reopen preferences."])
 
     def test_shortlist_client_reads_actual_candidate_http_contract(self):
         import time

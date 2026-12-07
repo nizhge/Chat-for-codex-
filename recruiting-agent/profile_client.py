@@ -115,14 +115,93 @@ def run_profile(api, lang="ru", ask=input, show=print):
          "Preferences saved. Matching will update on the next cycle.")
 
 
+def run_recovery(api, lang="ru", ask=input, show=print):
+    """Explicit full replacement; never recover automatically after a failed edit."""
+    ru = lang == "ru"
+    unavailable = ("Восстановление недоступно. Откройте настройки заново." if ru else
+                   "Recovery unavailable. Reopen preferences.")
+    uncertain = ("Восстановление не подтверждено. Проверьте настройки заново." if ru else
+                 "Recovery unconfirmed. Reopen preferences to check.")
+    try:
+        state = api.request("GET", "/profile/recovery")
+        if (not isinstance(state, dict)
+                or set(state) != {"profile_integrity_degraded", "profile_version"}
+                or state["profile_integrity_degraded"] is not True
+                or not isinstance(state["profile_version"], str)
+                or not re.fullmatch(r"[0-9a-f]{64}", state["profile_version"])):
+            raise ValueError("Invalid recovery state")
+        version = state["profile_version"]
+    except HTTPError as exc:
+        exc.close()
+        show(unavailable)
+        return
+    except (Exception, KeyboardInterrupt):
+        show(unavailable)
+        return
+    show("Настройки повреждены. Введите все предпочтения заново; история сохранится." if ru else
+         "Preferences are damaged. Enter all preferences again; history is preserved.")
+    proposed = {}
+    labels = (("Должности", "Навыки", "Локации") if ru else
+              ("Roles", "Skills", "Locations"))
+    try:
+        for field, label in zip(FIELDS[:3], labels):
+            hint = (" (через запятую" if ru else " (comma separated")
+            if field != "roles":
+                hint += ("; - — явно очистить" if ru else "; - explicitly clears")
+            raw = ask(label + hint + "): ")
+            if any(not c.isprintable() or unicodedata.category(c).startswith("C") for c in raw):
+                raise ValueError("Invisible input")
+            raw = raw.strip()
+            if raw == "-" and field != "roles":
+                proposed[field] = []
+            else:
+                if not raw or raw == "-" or any(not x.strip() for x in raw.split(",")):
+                    raise ValueError("Explicit terms required")
+                values = read_terms(raw, False)
+                if any(not v.isprintable() for v in values):
+                    raise ValueError("Invisible normalized terms")
+                proposed[field] = values
+        mode = ask("Формат any/remote/hybrid/onsite: " if ru else
+                   "Mode any/remote/hybrid/onsite: ").strip().lower()
+        paused = ask("Приостановить подбор? y/n: " if ru else
+                     "Pause matching? y/n: ").strip().lower()
+        if mode not in MODES or paused not in ("y", "n"):
+            raise ValueError("Explicit mode and pause required")
+        proposed.update(mode=mode, paused=paused == "y")
+        describe(proposed, ru, show)
+        if ask("Заменить все предпочтения? [y/N] " if ru else
+               "Replace all preferences? [y/N] ").strip().lower() != "y":
+            return
+    except (ValueError, EOFError, KeyboardInterrupt):
+        show("Некорректные данные или отмена. Ничего не отправлено." if ru else
+             "Invalid preferences or cancelled. Nothing was sent.")
+        return
+    try:
+        saved, saved_version = snapshot(api.request("PUT", "/profile/recovery", {
+            "profile": proposed, "expected_profile_version": version, "confirm_recovery": True}))
+        if saved != proposed or saved_version == version:
+            raise ValueError("Unexpected recovered profile")
+    except HTTPError as exc:
+        status = exc.code
+        exc.close()
+        show(unavailable if status in (404, 409) else uncertain)
+        return
+    except (Exception, KeyboardInterrupt):
+        show(uncertain)
+        return
+    show("Предпочтения восстановлены. Подбор обновится в следующем цикле." if ru else
+         "Preferences recovered. Matching will update on the next cycle.")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Read and edit existing candidate preferences")
     parser.add_argument("--origin", default="http://127.0.0.1:8765")
     parser.add_argument("--lang", choices=("ru", "en"), default="ru")
+    parser.add_argument("--recover", action="store_true", help="Explicitly replace damaged preferences")
     args = parser.parse_args()
     try:
         token = os.environ.get("RECRUITING_CANDIDATE_TOKEN") or getpass.getpass("Candidate token: ")
-        run_profile(CandidateAPI(args.origin, token), args.lang)
+        (run_recovery if args.recover else run_profile)(CandidateAPI(args.origin, token), args.lang)
     except (Exception, KeyboardInterrupt) as exc:
         print("Profile interrupted:", type(exc).__name__)
         return 1

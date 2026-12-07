@@ -52,6 +52,7 @@ class CandidateAPI:
             r"/recommendations/history\?limit=(?:[1-9]|[1-9][0-9]|100)(?:&after=[0-9a-f]{64})?", path)
         if not history_route and (method, path) not in {
             ("GET", "/profile"), ("PUT", "/profile/preferences"),
+            ("GET", "/profile/recovery"), ("PUT", "/profile/recovery"),
             ("GET", "/status"), ("GET", "/recommendations"), ("GET", "/satisfaction/preferences"),
             ("PUT", "/satisfaction/preferences"), ("POST", "/satisfaction/prompt"),
             ("POST", "/satisfaction"), ("POST", "/satisfaction/skip"),
