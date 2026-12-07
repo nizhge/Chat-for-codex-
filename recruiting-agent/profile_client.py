@@ -52,6 +52,33 @@ def describe(p, ru, show):
          "Matching paused: " + ("yes" if p["paused"] else "no"))
 
 
+def run_status(api, lang="ru", show=print):
+    """Inspect current preferences without offering or attempting a write."""
+    ru = lang == "ru"
+    unavailable = ("Не удалось прочитать настройки. Изменения не отправлялись." if ru else
+                   "Could not read preferences. No changes sent.")
+    try:
+        current, _ = snapshot(api.request("GET", "/profile"))
+    except HTTPError as exc:
+        status = exc.code
+        exc.close()
+        if status == 409:
+            show("Настройки недоступны. --recover проверит возможность восстановления." if ru else
+                 "Preferences unavailable. --recover checks whether recovery is possible.")
+        elif status == 404:
+            show("Профиль не найден." if ru else "Profile not found.")
+        else:
+            show(unavailable)
+        return 1
+    except (Exception, KeyboardInterrupt):
+        show(unavailable)
+        return 1
+    describe(current, ru, show)
+    show("Это текущие настройки, а не подтверждение предыдущей записи. Изменения не отправлялись." if ru else
+         "These are current preferences, not confirmation of an earlier write. No changes sent.")
+    return 0
+
+
 def run_profile(api, lang="ru", ask=input, show=print):
     ru = lang == "ru"
     current, version = snapshot(api.request("GET", "/profile"))
@@ -103,13 +130,13 @@ def run_profile(api, lang="ru", ask=input, show=print):
             show("Профиль изменился. Откройте настройки заново." if ru else
                  "Profile changed. Reopen preferences.")
         else:
-            show("Сохранение не подтверждено. Проверьте настройки заново." if ru else
-                 "Save unconfirmed. Reopen preferences to check.")
+            show("Сохранение не подтверждено. Проверьте настройки через --status." if ru else
+                 "Save unconfirmed. Use --status to check current preferences.")
         exc.close()
         return
     except (Exception, KeyboardInterrupt):
-        show("Сохранение не подтверждено. Проверьте настройки заново." if ru else
-             "Save unconfirmed. Reopen preferences to check.")
+        show("Сохранение не подтверждено. Проверьте настройки через --status." if ru else
+             "Save unconfirmed. Use --status to check current preferences.")
         return
     show("Предпочтения сохранены. Подбор обновится в следующем цикле." if ru else
          "Preferences saved. Matching will update on the next cycle.")
@@ -120,8 +147,8 @@ def run_recovery(api, lang="ru", ask=input, show=print):
     ru = lang == "ru"
     unavailable = ("Восстановление недоступно. Откройте настройки заново." if ru else
                    "Recovery unavailable. Reopen preferences.")
-    uncertain = ("Восстановление не подтверждено. Проверьте настройки заново." if ru else
-                 "Recovery unconfirmed. Reopen preferences to check.")
+    uncertain = ("Восстановление не подтверждено. Проверьте настройки через --status." if ru else
+                 "Recovery unconfirmed. Use --status to check current preferences.")
     try:
         state = api.request("GET", "/profile/recovery")
         if (not isinstance(state, dict)
@@ -197,11 +224,16 @@ def main():
     parser = argparse.ArgumentParser(description="Read and edit existing candidate preferences")
     parser.add_argument("--origin", default="http://127.0.0.1:8765")
     parser.add_argument("--lang", choices=("ru", "en"), default="ru")
-    parser.add_argument("--recover", action="store_true", help="Explicitly replace damaged preferences")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--recover", action="store_true", help="Explicitly replace damaged preferences")
+    action.add_argument("--status", action="store_true", help="Read current preferences without edits")
     args = parser.parse_args()
     try:
         token = os.environ.get("RECRUITING_CANDIDATE_TOKEN") or getpass.getpass("Candidate token: ")
-        (run_recovery if args.recover else run_profile)(CandidateAPI(args.origin, token), args.lang)
+        api = CandidateAPI(args.origin, token)
+        if args.status:
+            return run_status(api, args.lang)
+        (run_recovery if args.recover else run_profile)(api, args.lang)
     except (Exception, KeyboardInterrupt) as exc:
         print("Profile interrupted:", type(exc).__name__)
         return 1
