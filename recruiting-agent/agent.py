@@ -101,6 +101,19 @@ def current_snapshot(raw, feature_json, job_id):
     return snapshot, evidence
 
 
+def learning_evidence(rows):
+    """Keep only usable, correctly bound historical rating evidence."""
+    valid, invalid = [], 0
+    for row in rows:
+        if (current_snapshot(row["snapshot"], row["features"], row["job"]) is None or
+                type(row["base"]) not in (int, float) or not 0 <= row["base"] <= 1 or
+                type(row["rating"]) is not int or row["rating"] not in (0, 1)):
+            invalid += 1
+            continue
+        valid.append({k: row[k] for k in ("job", "rating", "features", "base")})
+    return valid, invalid
+
+
 def clean(value, limit=200):
     if not isinstance(value, str) or not value.strip() or len(value) > limit:
         raise ValueError("Invalid or missing text field")
@@ -873,9 +886,15 @@ class Store:
         rows = db.execute(
             "SELECT f.job,r.snapshot FROM ratings f "
             "JOIN profiles p ON p.user=f.user AND p.rev=f.rev "
-            "JOIN recommendations r ON r.id=f.rec AND r.user=f.user AND r.rev=f.rev "
+            "JOIN recommendations r ON r.id=f.rec AND r.user=f.user AND r.rev=f.rev AND r.job=f.job "
             "WHERE f.user=? AND f.rating=0", (user,))
-        return {r["job"]: json.loads(r["snapshot"])["job"] for r in rows}
+        dismissed = {}
+        for row in rows:
+            snapshot = stored_object(row["snapshot"])
+            job = snapshot.get("job") if snapshot is not None else None
+            if isinstance(job, dict) and job.get("id") == row["job"]:
+                dismissed[row["job"]] = job
+        return dismissed
 
     @staticmethod
     def _automatic_attempt(db):
@@ -930,16 +949,25 @@ class Store:
                 db.execute("DELETE FROM shortlist WHERE user=?", (user,))
                 if p["paused"]:
                     continue
-                rows = [dict(r) for r in db.execute(
-                    "SELECT f.job,f.rating,r.features,r.base FROM ratings f "
-                    "JOIN recommendations r ON r.id=f.rec AND r.user=f.user "
-                    "WHERE f.user=? AND f.rev=? ORDER BY f.job", (user, rev))]
+                rows, invalid = learning_evidence(db.execute(
+                    "SELECT f.job,f.rating,r.features,r.base,r.snapshot FROM ratings f "
+                    "LEFT JOIN recommendations r ON r.id=f.rec AND r.user=f.user "
+                    "AND r.rev=f.rev AND r.job=f.job "
+                    "WHERE f.user=? AND f.rev=? ORDER BY f.job", (user, rev)))
                 old = db.execute("SELECT * FROM models WHERE user=? AND rev=?", (user, rev)).fetchone()
                 weights = json.loads(old["weights"]) if old else {}
-                evidence = digest(rows)
+                evidence = digest({"valid": rows, "invalid_evidence": invalid}) if invalid else digest(rows)
                 if not old or old["evidence"] != evidence:
                     previous = weights
-                    weights, report = learn(rows, weights)
+                    if invalid:
+                        # Even a previously promoted incumbent may depend on the
+                        # damaged rows. Do not learn or retain it until evidence is usable.
+                        weights = {}
+                        report = {"train": sum(not holdout(r["job"]) for r in rows),
+                                  "holdout": sum(holdout(r["job"]) for r in rows),
+                                  "promoted": False, "invalid_evidence": invalid}
+                    else:
+                        weights, report = learn(rows, weights)
                     version = digest(weights)
                     db.execute("INSERT INTO models VALUES(?,?,?,?,?,?) ON CONFLICT(user) "
                                "DO UPDATE SET rev=excluded.rev,weights=excluded.weights,"

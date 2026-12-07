@@ -1591,6 +1591,65 @@ class RecruitingTests(unittest.TestCase):
             self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings WHERE user='alice'").fetchone()[0], 19)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM model_history WHERE user='alice'").fetchone()[0], 1)
 
+    def test_damaged_rating_evidence_resets_learning_without_deleting_feedback(self):
+        self.s.save_profile("alice", self.p)
+        self.s.save_profile("bob", self.p)
+        counts = {False: 0, True: 0}
+        items, labels = [], {}
+        for i in range(200):
+            jid = "demo:" + str(i)
+            held = holdout(jid)
+            if counts[held] >= (5 if held else 15):
+                continue
+            rating = counts[held] % 2
+            counts[held] += 1
+            items.append(dict(self.j, id=str(i), skills=["python"] if rating else ["sql"]))
+            labels[jid] = rating
+        self.assertEqual(counts, {False: 15, True: 5})
+        self.s.ingest("demo", items)
+        self.s.refresh()
+        baseline = self.s.status("bob")["model_version"]
+        for user in ("alice", "bob"):
+            for rec in self.s.recommendations(user):
+                self.s.feedback(user, {"recommendation_id": rec["recommendation_id"],
+                                       "rating": labels[rec["job"]["id"]]})
+        self.s.refresh()
+        learned = self.s.status("alice")["model_version"]
+        self.assertNotEqual(learned, baseline)
+        self.assertTrue(self.s.status("alice")["evaluation"]["promoted"])
+        bob = self.s.recommendations("bob")
+        target = next(jid for jid, rating in labels.items() if not rating and not holdout(jid))
+        with self.s.db() as db:
+            row = db.execute("SELECT r.id,r.snapshot,r.features,r.base FROM ratings f "
+                             "JOIN recommendations r ON r.id=f.rec WHERE f.user=? AND f.job=?",
+                             ("alice", target)).fetchone()
+            rid, snapshot, evidence, base = tuple(row)
+        for column, broken in (("features", "{"), ("features", "[2]"),
+                               ("snapshot", "{"), ("base", "invalid")):
+            with self.subTest(column=column, broken=broken):
+                with self.s.db() as db:
+                    db.execute("UPDATE recommendations SET " + column + "=? WHERE id=?", (broken, rid))
+                restarted = Store(self.s.path)
+                restarted.refresh()
+                status = restarted.status("alice")
+                self.assertEqual(status["model_version"], baseline)
+                self.assertEqual(status["evaluation"], {"train": 14, "holdout": 5,
+                                                        "promoted": False, "invalid_evidence": 1})
+                self.assertTrue(restarted.recommendations("alice"))
+                self.assertTrue(all(r["match_explanation"]["personalization_adjustment"] == 0
+                                    for r in restarted.recommendations("alice")))
+                self.assertEqual(restarted.recommendations("bob"), bob)
+                with restarted.db() as db:
+                    self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings WHERE user='alice'").fetchone()[0], 20)
+                    self.assertEqual(db.execute("SELECT " + column + " FROM recommendations WHERE id=?",
+                                                (rid,)).fetchone()[0], broken)
+                    db.execute("UPDATE recommendations SET snapshot=?,features=?,base=? WHERE id=?",
+                               (snapshot, evidence, base, rid))
+                restarted.refresh()
+                self.assertEqual(restarted.status("alice")["model_version"], learned)
+                self.assertTrue(restarted.status("alice")["evaluation"]["promoted"])
+                self.assertEqual(restarted.recommendations("bob"), bob)
+
     def test_corrected_rating_invalidates_only_affected_learned_model(self):
         self.s.save_profile("alice", self.p)
         self.s.save_profile("bob", self.p)
