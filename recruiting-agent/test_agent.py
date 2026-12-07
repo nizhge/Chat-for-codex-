@@ -1231,6 +1231,62 @@ class RecruitingTests(unittest.TestCase):
         self.assertEqual(current()["demo:one"], original)
         self.assertEqual(restarted.feedback("alice", rating, current_rating=True), {"accepted": True})
 
+
+    def test_refresh_isolates_damaged_candidate_preferences(self):
+        from agent import CurrentRatingConflict
+
+        for user in ("alice", "bob"):
+            self.s.save_profile(user, self.p)
+        self.s.ingest("demo", [self.j])
+        self.s.refresh()
+        alice = self.s.recommendations("alice")[0]
+        bob = self.s.recommendations("bob")
+        rid = alice["recommendation_id"]
+        rating = {"recommendation_id": rid, "rating": 1,
+                  "expected_rating_version": alice["rating_version"]}
+        self.s.feedback("alice", {"recommendation_id": rid, "outcome": "interview"})
+        with self.s.db() as db:
+            raw, rev = db.execute("SELECT payload,rev FROM profiles WHERE user='alice'").fetchone()
+        p = json.loads(raw)
+        damaged = [(bad, rev) for bad in ("{", "[]", "{}")]
+        damaged += [(json.dumps(dict(p, **change)), rev) for change in (
+            {"roles": [4]}, {"roles": []}, {"mode": []}, {"paused": 1},
+            {"skills": ["sql"]}, {"roles": [chr(0xd800)]}, {"locations": "x"})]
+        damaged.append((raw, "bad"))
+        for payload, version in damaged:
+            with self.subTest(payload=payload, version=version):
+                with self.s.db() as db:
+                    db.execute("UPDATE profiles SET payload=?,rev=? WHERE user='alice'",
+                               (payload, version))
+                self.assertEqual(self.s.recommendations("alice"), [])
+                with self.assertRaises(CurrentRatingConflict):
+                    self.s.feedback("alice", rating, current_rating=True)
+                token = self.s.begin_automatic_attempt()
+                self.s.refresh(feed_results={}, attempt_token=token)
+                restarted = Store(self.s.path)
+                view = restarted.recommendation_view("alice")
+                self.assertEqual(view["matching_state"], "awaiting_refresh")
+                self.assertIs(view["profile_integrity_degraded"], True)
+                self.assertIsNone(view["matching_cycle"])
+                self.assertEqual(view["recommendations"], [])
+                other = restarted.recommendation_view("bob")
+                self.assertEqual(other["recommendations"], bob)
+                self.assertEqual(other["automatic_matching_attempt"]["state"], "completed")
+                self.assertNotIn("profile_integrity_degraded", other)
+                self.assertEqual(restarted.status("alice")["outcomes"], {"interview": 1})
+                with restarted.db() as db:
+                    self.assertIsNone(db.execute(
+                        "SELECT token FROM matching_refresh_versions WHERE user='alice'").fetchone())
+                    self.assertEqual(tuple(db.execute(
+                        "SELECT payload,rev FROM profiles WHERE user='alice'").fetchone()),
+                        (payload, version))
+                restarted.save_profile("alice", self.p)
+                self.assertEqual(restarted.recommendation_view("alice")["matching_state"],
+                                 "awaiting_refresh")
+                restarted.refresh()
+                self.assertEqual(restarted.recommendations("alice")[0]["recommendation_id"], rid)
+                self.assertNotIn("profile_integrity_degraded", restarted.recommendation_view("alice"))
+
     def test_refresh_isolates_damaged_stored_source_jobs(self):
         self.s.save_profile("alice", self.p)
         self.s.save_profile("bob", self.p)

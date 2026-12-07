@@ -96,6 +96,16 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         _, rows = render_view(unsafe, "en", button, list)
         self.assertEqual(len(rows), 4)
 
+
+    def test_profile_integrity_warning_is_candidate_scoped_empty_state(self):
+        value = dict(view(0), matching_state="awaiting_refresh", profile_integrity_degraded=True)
+        for lang, phrase in (("en", "Recovery required"), ("ru", "Требуется восстановление")):
+            message, keyboard = render_view(value, lang, button, list)
+            self.assertIn(phrase, message)
+            self.assertNotIn("No current recommendations", message)
+            self.assertFalse(any(b.get("callback_data", "").startswith("raf:good:")
+                                 for row in keyboard for b in row))
+
     def test_integrity_warning_empty_and_partial(self):
         for lang, warning in (("en", "Shortlist incomplete"), ("ru", "Подборка неполная")):
             for n in (0, 1):

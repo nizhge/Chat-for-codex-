@@ -78,6 +78,27 @@ class ShortlistRenderTests(unittest.TestCase):
                     run_shortlist(api, lang, out.append)
                 self.assertEqual(out, [])
 
+
+    def test_profile_integrity_warning_does_not_suggest_waiting_for_matching(self):
+        from shortlist_client import integrity_labels
+
+        class DamagedProfileAPI(FakeAPI):
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state="awaiting_refresh",
+                            profile_integrity_degraded=True)
+
+        for lang, phrase in (("en", "Recovery required"), ("ru", "Требуется восстановление")):
+            out = []
+            run_shortlist(DamagedProfileAPI([]), lang, out.append, feedback=True,
+                          ask=lambda _: self.fail("Damaged profile must not prompt for rating"))
+            self.assertTrue(any(phrase in line for line in out))
+            self.assertFalse(any("No completed matching cycle" in line for line in out))
+        for invalid in (False, 1, None, "true"):
+            with self.assertRaises(ValueError):
+                integrity_labels({"profile_integrity_degraded": invalid}, "awaiting_refresh", "en")
+        with self.assertRaises(ValueError):
+            integrity_labels({"profile_integrity_degraded": True}, "ready", "en")
+
     def test_source_integrity_warning_is_localized_and_validated(self):
         from shortlist_client import integrity_labels
 

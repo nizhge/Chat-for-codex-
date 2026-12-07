@@ -286,6 +286,12 @@ def attempt_labels(attempt, state, lang):
 
 def integrity_labels(payload, state, lang):
     """Optional additive evidence; do not expose raw records or imply no matches."""
+    if "profile_integrity_degraded" in payload:
+        if (payload["profile_integrity_degraded"] is not True or state != "awaiting_refresh"
+                or "shortlist_invalid_records" in payload or "source_integrity_degraded" in payload):
+            raise ValueError("Invalid profile integrity evidence")
+        return ["Подбор недоступен: повреждены сохранённые настройки профиля. Требуется восстановление." if lang == "ru" else
+                "Matching unavailable: stored profile preferences are damaged. Recovery required."]
     count = payload.get("shortlist_invalid_records")
     if "shortlist_invalid_records" in payload and (
             type(count) is not int or not 1 <= count <= 30 or

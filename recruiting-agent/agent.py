@@ -226,6 +226,17 @@ def revision(p):
     return digest({k: v for k, v in p.items() if k != "paused"})
 
 
+def stored_profile(raw, rev):
+    """Validate persisted preferences without repairing or reinterpreting them."""
+    p = stored_object(raw)
+    if p is None or set(p) != {"roles", "skills", "locations", "mode", "paused"}:
+        return None
+    try:
+        return p if profile(p) == p and revision(p) == rev else None
+    except (ValueError, TypeError, UnicodeError):
+        return None
+
+
 def job(raw, source):
     if not isinstance(raw, dict):
         raise ValueError("Expected job object")
@@ -828,7 +839,8 @@ class Store:
             if current_rating:
                 # Use the same transaction and eligibility rules as the current shortlist.
                 current = db.execute(
-                    "SELECT j.payload,d.digest AS source_digest FROM shortlist s JOIN jobs j ON j.id=? "
+                    "SELECT j.payload,d.digest AS source_digest,p.payload AS profile_payload "
+                    "FROM shortlist s JOIN jobs j ON j.id=? "
                     "LEFT JOIN job_source_observations o ON o.id=j.id "
                     "LEFT JOIN job_source_revisions sr ON sr.id=j.id "
                     "LEFT JOIN job_source_payload_digests d ON d.id=j.id AND d.revision=sr.revision "
@@ -837,7 +849,8 @@ class Store:
                     "AND CASE WHEN json_valid(j.payload) THEN json_extract(j.payload,'$.active') END=1",
                     (rec["job"], rec["rev"], user, rec_id, now - FRESH_SECONDS, now)).fetchone()
                 decoded = current_snapshot(rec["snapshot"], rec["features"], rec["job"])
-                if (current is None or decoded is None or
+                p = stored_profile(current["profile_payload"], rec["rev"]) if current else None
+                if (current is None or p is None or p["paused"] or decoded is None or
                         not unit_score(rec["base"]) or not unit_score(rec["score"]) or
                         not source_payload_intact(current["payload"], current["source_digest"]) or
                         stored_object(current["payload"]) != decoded[0]["job"] or
@@ -1030,8 +1043,12 @@ class Store:
                 elif j["active"]:
                     jobs.append((j, row["observed_at"]))
             for row in db.execute("SELECT * FROM profiles").fetchall():
-                user, rev, p = row["user"], row["rev"], json.loads(row["payload"])
+                user, rev, p = row["user"], row["rev"], stored_profile(row["payload"], row["rev"])
                 db.execute("DELETE FROM shortlist WHERE user=?", (user,))
+                if p is None:
+                    # No ranking or completion claim for damaged preferences.
+                    db.execute("DELETE FROM matching_refresh_versions WHERE user=?", (user,))
+                    continue
                 if p["paused"]:
                     continue
                 rows, invalid = learning_evidence(db.execute(
@@ -1166,20 +1183,27 @@ class Store:
 
     def recommendations(self, user):
         with self.db(readonly=True) as db:
+            row = db.execute("SELECT payload,rev FROM profiles WHERE user=?", (user,)).fetchone()
+            if row is None or stored_profile(row["payload"], row["rev"]) is None:
+                return []
             return self._recommendations(db, user)[0]
 
     def recommendation_view(self, user, interval=300):
         """Candidate-scoped shortlist and readiness from one read transaction."""
         with self.db(readonly=True) as db:
             row = db.execute(
-                "SELECT p.payload,v.token AS current_version,m.token AS completed_version "
+                "SELECT p.payload,p.rev,v.token AS current_version,m.token AS completed_version "
                 "FROM profiles p LEFT JOIN profile_edit_versions v ON v.user=p.user "
                 "LEFT JOIN matching_refresh_versions m ON m.user=p.user WHERE p.user=?",
                 (user,)).fetchone()
-            items, invalid_records = self._recommendations(db, user)
+            p = stored_profile(row["payload"], row["rev"]) if row is not None else None
+            profile_degraded = row is not None and p is None
+            items, invalid_records = ([], 0) if profile_degraded else self._recommendations(db, user)
             if row is None:
                 state = "profile_required"
-            elif json.loads(row["payload"])["paused"]:
+            elif profile_degraded:
+                state = "awaiting_refresh"
+            elif p["paused"]:
                 state = "paused"
             elif items:
                 state = "ready"
@@ -1222,6 +1246,8 @@ class Store:
                 result["shortlist_invalid_records"] = invalid_records
             if source_degraded:
                 result["source_integrity_degraded"] = True
+            if profile_degraded:
+                result["profile_integrity_degraded"] = True
             return result
 
     def _recommendations(self, db, user):
