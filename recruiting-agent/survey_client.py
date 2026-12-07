@@ -67,7 +67,12 @@ class CandidateAPI:
                           headers={"Authorization": "Bearer " + self.token,
                                    "Content-Type": "application/json", "Accept": "application/json"})
         with build_opener(NoRedirect()).open(request, timeout=10) as response:
+            # Bounded HTTPResponse.read(n) can return a valid JSON prefix at EOF
+            # without raising IncompleteRead, even with a larger Content-Length.
+            expected = response.length
             raw = response.read(1_048_577)
+            if expected is not None and len(raw) != expected:
+                raise ValueError("Incomplete API response")
         if len(raw) > 1_048_576:
             raise ValueError("Response too large")
         result = json.loads(raw)

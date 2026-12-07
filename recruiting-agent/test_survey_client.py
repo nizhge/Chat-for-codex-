@@ -860,6 +860,73 @@ class SurveyClientTests(unittest.TestCase):
                      show=out.append)
         self.assertEqual(out, ["Recovery unavailable. Reopen preferences."])
 
+    def test_recovery_bridge_relink_and_truncated_receipt_over_http(self):
+        import asyncio
+        from unittest.mock import patch
+        from resumetto_binding import BindingGrant, LinkedCandidateResolver
+        from resumetto_bot_bridge import AsyncFeedbackBridge
+
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                   "company": "Synthetic", "url": "https://example.org/one"}])
+        self.store.refresh()
+        rec = self.a.api.request("GET", "/recommendations")["recommendations"][0]["recommendation_id"]
+        self.a.api.request("POST", "/feedback", {"recommendation_id": rec, "rating": 1})
+        self.a.api.request("POST", "/feedback", {"recommendation_id": rec, "outcome": "interview"})
+        original_b = self.b.api.request("GET", "/profile")
+        with self.store.db() as db:
+            db.execute("UPDATE profiles SET payload=? WHERE user=?", ("{broken", "a"))
+        damaged = self.a.api.request("GET", "/profile/recovery")
+        grants = {1: BindingGrant(1, "1" * 64, self.a.api),
+                  2: BindingGrant(2, "2" * 64, self.b.api)}
+        bridge = AsyncFeedbackBridge(LinkedCandidateResolver(grants.get), enabled=True)
+        a = dict(actor_id=1, chat_id=1, chat_type="private")
+        b = dict(actor_id=2, chat_id=2, chat_type="private")
+        raw = "Analyst | Python | - | remote | n"
+        sent = []
+        cls = self.server.RequestHandlerClass
+        send_header = cls.send_header
+
+        def truncated_header(instance, key, value):
+            if (instance.command == "PUT" and instance.path == "/profile/recovery"
+                    and key.lower() == "content-length"):
+                sent.append(1)
+                # Real committed response, valid JSON bytes, missing declared tail.
+                value = str(int(value) + 10)
+            return send_header(instance, key, value)
+
+        async def scenario():
+            old = await bridge.preview_recovery(**a, raw=raw)
+            self.assertEqual(old["status"], "recovery_preview")
+            token = old["callback"]
+            self.assertEqual(await bridge.dispatch_callback(**b, data=token),
+                             {"status": "reopen_settings"})
+            grants.pop(1)
+            self.assertEqual(await bridge.dispatch_callback(**a, data=token),
+                             {"status": "not_linked"})
+            grants[1] = BindingGrant(1, "3" * 64, self.a.api)
+            self.assertEqual(await bridge.dispatch_callback(**a, data=token),
+                             {"status": "reopen_settings"})
+            self.assertEqual(self.a.api.request("GET", "/profile/recovery"), damaged)
+            fresh = await bridge.preview_recovery(**a, raw=raw)
+            self.assertEqual(fresh["status"], "recovery_preview")
+            with patch.object(cls, "send_header", truncated_header):
+                self.assertEqual(await bridge.dispatch_callback(**a, data=fresh["callback"]),
+                                 {"status": "recovery_unconfirmed"})
+                self.assertEqual(await bridge.dispatch_callback(**a, data=fresh["callback"]),
+                                 {"status": "reopen_settings"})
+            self.assertEqual(sent, [1])
+            saved = self.a.api.request("GET", "/profile")
+            self.assertEqual(saved["profile"], fresh["profile"])
+            self.assertNotEqual(saved["profile_version"], damaged["profile_version"])
+            self.assertEqual(await bridge.preview_recovery(**a, raw=raw),
+                             {"status": "recovery_unavailable"})
+
+        asyncio.run(scenario())
+        self.assertEqual(self.b.api.request("GET", "/profile"), original_b)
+        with self.store.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM outcomes WHERE user='a' AND stage='interview'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM ratings WHERE user='a'").fetchone()[0], 1)
+
     def test_shortlist_client_reads_actual_candidate_http_contract(self):
         import time
         observed = int(time.time()) - 60
