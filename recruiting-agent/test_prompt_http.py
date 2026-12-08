@@ -1,6 +1,8 @@
 """Synthetic HTTP integration tests for opt-in customer discovery."""
 import http.client
+import io
 import json
+import socket
 import tempfile
 import threading
 import unittest
@@ -32,10 +34,10 @@ class PromptHTTPTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=3)
 
-    def request(self, method, path, data=None, user="a"):
+    def request(self, method, path, data=None, user="a", *, raw_body=None):
         token = self.admin if user == "admin" else self.tokens.get(user)
         headers = {"Authorization": "Bearer " + token} if token else {}
-        body = json.dumps(data) if data is not None else None
+        body = raw_body if raw_body is not None else (json.dumps(data) if data is not None else None)
         with_connection = http.client.HTTPConnection("127.0.0.1", self.server.server_port,
                                                       timeout=5)
         try:
@@ -54,6 +56,226 @@ class PromptHTTPTests(unittest.TestCase):
                                       {"enabled": enabled}, user),
                          (200, {"enabled": enabled}))
 
+
+    def test_idle_connections_close_without_mutation_and_service_recovers(self):
+        # Verify the production default; shorten only this server's timeout
+        # to keep the actual loopback socket regression fast.
+        handler_class = self.server.RequestHandlerClass
+        self.assertEqual(handler_class.timeout, 10)
+        prefix = (b"PUT /satisfaction/preferences HTTP/1.0\r\n"
+                  b"Authorization: Bearer " + self.tokens["a"].encode() + b"\r\n"
+                  b"Content-Length: 100\r\n")
+        with patch.object(handler_class, "timeout", 0.25):
+            for wire in (b"", prefix, prefix + b"\r\n" + b'{"enabled":true}'):
+                with self.subTest(wire_length=len(wire)), socket.create_connection(
+                        ("127.0.0.1", self.server.server_port), timeout=3) as client:
+                    if wire:
+                        client.sendall(wire)
+                    # Keep the write side open; this is a stall, not EOF.
+                    self.assertEqual(client.recv(1), b"")
+                self.assertEqual(self.request("GET", "/satisfaction/preferences"),
+                                 (200, {"enabled": False}))
+            self.assertEqual(self.request("GET", "/satisfaction/preferences", user="b"),
+                             (200, {"enabled": False}))
+            self.enable()
+            self.assertEqual(self.request("GET", "/satisfaction/preferences"),
+                             (200, {"enabled": True}))
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.satisfaction_preferences("a"), {"enabled": True})
+        self.assertEqual(reopened.satisfaction_preferences("b"), {"enabled": False})
+
+    def test_ambiguous_json_cannot_change_candidate_state(self):
+        invalid = (400, {"error": "Invalid request"})
+        path = "/satisfaction/preferences"
+        for raw in ('{"enabled":false,"enabled":true}',
+                    r'{"enabled":false,"\u0065nabled":true}',
+                    '{"enabled":true,"enabled":true}'):
+            with self.subTest(raw=raw):
+                self.assertEqual(self.request("PUT", path, raw_body=raw), invalid)
+                self.assertEqual(self.request("GET", path), (200, {"enabled": False}))
+        self.enable()
+        self.assertEqual(self.request("PUT", path, raw_body='{"enabled":true,"enabled":false}'),
+                         invalid)
+        self.assertEqual(self.request("GET", path), (200, {"enabled": True}))
+        self.assertEqual(self.request("GET", path, user="b"), (200, {"enabled": False}))
+
+        # Duplicate nested fields must be rejected even if the edit token is valid.
+        status, snapshot = self.request("GET", "/profile")
+        self.assertEqual(status, 200)
+        other = self.request("GET", "/profile", user="b")
+        edited = dict(snapshot["profile"], roles=["data analyst"])
+        payload = {"profile": edited, "expected_profile_version": snapshot["profile_version"]}
+        raw = json.dumps(payload).replace('"roles": ["data analyst"]',
+                                         '"roles": ["product manager"], "roles": ["data analyst"]')
+        self.assertNotEqual(raw, json.dumps(payload))
+        self.assertEqual(self.request("PUT", "/profile/preferences", raw_body=raw), invalid)
+        self.assertEqual(self.request("GET", "/profile"), (200, snapshot))
+        self.assertEqual(self.request("GET", "/profile", user="b"), other)
+        self.assertEqual(self.request("PUT", "/profile/preferences", payload)[0], 200)
+        self.assertEqual(self.request("GET", "/profile")[1]["profile"], edited)
+        self.assertEqual(Store(self.store.path, "release-1").get_profile("a")["profile"], edited)
+
+    def test_ambiguous_json_job_batch_is_atomic(self):
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/one"}
+        second = dict(job, id="two")
+        payload = {"source": "demo", "jobs": [job, second]}
+        raw = json.dumps(payload).replace('"id": "two"', '"id": "three", "id": "two"')
+        self.assertNotEqual(raw, json.dumps(payload))
+        self.assertEqual(self.request("POST", "/jobs", user="admin", raw_body=raw),
+                         (400, {"error": "Invalid request"}))
+        with self.store.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM jobs").fetchone()[0], 0)
+        # Repeated key names in different objects remain valid.
+        self.assertEqual(self.request("POST", "/jobs", payload, "admin"), (200, {"ingested": 2}))
+        with Store(self.store.path, "release-1").db(readonly=True) as db:
+            self.assertEqual({row[0] for row in db.execute("SELECT id FROM jobs")},
+                             {"demo:one", "demo:two"})
+
+    def test_json_depth_limit_and_recovery(self):
+        invalid = (400, {"error": "Invalid request"})
+        path = "/satisfaction/preferences"
+        for depth in (32, 1500):
+            raw = '{"enabled":' + '[' * depth + 'true' + ']' * depth + '}'
+            self.assertEqual(self.request("PUT", path, raw_body=raw), invalid)
+            self.assertEqual(self.request("GET", path), (200, {"enabled": False}))
+        self.enable()
+
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/one"}
+        # Root object, jobs array, job object, then 29 nested arrays: depth 32.
+        def nested(item, depth):
+            return json.dumps(item)[:-1] + ',"extra":' + '[' * depth + '0' + ']' * depth + '}'
+
+        def batch(items):
+            return '{"source":"demo","jobs":[' + ','.join(items) + ']}'
+
+        self.assertEqual(self.request("POST", "/jobs", user="admin",
+                                      raw_body=batch([nested(job, 29)])),
+                         (200, {"ingested": 1}))
+        for depth in (30, 1500):
+            raw = batch([json.dumps(dict(job, id="unexpected")), nested(dict(job, id="two"), depth)])
+            self.assertEqual(self.request("POST", "/jobs", user="admin", raw_body=raw), invalid)
+            with Store(self.store.path, "release-1").db(readonly=True) as db:
+                self.assertEqual({row[0] for row in db.execute("SELECT id FROM jobs")}, {"demo:one"})
+        # Brackets inside strings do not contribute to container depth.
+        self.assertEqual(self.request("POST", "/jobs", {"source": "demo",
+                         "jobs": [dict(job, id="two", extra="[" * 1500)]}, "admin"),
+                         (200, {"ingested": 1}))
+
+    def test_http_body_framing_rejects_ambiguous_and_incomplete_writes(self):
+        path = "/satisfaction/preferences"
+        payload = b'{"enabled":true}'
+        length = str(len(payload))
+        cl = "Content-Length: " + length
+
+        def raw_request(headers, body):
+            wire = ("PUT " + path + " HTTP/1.0\r\n"
+                    "Authorization: Bearer " + self.tokens["a"] + "\r\n"
+                    + headers + "\r\n\r\n").encode("ascii") + body
+            with socket.create_connection(("127.0.0.1", self.server.server_port), timeout=5) as sock:
+                sock.sendall(wire)
+                # A syntactically valid prefix is not a complete framed body.
+                sock.shutdown(socket.SHUT_WR)
+                response = http.client.HTTPResponse(sock)
+                try:
+                    response.begin()
+                    return response.status, json.loads(response.read())
+                finally:
+                    response.close()
+
+        invalid = (400, {"error": "Invalid request"})
+        for headers, body in (
+            ("X-Test: missing-length", payload),
+            (cl + "\r\n" + cl, payload),
+            (cl + "\r\nContent-Length: 0", payload),
+            (cl + ", " + length, payload),
+            ("Content-Length: +" + length, payload),
+            (cl + "\r\nTransfer-Encoding: chunked", payload),
+            (cl + "\r\nTransfer-Encoding:", payload),
+            ("Content-Length: " + str(len(payload) + 5), payload),
+            (cl, payload[:-1]),
+        ):
+            with self.subTest(headers=headers, body=body):
+                self.assertEqual(raw_request(headers, body), invalid)
+                self.assertEqual(self.request("GET", path), (200, {"enabled": False}))
+        self.assertEqual(raw_request(cl + " \t", payload), (200, {"enabled": True}))
+        self.assertEqual(self.request("GET", path, user="b"), (200, {"enabled": False}))
+        self.assertEqual(Store(self.store.path, "release-1").satisfaction_preferences("a"),
+                         {"enabled": True})
+        self.enable(enabled=False)
+
+    def test_health_rejects_future_cycle_after_clock_rollback_and_recovers(self):
+        path = "/health"
+        start = 1700000000
+        unhealthy = (503, {"healthy": False})
+        healthy = (200, {"healthy": True})
+        self.assertEqual(self.request("GET", path, user="missing"), unhealthy)
+        with patch("agent.time.time", return_value=start):
+            self.store.refresh()
+        for now, expected in ((start - 1, unhealthy), (start, healthy),
+                              (start + 1019, healthy), (start + 1020, unhealthy)):
+            with self.subTest(now=now), patch("agent.time.time", return_value=now):
+                self.assertEqual(self.request("GET", path, user="missing"), expected)
+        # The persisted state must not report readiness for invalid numeric
+        # timestamps either. No real user data is involved.
+        for value, now in (("0", 1), ("inf", start)):
+            with self.store.db() as db:
+                db.execute("UPDATE state SET value=? WHERE key='last_cycle'", (value,))
+            with self.subTest(value=value), patch("agent.time.time", return_value=now):
+                self.assertEqual(self.request("GET", path, user="missing"), unhealthy)
+        # A newly committed cycle at the corrected clock restores readiness.
+        with patch("agent.time.time", return_value=start - 1):
+            self.store.refresh()
+            self.assertEqual(self.request("GET", path, user="missing"), healthy)
+        self.assertEqual(Store(self.store.path, "release-1").health()["last_cycle"], start - 1)
+
+    def test_future_freshness_after_clock_rollback_is_not_current(self):
+        start = 1700000000
+        raw = {"title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+        with patch("agent.time.time", return_value=start - 60):
+            self.store.ingest("demo", [dict(raw, id="past-receipt"),
+                                       dict(raw, id="past-source", source_observed_at=start - 60)])
+        with patch("agent.time.time", return_value=start):
+            self.store.ingest("demo", [dict(raw, id="future-receipt"),
+                                       dict(raw, id="future-source", source_observed_at=start)])
+            self.store.refresh()
+            status, original = self.request("GET", "/recommendations")
+            self.assertEqual(status, 200)
+            by_job = {r["job"]["id"]: r for r in original["recommendations"]}
+            self.assertEqual(len(by_job), 4)
+
+        valid = {"demo:past-receipt", "demo:past-source"}
+        reopened = Store(self.store.path, "release-1")
+        with patch("agent.time.time", return_value=start - 1):
+            # Read-time eligibility must hold before the next matching cycle.
+            status, view = self.request("GET", "/recommendations")
+            self.assertEqual(status, 200)
+            self.assertEqual({r["job"]["id"] for r in view["recommendations"]}, valid)
+            for key in ("demo:future-receipt", "demo:future-source"):
+                rec = by_job[key]
+                body = {"recommendation_id": rec["recommendation_id"], "rating": 1,
+                        "expected_rating_version": rec["rating_version"]}
+                self.assertEqual(self.request("POST", "/feedback/current-rating", body)[0], 409)
+            reopened.refresh()
+            # Inspect persisted selection, not just the read-time filter.
+            with reopened.db(readonly=True) as db:
+                selected = {r[0] for r in db.execute(
+                    "SELECT r.job FROM shortlist s JOIN recommendations r ON r.id=s.rec "
+                    "WHERE s.user='a'")}
+                self.assertEqual(selected, valid)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+
+        # Catching up to the timestamp restores eligibility on refresh without
+        # mutating source records or historical recommendation identities.
+        with patch("agent.time.time", return_value=start):
+            reopened.refresh()
+            status, recovered = self.request("GET", "/recommendations")
+            self.assertEqual(status, 200)
+            self.assertEqual(
+                {r["job"]["id"]: r["recommendation_id"] for r in recovered["recommendations"]},
+                {key: r["recommendation_id"] for key, r in by_job.items()})
 
     def test_private_release_comparison_pairs_only_later_same_area_ratings(self):
         # Synthetic cohorts: 10 matched, two unmatched and one reversed-time pair.
@@ -150,6 +372,7 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual(view(), {"evaluated_at": start, "freshness": "recent", "feed_status": "unknown"})
             with patch("agent.build_opener") as opener:
                 response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None
                 response.read.side_effect = [b"[]", OSError("synthetic-secret")]
                 poll(self.store, feeds)
             partial = {"evaluated_at": start, "freshness": "recent", "feed_status": "partial_failure"}
@@ -167,7 +390,9 @@ class PromptHTTPTests(unittest.TestCase):
                 poll(self.store, feeds)
             self.assertEqual(view()["feed_status"], "all_failed")
             with patch("agent.build_opener") as opener:
-                opener.return_value.open.return_value.__enter__.return_value.read.return_value = b"[]"
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None
+                response.read.return_value = b"[]"
                 poll(self.store, feeds)
             self.assertEqual(view()["feed_status"], "all_requests_succeeded")
             poll(self.store, {})
@@ -176,6 +401,123 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertIsNone(view())
         with patch("agent.time.time", return_value=start):
             self.assertIsNone(view("b"))
+
+    def test_ambiguous_feed_preserves_cached_jobs_and_other_source_progress(self):
+        from agent import FRESH_SECONDS
+        start = 1800000000
+        feeds = {"bad": "https://example.org/a", "good": "https://example.org/b"}
+        raw = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+
+        def run_poll(now, bad, good):
+            with patch("agent.time.time", return_value=now), patch("agent.build_opener") as opener:
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None
+                response.read.side_effect = [bad, good]
+                poll(self.store, feeds)
+                reopened = Store(self.store.path, "release-1")
+                status, view = self.request("GET", "/recommendations")
+                self.assertEqual(status, 200)
+                self.assertEqual(view, reopened.recommendation_view("a"))
+                return view, reopened.health()["feeds"]
+
+        valid = json.dumps([raw]).encode()
+        first, _ = run_poll(start, valid, b"[]")
+        original = first["recommendations"][0]
+        self.assertEqual(original["job"]["id"], "bad:one")
+        # A valid first record must not commit if a later object is ambiguous.
+        prefix = json.dumps(dict(raw, id="unexpected"))
+        for i, duplicate in enumerate(('"active":true,"active":false',
+                                       r'"active":true,"\u0061ctive":false',
+                                       '"id":"one","id":"different"',
+                                       '"extra":{"x":1,"x":2}')):
+            with self.subTest(duplicate=duplicate):
+                malformed = ("[" + prefix + "," + json.dumps(raw)[:-1] + "," + duplicate + "}]").encode()
+                # Valid JSON syntax under the legacy permissive parser.
+                self.assertEqual(len(json.loads(malformed)), 2)
+                view, results = run_poll(start + i + 1, malformed, valid)
+                self.assertEqual(results["bad"], {"error": "ValueError"})
+                self.assertEqual(results["good"]["ingested"], 1)
+                self.assertEqual(view["matching_cycle"]["feed_status"], "partial_failure")
+                items = {r["job"]["id"]: r for r in view["recommendations"]}
+                self.assertEqual(set(items), {"bad:one", "good:one"})
+                self.assertEqual(items["bad:one"], original)
+        for i, depth in enumerate((31, 1500)):
+            malformed = ("[" + prefix + "," + json.dumps(raw)[:-1] + ',"extra":' +
+                         "[" * depth + "0" + "]" * depth + "}]").encode()
+            view, results = run_poll(start + 5 + i, malformed, valid)
+            self.assertEqual(results["bad"], {"error": "ValueError"})
+            self.assertEqual(results["good"]["ingested"], 1)
+            self.assertEqual(view["matching_cycle"]["feed_status"], "partial_failure")
+            items = {r["job"]["id"]: r for r in view["recommendations"]}
+            self.assertEqual(set(items), {"bad:one", "good:one"})
+            self.assertEqual(items["bad:one"], original)
+        # Failures cannot extend the old receipt's lifetime; a healthy source
+        # still produces recommendations after the unavailable one expires.
+        expired, _ = run_poll(start + FRESH_SECONDS + 1, malformed, valid)
+        self.assertEqual([r["job"]["id"] for r in expired["recommendations"]], ["good:one"])
+        recovered, results = run_poll(start + FRESH_SECONDS + 2, valid, valid)
+        self.assertEqual(recovered["matching_cycle"]["feed_status"], "all_requests_succeeded")
+        self.assertEqual(results["bad"]["ingested"], 1)
+        items = {r["job"]["id"]: r for r in recovered["recommendations"]}
+        self.assertEqual(items["bad:one"]["recommendation_id"], original["recommendation_id"])
+
+    def test_truncated_feed_response_cannot_apply_valid_json_prefix(self):
+        from agent import FRESH_SECONDS
+
+        class WireSocket:
+            def __init__(self, wire):
+                self.wire = wire
+
+            def makefile(self, *args, **kwargs):
+                return io.BytesIO(self.wire)
+
+        def response(rows, extra=0, *, length=True):
+            body = json.dumps(rows).encode()
+            headers = (f"Content-Length: {len(body) + extra}\r\n".encode()
+                       if length else b"Connection: close\r\n")
+            stream = http.client.HTTPResponse(
+                WireSocket(b"HTTP/1.1 200 OK\r\n" + headers + b"\r\n" + body))
+            stream.begin()
+            return stream
+
+        start = 1800000000
+        feeds = {"bad": "https://example.org/a", "good": "https://example.org/b"}
+        job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+
+        def run(now, bad, good):
+            with patch("agent.time.time", return_value=now), patch("agent.build_opener") as opener:
+                opener.return_value.open.side_effect = [bad, good]
+                poll(self.store, feeds)
+                reopened = Store(self.store.path, "release-1")
+                view = reopened.recommendation_view("a")
+                self.assertEqual(view, self.request("GET", "/recommendations")[1])
+                return view, reopened.health()["feeds"]
+
+        initial, _ = run(start, response([job]), response([]))
+        original = initial["recommendations"][0]
+        self.assertEqual(original["job"]["id"], "bad:one")
+
+        # Complete JSON syntax is insufficient when the transport says more
+        # bytes were expected. A closure or a new job must not be applied.
+        prefix = [dict(job, active=False), dict(job, id="unexpected")]
+        view, results = run(start + 1, response(prefix, extra=20), response([job], length=False))
+        self.assertEqual(results["bad"], {"error": "ValueError"})
+        self.assertEqual(results["good"]["ingested"], 1)
+        self.assertEqual(view["matching_cycle"]["feed_status"], "partial_failure")
+        items = {r["job"]["id"]: r for r in view["recommendations"]}
+        self.assertEqual(set(items), {"bad:one", "good:one"})
+        self.assertEqual(items["bad:one"], original)
+        with self.store.db(readonly=True) as db:
+            self.assertIsNone(db.execute("SELECT id FROM jobs WHERE id='bad:unexpected'").fetchone())
+
+        expired, _ = run(start + FRESH_SECONDS + 1, response([job], extra=10), response([job]))
+        self.assertEqual([r["job"]["id"] for r in expired["recommendations"]], ["good:one"])
+        recovered, results = run(start + FRESH_SECONDS + 2, response([job]), response([job]))
+        self.assertEqual(results["bad"]["ingested"], 1)
+        self.assertEqual(recovered["matching_cycle"]["feed_status"], "all_requests_succeeded")
+        self.assertEqual({r["job"]["id"] for r in recovered["recommendations"]}, {"bad:one", "good:one"})
 
     def test_failed_matching_cycle_does_not_replace_committed_feed_evidence(self):
         import sqlite3
@@ -199,6 +541,49 @@ class PromptHTTPTests(unittest.TestCase):
                 db.execute("DROP TRIGGER abort_matching")
                 db.execute("DELETE FROM state WHERE key='matching_cycle_evidence'")
             self.assertIsNone(self.store.recommendation_view("a")["matching_cycle"])
+
+    def test_superseded_poll_cannot_overwrite_newer_feed_or_shortlist(self):
+        # Deterministic overlap: the older worker receives its response only
+        # after a restarted worker has committed a newer automatic cycle.
+        raw = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+               "url": "https://example.org/job"}
+        feeds = {"demo": "https://example.org/feed"}
+        for delayed_error in (False, True):
+            with self.subTest(delayed_error=delayed_error):
+                newer = Store(self.store.path, "release-1")
+                evidence = {}
+
+                def delayed_response(*args):
+                    with patch("agent.build_opener") as fresh:
+                        response = fresh.return_value.open.return_value.__enter__.return_value
+                        response.length = None
+                        response.read.return_value = (
+                            json.dumps([raw]).encode())
+                        poll(newer, feeds)
+                    evidence["health"] = newer.health()
+                    evidence["views"] = [newer.recommendation_view(u) for u in ("a", "b")]
+                    if delayed_error:
+                        raise OSError("synthetic delayed failure")
+                    return json.dumps([dict(raw, active=False),
+                                       dict(raw, id="stale-only")]).encode()
+
+                with patch("agent.build_opener") as old:
+                    response = old.return_value.open.return_value.__enter__.return_value
+                    response.length = None
+                    response.read.side_effect = delayed_response
+                    with self.assertRaisesRegex(RuntimeError, "superseded"):
+                        poll(self.store, feeds)
+                reopened = Store(self.store.path, "release-1")
+                self.assertEqual(reopened.health(), evidence["health"])
+                self.assertEqual([reopened.recommendation_view(u) for u in ("a", "b")],
+                                 evidence["views"])
+                for view in evidence["views"]:
+                    self.assertEqual(view["automatic_matching_attempt"]["state"], "completed")
+                    self.assertEqual([r["job"]["id"] for r in view["recommendations"]], ["demo:one"])
+                with reopened.db(readonly=True) as db:
+                    self.assertEqual([r[0] for r in db.execute("SELECT id FROM jobs")], ["demo:one"])
+        # Manual ingestion has no automatic-attempt token and stays supported.
+        self.assertEqual(self.store.ingest("manual", [raw]), 1)
 
     def test_automatic_attempt_survives_restart_and_recovers(self):
         start = 1800000000
@@ -321,6 +706,76 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual(sorted(f.result()[0] for f in futures), [200, 409])
         self.assertIn(migrated.get_profile("a")["profile"]["mode"], ("remote", "onsite"))
         self.assertEqual(migrated.get_profile("b")["profile"]["mode"], "any")
+
+    def test_profile_recovery_is_explicit_scoped_and_preserves_history(self):
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                   "company": "Synthetic", "url": "https://example.org/one"}])
+        self.store.refresh()
+        before = self.request("GET", "/profile")[1]
+        other = self.request("GET", "/profile", user="b")
+        other_shortlist = self.request("GET", "/recommendations", user="b")[1]["recommendations"]
+        rec = self.request("GET", "/recommendations")[1]["recommendations"][0]["recommendation_id"]
+        self.assertEqual(self.request("POST", "/feedback",
+                                      {"recommendation_id": rec, "rating": 1})[0], 200)
+        self.assertEqual(self.request("POST", "/feedback",
+                                      {"recommendation_id": rec, "outcome": "interview"})[0], 200)
+        with self.store.db() as db:
+            db.execute("UPDATE profiles SET payload=? WHERE user='a'", ("synthetic-broken-json",))
+        path = "/profile/recovery"
+        self.assertEqual(self.request("GET", "/profile")[0], 409)
+        status, state = self.request("GET", path)
+        self.assertEqual(status, 200)
+        self.assertEqual(set(state), {"profile_integrity_degraded", "profile_version"})
+        self.assertIs(state["profile_integrity_degraded"], True)
+        self.assertNotEqual(state["profile_version"], before["profile_version"])
+        self.assertEqual(self.request("GET", path, user="b")[0], 409)
+        self.assertEqual(self.request("GET", path, user="admin")[0], 404)
+        self.assertEqual(self.request("GET", path, user="missing")[0], 401)
+        data = {"profile": dict(before["profile"], mode="remote"),
+                "expected_profile_version": state["profile_version"], "confirm_recovery": True}
+        ordinary = {k: v for k, v in data.items() if k != "confirm_recovery"}
+        self.assertEqual(self.request("PUT", "/profile/preferences", ordinary)[0], 409)
+        self.assertEqual(self.request("PUT", path, ordinary)[0], 400)
+        self.assertEqual(self.request("PUT", path, dict(data, confirm_recovery=1))[0], 400)
+        self.assertEqual(self.request("PUT", path, dict(data, profile={"roles": ["pm"]}))[0], 400)
+        self.assertEqual(self.request("PUT", path, dict(data, expected_profile_version=
+                                                       before["profile_version"]))[0], 409)
+        self.assertEqual(self.request("PUT", path, data, user="b")[0], 409)
+        self.assertEqual(self.request("PUT", path, data, user="admin")[0], 404)
+        self.assertEqual(self.request("PUT", path, data, user="missing")[0], 401)
+        status, saved = self.request("PUT", path, data)
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["profile"], data["profile"])
+        self.assertNotEqual(saved["profile_version"], state["profile_version"])
+        self.assertEqual(self.request("PUT", path, data)[0], 409)
+        self.assertEqual(self.request("GET", path)[0], 409)
+        self.assertEqual(self.request("GET", "/profile", user="b"), other)
+        self.assertEqual(self.request("GET", "/recommendations", user="b")[1]["recommendations"],
+                         other_shortlist)
+        self.assertEqual(Store(self.store.path, "release-1").get_profile("a"), saved)
+        with self.store.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM outcomes WHERE user='a' AND stage='interview'").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM ratings WHERE user='a'").fetchone()[0], 1)
+
+    def test_profile_recovery_rechecks_damage_and_version_under_concurrency(self):
+        before = self.store.get_profile("a")
+        with self.store.db() as db:
+            db.execute("UPDATE profiles SET rev='synthetic-invalid-revision' WHERE user='a'")
+        path = "/profile/recovery"
+        status, state = self.request("GET", path)
+        self.assertEqual(status, 200)
+        data = {"profile": before["profile"], "expected_profile_version": state["profile_version"],
+                "confirm_recovery": True}
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(self.request, "PUT", path,
+                        dict(data, profile=dict(before["profile"], mode=mode)))
+                       for mode in ("remote", "onsite")]
+            self.assertEqual(sorted(f.result()[0] for f in futures), [200, 409])
+        self.assertEqual(self.request("GET", path)[0], 409)
+        self.assertEqual(self.request("GET", "/profile")[0], 200)
+        self.assertEqual(self.request("DELETE", "/profile")[0], 200)
+        self.assertEqual(self.request("PUT", path, data)[0], 409)
+        self.assertEqual(self.request("GET", path)[0], 404)
 
     def test_negative_rating_retraction_is_versioned_and_isolated(self):
         job = {"id": "one", "title": "Product Manager", "company": "Synthetic",
@@ -457,8 +912,9 @@ class PromptHTTPTests(unittest.TestCase):
         ]
         for batch, expected in cases:
             with self.subTest(expected=expected), patch("agent.build_opener") as opener:
-                opener.return_value.open.return_value.__enter__.return_value.read.return_value = (
-                    json.dumps(batch).encode())
+                response = opener.return_value.open.return_value.__enter__.return_value
+                response.length = None
+                response.read.return_value = json.dumps(batch).encode()
                 poll(self.store, feeds)
                 status, payload = self.request("GET", "/admin/status", user="admin")
                 self.assertEqual(status, 200)
@@ -505,6 +961,53 @@ class PromptHTTPTests(unittest.TestCase):
         self.assertEqual(self.store.recommendation_history("a")["history"][0]["outcome_event_times"],
                          {"interview": 1700000002})
 
+    def test_versioned_outcome_date_rejects_aba_and_preserves_idempotence(self):
+        self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
+                                    "company": "Synthetic", "url": "https://example.org/one"}])
+        self.store.refresh()
+        rid = self.store.recommendations("a")[0]["recommendation_id"]
+        legacy = {"recommendation_id": rid, "outcome": "interview"}
+        route = "/feedback/outcome-date"
+        self.store.feedback("a", legacy)
+
+        def token():
+            item = self.request("GET", "/recommendations/history")[1]["history"][0]
+            return item["outcome_date_versions"]["interview"]
+
+        initial = token()
+        self.assertRegex(initial, r"^[0-9a-f]{64}$")
+        self.store.feedback("a", legacy)
+        self.assertEqual(token(), initial)
+        self.store.feedback("a", dict(legacy, outcome_at=1700000000))
+        known = token()
+        self.assertNotEqual(known, initial)
+        self.store.feedback("a", dict(legacy, outcome_at=1700000000))
+        self.assertEqual(token(), known)
+        clear = dict(legacy, expected_outcome_at=1700000000, outcome_at=None,
+                     expected_outcome_version=known)
+        self.assertEqual(self.request("POST", route, clear, user="b")[0], 404)
+        self.assertEqual(self.request("POST", route,
+                                      dict(clear, expected_outcome_version=None))[0], 400)
+        self.assertEqual(self.request("POST", route, clear)[0], 200)
+        unknown = token()
+        self.assertNotIn(unknown, (initial, known))
+        stale = dict(legacy, expected_outcome_at=None, outcome_at=1700000001,
+                     expected_outcome_version=initial)
+        self.assertEqual(self.request("POST", route, stale)[0], 409)
+        self.assertEqual(token(), unknown)
+        self.assertEqual(self.request("POST", route,
+                                      dict(stale, expected_outcome_version=unknown))[0], 200)
+        self.store.feedback("a", dict(legacy, outcome_at=1700000000))
+        self.assertEqual(self.request("POST", route, clear)[0], 409)
+        self.assertEqual(self.store.status("a")["outcomes"], {"interview": 1})
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_history("a")["history"][0]
+                         ["outcome_date_versions"]["interview"], token())
+        self.store.delete_profile("a")
+        with self.store.db(readonly=True) as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcome_date_versions WHERE user='a'")
+                             .fetchone()[0], 0)
+
     def test_offer_timing_status_is_candidate_scoped(self):
         self.store.ingest("demo", [{"id": "one", "title": "Product Manager",
                                     "company": "Synthetic", "url": "https://example.org/one"}])
@@ -529,6 +1032,25 @@ class PromptHTTPTests(unittest.TestCase):
                                       "expected_outcome_at": 1700007200})[0], 200)
         self.assertEqual(self.request("GET", "/status")[1]["offer_timing"]
                          ["median_applied_to_offer_seconds"], 3600)
+        clear = {"recommendation_id": rid, "outcome": "offer",
+                 "outcome_at": None, "expected_outcome_at": 1700003600}
+        # Explicit null is guarded; legacy and create-only endpoints still reject it.
+        self.assertEqual(self.request("POST", "/feedback",
+                                      {k: v for k, v in clear.items() if k != "expected_outcome_at"})[0], 400)
+        self.assertEqual(self.request("POST", "/feedback/new-outcome",
+                                      {k: v for k, v in clear.items() if k != "expected_outcome_at"})[0], 400)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date", clear, user="b")[0], 404)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date",
+                                      dict(clear, expected_outcome_at=1700007200))[0], 409)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date", clear)[0], 200)
+        self.assertEqual(self.request("POST", "/feedback/outcome-date", clear)[0], 409)
+        timing = self.request("GET", "/status")[1]["offer_timing"]
+        self.assertEqual(timing["offers_reported"], 1)
+        self.assertEqual(timing["paired_offers"], 0)
+        self.assertIsNone(timing["median_applied_to_offer_seconds"])
+        reopened = Store(self.store.path, "release-1")
+        self.assertEqual(reopened.recommendation_history("a")["history"][0]["outcome_event_times"],
+                         {"applied": 1700000000, "offer": None})
 
     def test_reported_application_funnel_status_is_candidate_scoped(self):
         self.store.ingest("demo", [{"id": str(i), "title": "Product Manager",
@@ -649,25 +1171,87 @@ class PromptHTTPTests(unittest.TestCase):
             self.assertEqual(len(history), 1)
             item = history[0]
             self.assertEqual(item["recommendation_id"], rid)
-            self.assertEqual(item["metadata_basis"], "latest_source_record_not_historical")
-            self.assertEqual(item["company"], "Renamed")
+            self.assertEqual(item["metadata_basis"], "recommendation_snapshot")
+            self.assertEqual(item["company"], "Synthetic")
+            self.assertEqual(item["history_metadata_token"], legacy["history_metadata_token"])
+            # Deletion and later reuse of the source record must not relabel a
+            # historical recommendation or invalidate its displayed identity.
+            with self.store.db() as db:
+                db.execute("DELETE FROM jobs WHERE id='demo:one'")
+                self.assertIsNone(db.execute("SELECT id FROM recommendations WHERE id=?", (rid,)).fetchone())
+                self.assertEqual(tuple(db.execute(
+                    "SELECT title,company FROM outcome_attribution_display WHERE id=?", (rid,)).fetchone()),
+                    ("Product Manager", "Synthetic"))
+            self.assertEqual(self.request("GET", path)[1]["history"][0], item)
+            self.store.ingest("demo", [dict(vacancy, company="Another", active=True)])
+            self.assertEqual(self.request("GET", path)[1]["history"][0], item)
             self.assertNotIn("url", item)
             self.assertNotIn("active", item)
-            self.assertEqual(self.request("POST", "/feedback",
-                                          {"recommendation_id": rid, "outcome": "interview"})[0], 200)
+            self.assertEqual(self.request("POST", "/feedback/new-outcome",
+                                          {"recommendation_id": rid, "outcome": "interview",
+                                           "expected_history_metadata": legacy["history_metadata_token"]})[0], 200)
             self.assertEqual(self.request("GET", path)[1]["history"][0]["reported_outcomes"],
                              ["interview"])
             reopened = Store(self.store.path, "release-1")
-            self.assertEqual(reopened.recommendation_history("a")["history"][0]["recommendation_id"], rid)
+            self.assertEqual(reopened.recommendation_history("a")["history"][0]["company"], "Synthetic")
             self.assertEqual(self.request("DELETE", "/profile", user="b")[0], 200)
             self.assertEqual(self.request("GET", path, user="b")[1]["history"], [])
+            with reopened.db(readonly=True) as db:
+                self.assertEqual([tuple(row) for row in db.execute(
+                    "SELECT id,user FROM outcome_attribution_display")], [(rid, "a")])
         with patch("agent.time.time", return_value=start + 366 * day):
             self.assertEqual(self.request("GET", path)[1]["history"], [])
             self.assertEqual(self.request("POST", "/feedback",
                                           {"recommendation_id": rid, "outcome": "offer"})[0], 404)
             self.assertEqual(self.store.status("a")["outcomes"], {"interview": 1})
+            self.store.refresh()
+            with self.store.db(readonly=True) as db:
+                self.assertIsNone(db.execute("SELECT id FROM outcome_attribution_display WHERE id=?",
+                                             (rid,)).fetchone())
             self.assertEqual(self.request("DELETE", "/profile")[0], 200)
             self.assertEqual(self.request("GET", path)[1]["history"], [])
+
+    def test_history_metadata_guard_preserves_attribution_and_rejects_stale_display(self):
+        path = "/recommendations/history"
+        start, day = 1700000000, 86400
+        vacancy = {"id": "one", "title": "Product Manager", "company": "Synthetic",
+                   "url": "https://example.org/one"}
+        with patch("agent.time.time", return_value=start):
+            self.store.ingest("demo", [vacancy])
+            self.store.refresh()
+            item = self.request("GET", path)[1]["history"][0]
+            rid = item["recommendation_id"]
+            old = item["history_metadata_token"]
+            create = {"recommendation_id": rid, "outcome": "interview",
+                      "expected_history_metadata": old}
+            self.assertEqual(self.request("POST", "/feedback/new-outcome",
+                                         dict(create, expected_history_metadata=None))[0], 400)
+            self.assertEqual(self.request("POST", "/feedback/new-outcome", create, user="b")[0], 404)
+        with patch("agent.time.time", return_value=start + 100 * day):
+            self.store.refresh()
+            # Emulate a compact key already pruned by a pre-archive release.
+            # Such historical metadata cannot be reconstructed from live jobs.
+            with self.store.db() as db:
+                db.execute("DELETE FROM outcome_attribution_display WHERE id=?", (rid,))
+            self.store.ingest("demo", [dict(vacancy, company="Renamed", active=False)])
+            current = self.request("GET", path)[1]["history"][0]
+            self.assertEqual(current["metadata_basis"], "latest_source_record_not_historical")
+            self.assertEqual(current["recommendation_id"], rid)
+            self.assertNotEqual(current["history_metadata_token"], old)
+            self.assertEqual(self.request("POST", "/feedback/new-outcome", create)[0], 412)
+            self.assertEqual(self.store.status("a")["outcomes"], {})
+            create["expected_history_metadata"] = current["history_metadata_token"]
+            self.assertEqual(self.request("POST", "/feedback/new-outcome", create)[0], 200)
+            correction = dict(create, outcome_at=start, expected_outcome_at=None)
+            self.store.ingest("demo", [dict(vacancy, company="Renamed again", active=False)])
+            self.assertEqual(self.request("POST", "/feedback/outcome-date", correction)[0], 412)
+            latest = self.request("GET", path)[1]["history"][0]
+            self.assertEqual(latest["outcome_event_times"], {"interview": None})
+            correction["expected_history_metadata"] = latest["history_metadata_token"]
+            self.assertEqual(self.request("POST", "/feedback/outcome-date", correction)[0], 200)
+            self.assertEqual(self.request("GET", path)[1]["history"][0]["outcome_event_times"],
+                             {"interview": start})
+            self.assertEqual(self.store.status("b")["outcomes"], {})
 
     def test_consent_concurrency_retry_and_no_repeat(self):
         self.assertEqual(self.request("GET", "/satisfaction/preferences"),

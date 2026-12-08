@@ -59,7 +59,19 @@ def match_labels(rec, lang):
                       f"Source-listed skills: {matched}/{listed} match your profile")
     else:
         skill_line = "Источник не указал навыки" if ru else "Source did not list skills"
-    return [role_line, skill_line]
+    lines = [role_line, skill_line]
+    if "distinct_skill_scoring" in e:
+        counts = e["distinct_skill_scoring"]
+        if not isinstance(counts, dict):
+            raise ValueError("Invalid distinct skill evidence")
+        dm, dl = counts.get("matched"), counts.get("listed")
+        if (type(dm) is not int or type(dl) is not int or
+                not 0 <= dm <= dl <= listed or dm > matched or dl == 0 or
+                listed - matched < dl - dm):
+            raise ValueError("Invalid distinct skill evidence")
+        lines.append((f"Для оценки: {dm}/{dl} уникальных навыков" if ru else
+                      f"Scoring: {dm}/{dl} distinct skills (equivalent spellings counted once)"))
+    return lines
 
 
 def skill_detail_labels(rec, lang):
@@ -135,11 +147,27 @@ def display_url(value):
         return None
     try:
         p = urlsplit(value)
-        if p.scheme == "https" and p.hostname and p.username is None and p.password is None:
-            return value
-    except ValueError:
-        pass
-    return None
+        # urlsplit is a parser, not a validator; accessing port rejects invalid
+        # ports. Ambiguous authority escapes and backslashes are not portable.
+        if (p.scheme != "https" or not p.hostname or p.username is not None
+                or p.password is not None or "\\" in value or "%" in p.netloc
+                or p.netloc.endswith(":") or p.port == 0):
+            return None
+        if ("[" in p.netloc or "]" in p.netloc) and not re.fullmatch(
+                r"\[[^\[\]]+\](?::[0-9]+)?", p.netloc):
+            return None
+        # urlsplit also accepts empty DNS labels and invalid hostname syntax.
+        # Check IDNA label lengths and syntax without resolving or rewriting
+        # the source; bracketed literals were checked above by urlsplit.
+        if not p.netloc.startswith("["):
+            host = p.hostname.encode("idna").decode("ascii").removesuffix(".")
+            if len(host) > 253 or not all(
+                    re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                    for label in host.split(".")):
+                return None
+        return value
+    except (ValueError, UnicodeError):
+        return None
 
 
 REASONS = (
@@ -256,6 +284,36 @@ def attempt_labels(attempt, state, lang):
     return [messages[attempt["state"]][0 if lang == "ru" else 1]] if attempt["state"] in messages else []
 
 
+def integrity_labels(payload, state, lang):
+    """Optional additive evidence; do not expose raw records or imply no matches."""
+    if "profile_integrity_degraded" in payload:
+        if (payload["profile_integrity_degraded"] is not True or state != "awaiting_refresh"
+                or "shortlist_invalid_records" in payload or "source_integrity_degraded" in payload):
+            raise ValueError("Invalid profile integrity evidence")
+        return ["Подбор недоступен: повреждены сохранённые настройки профиля. Требуется восстановление." if lang == "ru" else
+                "Matching unavailable: stored profile preferences are damaged. Recovery required."]
+    count = payload.get("shortlist_invalid_records")
+    if "shortlist_invalid_records" in payload and (
+            type(count) is not int or not 1 <= count <= 30 or
+            state not in ("ready", "awaiting_refresh", "no_current_matches")):
+        raise ValueError("Invalid shortlist integrity evidence")
+    source = "source_integrity_degraded" in payload
+    if source and (payload["source_integrity_degraded"] is not True or
+                   state not in ("ready", "no_current_matches")):
+        raise ValueError("Invalid source integrity evidence")
+    # Keep one bounded warning when both kinds of degradation occur.
+    if source:
+        if count is not None:
+            return [f"Подборка неполная: источник и {count} записей. Проверьте позже." if lang == "ru" else
+                    f"Shortlist incomplete: source and {count} records. Check again later."]
+        return ["Подборка неполная: повреждены данные источника. Проверьте позже." if lang == "ru" else
+                "Shortlist incomplete: invalid source data. Check again later."]
+    if count is None:
+        return []
+    return [f"Подборка неполная: повреждённых записей {count}. Проверьте позже." if lang == "ru" else
+            f"Shortlist incomplete: {count} invalid records. Check again later."]
+
+
 def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
     ru = lang == "ru"
     payload = api.request("GET", "/recommendations")
@@ -271,6 +329,7 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
     cycle_lines = cycle_labels(payload['matching_cycle'], state, lang) if 'matching_cycle' in payload else []
     attempt = payload.get("automatic_matching_attempt")
     attempt_lines = attempt_labels(attempt, state, lang)
+    integrity_lines = integrity_labels(payload, state, lang)
     # Validate the complete response before displaying any recommendations.
     lines = []
     ids = set()
@@ -296,11 +355,13 @@ def run_shortlist(api, lang="ru", show=print, *, feedback=False, ask=input):
         link = display_url(job.get("url"))
         if link:
             lines.append(("Ссылка источника: " if ru else "Source link: ") + link)
+        else:
+            lines.append("Ссылка источника недоступна." if ru else "Source link unavailable.")
     show("Текущие рекомендации; открытость вакансий независимо не проверена." if ru else
          "Current recommendations; vacancy availability is not independently verified.")
-    for line in cycle_lines + attempt_lines:
+    for line in cycle_lines + attempt_lines + integrity_lines:
         show(line)
-    if not lines:
+    if not lines and not integrity_lines:
         show("Пока нет рекомендаций." if ru else "No current recommendations.")
         details = {
             "profile_required": ("Сначала настройте профиль кандидата.", "Set up your candidate profile first."),

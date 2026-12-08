@@ -53,6 +53,75 @@ class ShortlistRenderTests(unittest.TestCase):
         run_shortlist(FakeAPI([]), "en", out.append)
         self.assertEqual(out[-1], "No current recommendations.")
 
+    def test_integrity_evidence_distinguishes_empty_and_partial_shortlists(self):
+        class IntegrityAPI(FakeAPI):
+            def request(self, method, path):
+                return dict(super().request(method, path),
+                            matching_state="ready" if self.items else "no_current_matches",
+                            shortlist_invalid_records=self.count)
+
+        for lang, warning in (("en", "Shortlist incomplete"), ("ru", "Подборка неполная")):
+            for items in ([], [rec("receipt_only", 1700000000)]):
+                api = IntegrityAPI(items)
+                api.count = 1
+                out = []
+                run_shortlist(api, lang, out.append)
+                self.assertTrue(any(line.startswith(warning) for line in out))
+                self.assertFalse(any("Adjust preferences" in line or "изменить настройки" in line
+                                     for line in out))
+                self.assertEqual(any("Synthetic" in line for line in out), bool(items))
+            for invalid in (True, None, 0, -1, 31, "1"):
+                api = IntegrityAPI([])
+                api.count = invalid
+                out = []
+                with self.assertRaises(ValueError):
+                    run_shortlist(api, lang, out.append)
+                self.assertEqual(out, [])
+
+
+    def test_profile_integrity_warning_does_not_suggest_waiting_for_matching(self):
+        from shortlist_client import integrity_labels
+
+        class DamagedProfileAPI(FakeAPI):
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state="awaiting_refresh",
+                            profile_integrity_degraded=True)
+
+        for lang, phrase in (("en", "Recovery required"), ("ru", "Требуется восстановление")):
+            out = []
+            run_shortlist(DamagedProfileAPI([]), lang, out.append, feedback=True,
+                          ask=lambda _: self.fail("Damaged profile must not prompt for rating"))
+            self.assertTrue(any(phrase in line for line in out))
+            self.assertFalse(any("No completed matching cycle" in line for line in out))
+        for invalid in (False, 1, None, "true"):
+            with self.assertRaises(ValueError):
+                integrity_labels({"profile_integrity_degraded": invalid}, "awaiting_refresh", "en")
+        with self.assertRaises(ValueError):
+            integrity_labels({"profile_integrity_degraded": True}, "ready", "en")
+
+    def test_source_integrity_warning_is_localized_and_validated(self):
+        from shortlist_client import integrity_labels
+
+        class SourceAPI(FakeAPI):
+            def request(self, method, path):
+                return dict(super().request(method, path), matching_state="no_current_matches",
+                            source_integrity_degraded=True)
+
+        for lang, phrase in (("en", "invalid source data"), ("ru", "повреждены данные источника")):
+            out = []
+            run_shortlist(SourceAPI([]), lang, out.append)
+            self.assertTrue(any(phrase in line for line in out))
+            self.assertFalse(any("Adjust preferences" in line or "изменить настройки" in line for line in out))
+            both = integrity_labels({"source_integrity_degraded": True, "shortlist_invalid_records": 30},
+                                    "ready", lang)
+            self.assertEqual(len(both), 1)
+            self.assertIn("30", both[0])
+        for value in (False, None, 1, "true"):
+            with self.assertRaises(ValueError):
+                integrity_labels({"source_integrity_degraded": value}, "ready", "en")
+        with self.assertRaises(ValueError):
+            integrity_labels({"source_integrity_degraded": True}, "paused", "en")
+
     def test_cycle_evidence_warns_without_suggesting_profile_changes(self):
         class CycleAPI(FakeAPI):
             def __init__(self, cycle):
@@ -285,11 +354,60 @@ class ShortlistRenderTests(unittest.TestCase):
                 self.assertEqual(out, [])
                 self.assertEqual(api.calls, [("GET", "/recommendations")])
 
+    def test_missing_source_link_is_explicit_without_extra_requests(self):
+        items = [rec("receipt_only", 1700000000) for _ in range(4)]
+        del items[0]["job"]["url"]
+        items[1]["job"]["url"] = None
+        items[2]["job"]["url"] = "https://example..org/job"
+        items[3]["job"]["url"] = "https://example.org/job?a=1&b=2"
+        for lang, missing, prefix in (
+            ("en", "Source link unavailable.", "Source link: "),
+            ("ru", "Ссылка источника недоступна.", "Ссылка источника: "),
+        ):
+            out = []
+            api = FakeAPI(items)
+            run_shortlist(api, lang, out.append)
+            self.assertEqual(out.count(missing), 3)
+            self.assertEqual([line for line in out if line.startswith(prefix)],
+                             [prefix + items[3]["job"]["url"]])
+            self.assertEqual(api.calls, [("GET", "/recommendations")])
+
     def test_source_links_are_not_rewritten(self):
         for value in ("javascript:alert(1)", "https://user@example.org/job", "https://example.org/\njob",
                       "https://example.org/\u202ejob", "https://[bad", "http://example.org/job"):
             self.assertIsNone(display_url(value))
         self.assertEqual(display_url("https://example.org/job?a=1&b=2"), "https://example.org/job?a=1&b=2")
+
+    def test_source_link_authority_validation_preserves_shortlist(self):
+        malformed = (
+            "https://example.org:bad/job", "https://example.org:65536/job",
+            "https://example.org:/job", "https://example.org:0/job",
+            "https://example.org\\other/job", "https://example.org/a\\b",
+            "https://example%2eorg/job", "https://[::1]example.org/job",
+            "https://./job", "https://example..org/job", "https://-example.org/job",
+            "https://example-.org/job", "https://example_org/job",
+            "https://" + "a" * 64 + ".org/job",
+            "https://" + ".".join(["a" * 63] * 4) + "/job",
+        )
+        valid = (
+            "https://example.org/job?a=1&b=2",
+            "https://example.org:8443/jobs/a%20b#details",
+            "https://[2001:db8::1]:443/job", "https://пример.рф/job",
+            "https://example.org./job", "https://127.0.0.1/job",
+            "https://xn--e1afmkfd.xn--p1ai/job",
+        )
+        for url in malformed:
+            with self.subTest(url=url):
+                self.assertIsNone(display_url(url))
+                item = rec("receipt_only", 1700000000)
+                item["job"]["url"] = url
+                out = []
+                run_shortlist(FakeAPI([item]), "en", out.append)
+                self.assertTrue(any("Synthetic" in line for line in out))
+                self.assertFalse(any(line.startswith("Source link:") for line in out))
+        for url in valid:
+            with self.subTest(url=url):
+                self.assertEqual(display_url(url), url)
 
     def test_empty_and_oversized(self):
         out = []

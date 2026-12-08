@@ -56,15 +56,89 @@ class FeedbackAdapterTests(unittest.TestCase):
                              ("a", 0, "wrong_role"))
             self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
 
+    def test_all_invalid_shortlist_records_are_distinct_from_normal_empty(self):
+        a, b = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.b)
+        old = a.load()["cards"][0]["callbacks"]
+        with self.store.db() as db:
+            rid, score = db.execute("SELECT id,score FROM recommendations WHERE user='a'").fetchone()
+            db.execute("UPDATE recommendations SET score=2 WHERE id=?", (rid,))
+        degraded = a.load()
+        self.assertEqual(degraded["cards"], [])
+        self.assertEqual(degraded["shortlist_invalid_records"], 1)
+        self.assertNotIn("shortlist_invalid_records", b.load())
+        self.assertEqual(a.submit(old["good"]), "reopen")
+        with self.store.db() as db:
+            db.execute("UPDATE recommendations SET score=? WHERE id=?", (score, rid))
+        restored = a.load()
+        self.assertNotIn("shortlist_invalid_records", restored)
+        self.assertEqual(a.submit(restored["cards"][0]["callbacks"]["wrong_role"]), "saved")
+        empty = a.load()
+        self.assertEqual(empty["cards"], [])
+        self.assertNotIn("shortlist_invalid_records", empty)
+
     def test_conflict_reopen_does_not_overwrite_newer_rating(self):
         a, competing = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.a)
         old = a.load()["cards"][0]["callbacks"]
         new = competing.load()["cards"][0]["callbacks"]
         self.assertEqual(competing.submit(new["good"]), "saved")
-        self.assertEqual(a.submit(old["location"]), "reopen")
+        self.assertEqual(a.submit(old["wrong_skills"]), "reopen")
         with self.store.db() as db:
             self.assertEqual(tuple(db.execute("SELECT rating,reason FROM ratings").fetchone()),
                              (1, None))
+
+    def test_wrong_skills_carries_current_version_and_is_one_shot(self):
+        api = Mock(wraps=self.a)
+        session = ShortlistFeedbackSession(api)
+        # First establish a positive rating so the next card has a real version.
+        self.assertEqual(session.submit(session.load()["cards"][0]["callbacks"]["good"]), "saved")
+        rec = self.a.request("GET", "/recommendations")["recommendations"][0]
+        self.assertIsNotNone(rec["rating_version"])
+        buttons = session.load()["cards"][0]["callbacks"]
+        api.reset_mock()
+        self.assertEqual(session.submit(buttons["wrong_skills"]), "saved")
+        self.assertEqual(session.submit(buttons["other"]), "reopen")
+        api.request.assert_called_once_with("POST", "/feedback/current-rating", {
+            "recommendation_id": rec["recommendation_id"],
+            "expected_rating_version": rec["rating_version"],
+            "rating": 0, "reason": "wrong_skills"})
+        with self.store.db() as db:
+            self.assertEqual(tuple(db.execute("SELECT user,rating,reason FROM ratings").fetchone()),
+                             ("a", 0, "wrong_skills"))
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
+
+    def test_dismissed_retraction_is_scoped_versioned_and_one_shot(self):
+        a, b = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.b)
+        old = a.load()["cards"][0]["callbacks"]
+        self.assertEqual(a.submit(old["good"].replace("raf:good:", "raf:retract:")), "invalid")
+        self.assertEqual(a.submit(old["wrong_skills"]), "saved")
+        self.assertEqual(b.load_dismissed(), [])
+        card = a.load_dismissed()[0]
+        token = card["callback"]
+        self.assertEqual(b.submit(token), "reopen")
+        self.assertEqual(a.submit(token.replace("raf:retract:", "raf:good:")), "invalid")
+        self.assertEqual(a.submit(token), "retracted")
+        self.assertEqual(a.submit(token), "reopen")
+        self.assertEqual(a.load_dismissed(), [])
+        with self.store.db() as db:
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM ratings").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM outcomes").fetchone()[0], 0)
+
+    def test_dismissed_stale_version_and_uncertain_write(self):
+        a, competing = ShortlistFeedbackSession(self.a), ShortlistFeedbackSession(self.a)
+        self.assertEqual(a.submit(a.load()["cards"][0]["callbacks"]["not_fit"]), "saved")
+        old = a.load_dismissed()[0]["callback"]
+        self.assertEqual(competing.submit(competing.load_dismissed()[0]["callback"]), "retracted")
+        self.store.refresh()
+        self.assertEqual(competing.submit(competing.load()["cards"][0]["callbacks"]["other"]), "saved")
+        self.assertEqual(a.submit(old), "reopen")
+        api = Mock()
+        api.request.side_effect = [self.a.request("GET", "/feedback/dismissed"), OSError("lost reply")]
+        session = ShortlistFeedbackSession(api)
+        token = session.load_dismissed()[0]["callback"]
+        self.assertEqual(session.submit(token), "unconfirmed")
+        self.assertEqual(session.submit(token), "reopen")
+        self.assertEqual(api.request.call_count, 2)
+        self.assertEqual(api.request.call_args.args[:2], ("POST", "/feedback/retract-rating"))
 
     def test_expiry_refresh_and_restart_do_not_reuse_callbacks(self):
         stamp = [100]

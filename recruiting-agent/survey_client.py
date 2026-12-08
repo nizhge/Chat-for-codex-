@@ -52,11 +52,13 @@ class CandidateAPI:
             r"/recommendations/history\?limit=(?:[1-9]|[1-9][0-9]|100)(?:&after=[0-9a-f]{64})?", path)
         if not history_route and (method, path) not in {
             ("GET", "/profile"), ("PUT", "/profile/preferences"),
+            ("GET", "/profile/recovery"), ("PUT", "/profile/recovery"),
             ("GET", "/status"), ("GET", "/recommendations"), ("GET", "/satisfaction/preferences"),
             ("PUT", "/satisfaction/preferences"), ("POST", "/satisfaction/prompt"),
             ("POST", "/satisfaction"), ("POST", "/satisfaction/skip"),
             ("POST", "/satisfaction/receipt"), ("POST", "/feedback"),
             ("POST", "/feedback/outcome-date"), ("POST", "/feedback/current-rating"),
+            ("POST", "/feedback/new-outcome"),
             ("GET", "/feedback/dismissed"), ("POST", "/feedback/retract-rating"),
         }:
             raise ValueError("Unsupported client route")
@@ -65,7 +67,12 @@ class CandidateAPI:
                           headers={"Authorization": "Bearer " + self.token,
                                    "Content-Type": "application/json", "Accept": "application/json"})
         with build_opener(NoRedirect()).open(request, timeout=10) as response:
+            # Bounded HTTPResponse.read(n) can return a valid JSON prefix at EOF
+            # without raising IncompleteRead, even with a larger Content-Length.
+            expected = response.length
             raw = response.read(1_048_577)
+            if expected is not None and len(raw) != expected:
+                raise ValueError("Incomplete API response")
         if len(raw) > 1_048_576:
             raise ValueError("Response too large")
         result = json.loads(raw)
@@ -177,6 +184,16 @@ class SurveySession:
             if (follow["release"], follow["area"], follow["rating"]) != (
                     prompt["release"], prompt["area"], rating):
                 raise ValueError("Unexpected follow-up identity")
+            codes = follow["reason_codes"]
+            token = follow["interaction_token"]
+            if (type(follow["rating"]) is not int
+                    or not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{48}", token)
+                    or not isinstance(codes, list) or not codes
+                    or not all(isinstance(code, str) and code in REASONS_RU for code in codes)
+                    or len(set(codes)) != len(codes)
+                    or follow["question_key"] != "satisfaction.reason." + prompt["area"]
+                    or not isinstance(follow["question"], str) or not follow["question"].strip()):
+                raise ValueError("Invalid follow-up contract")
         except (OSError, HTTPException, ValueError, KeyError, TypeError):
             self.follow_up_unavailable = True
             return None
