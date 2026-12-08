@@ -40,17 +40,19 @@ STATUS = {
                              "Recovery unavailable or profile changed. Check settings and reopen recovery."),
     "recovery_saved": ("Предпочтения восстановлены. История сохранена; подбор обновится в следующем цикле.",
                        "Preferences recovered. History preserved; matching updates on the next cycle."),
-    "recovery_unconfirmed": ("Восстановление не подтверждено. Проверьте настройки; повторной отправки не было.",
-                             "Recovery unconfirmed. Check settings; no write was retried."),
+    "recovery_unconfirmed": ("Восстановление не подтверждено. Проверьте /agent_matches profile (только просмотр); повторной отправки не было.",
+                             "Recovery unconfirmed. Check /agent_matches profile (read-only); no write was retried."),
     "invalid_terms": ("Укажите список через запятую без пустых элементов; - очищает навыки или локации. Слишком длинный список измените в терминале.",
                       "Enter comma-separated terms without empty items; - clears skills or locations. Use the terminal for very long lists."),
     "settings_cancelled": ("Изменение отменено. Ничего не сохранено.",
                            "Change cancelled. Nothing was saved."),
     "terms_unchanged": ("Изменений нет. Ничего не сохранено.", "No changes. Nothing was saved."),
-    "settings_saved": ("Настройки сохранены. Проверьте /agent_matches settings; подбор обновится в следующем цикле.",
-                       "Settings saved. Check /agent_matches settings; matching will update on the next cycle."),
-    "settings_unconfirmed": ("Сохранение не подтверждено. Откройте /agent_matches settings для проверки.",
-                             "Save unconfirmed. Reopen /agent_matches settings to check."),
+    "settings_saved": ("Настройки сохранены. Проверьте /agent_matches profile; подбор обновится в следующем цикле.",
+                       "Settings saved. Check /agent_matches profile; matching will update on the next cycle."),
+    "settings_unconfirmed": ("Сохранение не подтверждено. Проверьте /agent_matches profile (только просмотр); повторной отправки не было.",
+                             "Save unconfirmed. Check /agent_matches profile (read-only); no write was retried."),
+    "profile_read_conflict": ("Предпочтения недоступны. /agent_matches recover объяснит, как проверить возможность восстановления. Изменения не отправлялись.",
+                              "Preferences unavailable. /agent_matches recover explains how to check whether recovery is possible. No changes sent."),
     "reopen_settings": ("Настройки изменились или кнопка устарела. Откройте /agent_matches settings.",
                         "Settings changed or the button expired. Reopen /agent_matches settings."),
     "profile_required": ("Профиль ещё не создан. Сначала настройте его.",
@@ -269,6 +271,9 @@ def render_profile(profile, lang, *, editable=False):
                  "Matching paused: " + ("yes" if profile["paused"] else "no"))
     lines.append("Длинные значения сокращены. Формат и пауза: /agent_matches settings. Замена списка: /agent_matches roles, skills или locations с новыми значениями через запятую." if ru else
                  "Long values are abbreviated. Mode and pause: /agent_matches settings. Replace a list: /agent_matches roles, skills or locations followed by comma-separated values.")
+    if not editable:
+        lines.append("Это текущий снимок, а не подтверждение предыдущей записи. Изменения не отправлялись." if ru else
+                     "This current snapshot is not confirmation of an earlier write. No changes sent.")
     return "\n".join(lines)
 
 

@@ -363,6 +363,8 @@ class ShortlistFeedbackSession:
             exc.close()
             if status == 404:
                 return {"status": "profile_required"}
+            if status == 409:
+                return {"status": "profile_read_conflict"}
             raise
         current, _ = snapshot(raw)
         return {"status": "profile", "profile": current}

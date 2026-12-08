@@ -79,6 +79,69 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
         await handlers.callback(confirm, Obj())
         self.assertEqual(api.request.call_count, 2)
 
+    async def test_uncertain_profile_writes_offer_read_only_reconciliation(self):
+        current = {"roles": ["analyst"], "skills": ["python"], "locations": [],
+                   "mode": "remote", "paused": False}
+        for lang in ("ru", "en"):
+            for recovery in (False, True):
+                with self.subTest(lang=lang, recovery=recovery):
+                    api = Mock()
+                    binding = CandidateBinding(1, ShortlistFeedbackSession(api))
+                    h = TelegramFeedbackHandlers(
+                        AsyncFeedbackBridge(lambda actor: binding, enabled=True),
+                        lang=lang, button=button, markup=list)
+                    proposed = dict(current, paused=True)
+                    initial = ({"profile_integrity_degraded": True, "profile_version": "a" * 64}
+                               if recovery else {"profile": current, "profile_version": "a" * 64})
+                    api.request.side_effect = [initial, OSError("synthetic lost receipt"),
+                                               {"profile": proposed, "profile_version": "b" * 64}]
+                    args = (["recover", "analyst", "|", "python", "|", "-", "|", "remote", "|", "y"]
+                            if recovery else ["settings"])
+                    u, m = update()
+                    await h.open(u, Obj(args=args))
+                    token = m.reply_text.call_args.kwargs["reply_markup"][0][0]["callback_data"]
+                    u, m = update(callback=token)
+                    await h.callback(u, None)
+                    receipt = m.reply_text.call_args
+                    self.assertIn("/agent_matches profile", receipt.args[0])
+                    self.assertIn("не подтверждено" if lang == "ru" else "unconfirmed", receipt.args[0])
+                    self.assertIsNone(receipt.kwargs["reply_markup"])
+                    u, m = update()
+                    await h.open(u, Obj(args=["profile"]))
+                    read = m.reply_text.call_args
+                    self.assertIn("не подтверждение предыдущей записи" if lang == "ru" else
+                                  "not confirmation of an earlier write", read.args[0])
+                    self.assertIn("Подбор приостановлен: да" if lang == "ru" else
+                                  "Matching paused: yes", read.args[0])
+                    self.assertNotIn("b" * 64, read.args[0])
+                    self.assertIsNone(read.kwargs["reply_markup"])
+                    self.assertIsNone(read.kwargs["parse_mode"])
+                    u, _ = update(callback=token)
+                    await h.callback(u, None)
+                    self.assertEqual([c.args[:2] for c in api.request.call_args_list],
+                                     [("GET", "/profile/recovery" if recovery else "/profile"),
+                                      ("PUT", "/profile/recovery" if recovery else "/profile/preferences"),
+                                      ("GET", "/profile")])
+
+    async def test_profile_read_conflict_is_actionable_without_automatic_recovery(self):
+        for lang in ("ru", "en"):
+            for code in (409, 404, 401, 500):
+                with self.subTest(lang=lang, code=code):
+                    api = Mock()
+                    api.request.side_effect = HTTPError("http://example.invalid", code,
+                                                       "synthetic private detail", {}, None)
+                    binding = CandidateBinding(1, ShortlistFeedbackSession(api))
+                    h = TelegramFeedbackHandlers(
+                        AsyncFeedbackBridge(lambda actor: binding, enabled=True),
+                        lang=lang, button=button, markup=list)
+                    u, m = update()
+                    await h.open(u, Obj(args=["profile"]))
+                    reply = m.reply_text.call_args
+                    self.assertEqual("/agent_matches recover" in reply.args[0], code == 409)
+                    self.assertNotIn("synthetic private detail", reply.args[0])
+                    self.assertIsNone(reply.kwargs["reply_markup"])
+                    api.request.assert_called_once_with("GET", "/profile")
+
     def test_disabled_and_scoped_registration(self):
         app, bridge = Mock(), Mock()
         app.handlers = {}
