@@ -123,6 +123,43 @@ class TelegramHostTests(unittest.IsolatedAsyncioTestCase):
                                       ("PUT", "/profile/recovery" if recovery else "/profile/preferences"),
                                       ("GET", "/profile")])
 
+    async def test_profile_terms_pages_are_read_only_complete_and_bounded(self):
+        roles = [f"synthetic role {i}" for i in range(50)]
+        long_term = "😀" * 100
+        current = {"roles": roles, "skills": [long_term], "locations": [],
+                   "mode": "remote", "paused": False}
+        for lang in ("ru", "en"):
+            api = Mock()
+            api.request.return_value = {"profile": current, "profile_version": "a" * 64}
+            binding = CandidateBinding(1, ShortlistFeedbackSession(api))
+            h = TelegramFeedbackHandlers(
+                AsyncFeedbackBridge(lambda actor: binding, enabled=True),
+                lang=lang, button=button, markup=list)
+            for page in range(1, 6):
+                u, m = update()
+                await h.open(u, Obj(args=["profile", "roles", str(page)]))
+                reply = m.reply_text.call_args
+                lines = reply.args[0].splitlines()
+                self.assertEqual(lines[1:11], [f"{i+1}. {roles[i]}"
+                                                for i in range((page-1)*10, page*10)])
+                self.assertIsNone(reply.kwargs["reply_markup"])
+                self.assertNotIn("a" * 64, reply.args[0])
+            for field, page, expected in (("skills", 1, long_term), ("locations", 1, "1/1"),
+                                           ("skills", 2, "1")):
+                u, m = update()
+                await h.open(u, Obj(args=["profile", field, str(page)]))
+                reply = m.reply_text.call_args
+                self.assertIn(expected, reply.args[0])
+                self.assertLessEqual(len(reply.args[0].encode("utf-16-le")) // 2, 4096)
+                self.assertIsNone(reply.kwargs["reply_markup"])
+            for args in (["profile", "unknown"], ["profile", "roles", "6"],
+                         ["profile", "roles", "0"], ["profile", "roles", "1", "extra"]):
+                u, m = update()
+                await h.open(u, Obj(args=args))
+                self.assertIn("/agent_matches profile", m.reply_text.call_args.args[0])
+            self.assertEqual([c.args for c in api.request.call_args_list],
+                             [("GET", "/profile")] * 8)
+
     async def test_profile_read_conflict_is_actionable_without_automatic_recovery(self):
         for lang in ("ru", "en"):
             for code in (409, 404, 401, 500):

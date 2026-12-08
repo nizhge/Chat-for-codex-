@@ -29,6 +29,8 @@ STATUS = {
                   "Rating removed. The vacancy may return after refresh if eligible and fresh."),
     "invalid_page": ("Используйте /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, history, undo или survey.",
                      "Use /agent_matches, /agent_matches 1–6, profile, settings, roles, skills, locations, progress, history, undo or survey."),
+    "invalid_profile_page": ("Используйте /agent_matches profile roles, skills или locations, затем номер страницы 1–5.",
+                             "Use /agent_matches profile roles, skills or locations, then a page number 1–5."),
     "invalid_recovery": (
         "Восстановление: /agent_matches recover должности | навыки | локации | remote | n. "
         "Списки через запятую; - явно очищает навыки или локации. Формат any/remote/hybrid/onsite, пауза y/n. "
@@ -272,8 +274,32 @@ def render_profile(profile, lang, *, editable=False):
     lines.append("Длинные значения сокращены. Формат и пауза: /agent_matches settings. Замена списка: /agent_matches roles, skills или locations с новыми значениями через запятую." if ru else
                  "Long values are abbreviated. Mode and pause: /agent_matches settings. Replace a list: /agent_matches roles, skills or locations followed by comma-separated values.")
     if not editable:
+        lines.append("Все значения: /agent_matches profile roles, skills или locations (по 10 на странице)." if ru else
+                     "All terms: /agent_matches profile roles, skills or locations (10 per page).")
         lines.append("Это текущий снимок, а не подтверждение предыдущей записи. Изменения не отправлялись." if ru else
                      "This current snapshot is not confirmation of an earlier write. No changes sent.")
+    return "\n".join(lines)
+
+
+def render_profile_terms(profile, field, page, lang):
+    """Bound each read-only page without truncating valid preference terms."""
+    ru = lang == 'ru'
+    values = profile[field]
+    pages = max(1, (len(values) + 9) // 10)
+    if not 1 <= page <= pages:
+        return (f'Страница недоступна. Сейчас страниц: {pages}. Изменения не отправлялись.' if ru else
+                f'Page unavailable. Current pages: {pages}. No changes sent.')
+    label = dict(zip(TERM_FIELDS, ('Должности', 'Навыки', 'Локации') if ru else
+                     ('Roles', 'Skills', 'Locations')))[field]
+    lines = [f'{label} ({len(values)}): {page}/{pages}']
+    offset = (page - 1) * 10
+    lines.extend(f'{i}. {safe_text(v)}' for i, v in enumerate(values[offset:offset + 10], offset + 1))
+    if not values:
+        lines.append('Пустой список' if ru else 'Empty list')
+    if page < pages:
+        lines.append(f'/agent_matches profile {field} {page + 1}')
+    lines.append('Каждая страница — новый снимок; список мог измениться. Изменения не отправлялись.' if ru else
+                 'Each page is a new snapshot; the list may have changed. No changes sent.')
     return "\n".join(lines)
 
 
@@ -438,13 +464,24 @@ class TelegramFeedbackHandlers:
                 return
             await self._reply(message, text)
             return
-        if args == ["profile"]:
+        if isinstance(args, list) and args and args[0] == "profile":
+            field, page = None, 1
+            if len(args) != 1:
+                if (len(args) not in (2, 3) or args[1] not in TERM_FIELDS
+                        or (len(args) == 3 and (not isinstance(args[2], str)
+                                              or not re.fullmatch(r"[1-5]", args[2])))):
+                    await self._status(message, {"status": "invalid_profile_page"})
+                    return
+                field = args[1]
+                if len(args) == 3:
+                    page = int(args[2])
             result = await self.bridge.open_profile(**identity)
             if not isinstance(result, dict) or result.get("status") != "profile":
                 await self._status(message, result)
                 return
             try:
-                text = render_profile(result["profile"], self.lang)
+                text = (render_profile(result["profile"], self.lang) if field is None else
+                        render_profile_terms(result["profile"], field, page, self.lang))
             except (ValueError, TypeError, KeyError):
                 await self._status(message, {"status": "unavailable"})
                 return
